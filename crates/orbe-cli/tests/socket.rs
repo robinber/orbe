@@ -3,6 +3,7 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
+use std::path::Path;
 use std::process::{Output, Stdio};
 use std::time::Duration;
 
@@ -27,15 +28,23 @@ struct Fixture {
 
 impl Fixture {
     async fn launch(args: &[&str]) -> Result<Self> {
+        Self::in_home(None, args).await
+    }
+
+    async fn in_home(home: Option<&Path>, args: &[&str]) -> Result<Self> {
         let dir = tempfile::tempdir_in("/tmp")?;
         let path = dir.path().join("codex.sock");
-        let cwd = dir.path().canonicalize()?;
+        let home = home.unwrap_or_else(|| dir.path());
+        let project = home.join("project");
+        std::fs::create_dir_all(&project)?;
+        let cwd = project.canonicalize()?;
         let listener = UnixListener::bind(&path)?;
         let child = Command::new(env!("CARGO_BIN_EXE_orbe"))
             .arg("--socket")
             .arg(path)
             .args(args)
             .current_dir(&cwd)
+            .env("HOME", home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -86,7 +95,36 @@ impl Fixture {
         assert_eq!(params["approvalPolicy"], "untrusted");
         assert_eq!(params["approvalsReviewer"], "user");
         assert_eq!(params["ephemeral"], false);
-        self.reply(&request, self.opened.clone()).await
+        self.reply(&request, self.opened.clone()).await?;
+        if self.opened["approvalPolicy"] == "untrusted" {
+            let read = self.receive("thread/read").await?;
+            assert_eq!(
+                read["params"],
+                json!({"threadId":"thread-1", "includeTurns":true})
+            );
+            let mut thread = self.opened["thread"].clone();
+            thread["turns"] = json!([]);
+            self.reply(&read, json!({"thread":thread})).await?;
+        }
+        Ok(())
+    }
+
+    async fn history(&mut self, turns: &Value) -> Result<()> {
+        let latest = self.resume().await?;
+        self.reply(&latest, json!({"data":turns, "nextCursor":null}))
+            .await
+    }
+
+    async fn lookup(&mut self, turns: &Value) -> Result<()> {
+        let lookup = self.receive("thread/turns/list").await?;
+        assert_eq!(
+            lookup["params"],
+            json!({
+                "threadId":"thread-1", "itemsView":"full", "sortDirection":"desc", "limit":8
+            })
+        );
+        self.reply(&lookup, json!({"data":turns, "nextCursor":null}))
+            .await
     }
 
     async fn resume(&mut self) -> Result<Value> {
@@ -308,5 +346,245 @@ async fn fresh_message_prints_once_with_or_without_deltas() -> Result<()> {
         assert!(output.status.success());
         assert_eq!(output.stdout, b"Answer\n");
     }
+    Ok(())
+}
+
+async fn lost_receipt(home: &Path) -> Result<String> {
+    let mut f = Fixture::in_home(Some(home), &[]).await?;
+    f.start().await?;
+    f.input(b"first request\n").await?;
+    let request = f.receive("turn/start").await?;
+    let id = request["params"]["clientUserMessageId"]
+        .as_str()
+        .ok_or("missing client ID")?;
+    assert_ne!(id, "");
+    f.socket.close(None).await?;
+    let output = f.finish().await?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8(output.stderr)?.contains("send unconfirmed"));
+    Ok(id.to_owned())
+}
+
+fn receipt(id: &str) -> Value {
+    json!([{"id":"t", "status":"completed", "itemsView":"full", "items":[
+        {"type":"userMessage", "clientId":id},
+        {"type":"agentMessage", "text":"Recovered"}
+    ]}])
+}
+
+#[tokio::test]
+async fn lost_receipt_can_first_appear_at_completion() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let id = lost_receipt(home.path()).await?;
+    let active = json!([{"id":"t", "status":"inProgress", "itemsView":"full", "items":[]}]);
+    let done = receipt(&id);
+    let mut f = Fixture::in_home(Some(home.path()), &[]).await?;
+    f.history(&active).await?;
+    f.lookup(&active).await?;
+    f.send(json!({"method":"item/completed", "params":{
+        "threadId":"thread-1","turnId":"t",
+        "item":{"id":"a","type":"agentMessage","text":"Recovered"}
+    }}))
+    .await?;
+    f.send(completed()).await?;
+    f.lookup(&done).await?;
+    drop(f.child.stdin.take());
+    let output = f.finish().await?;
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"Recovered\n");
+    assert!(!String::from_utf8(output.stderr)?.contains("/abandon"));
+
+    let mut f = Fixture::in_home(Some(home.path()), &[]).await?;
+    f.history(&done).await?;
+    f.input(b"follow up\n/detach\n").await?;
+    let request = f.receive("turn/start").await?;
+    assert_eq!(request["params"]["input"][0]["text"], "follow up");
+    assert_ne!(request["params"]["clientUserMessageId"], id);
+    f.reply(&request, json!({"turn":{"id":"t2","status":"inProgress"}}))
+        .await?;
+    let output = f.finish().await?;
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"");
+    Ok(())
+}
+
+#[tokio::test]
+async fn unknown_send_blocks_input_until_explicit_release_of_the_current_id() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let id = lost_receipt(home.path()).await?;
+    let empty = json!([]);
+    let mut f = Fixture::in_home(Some(home.path()), &[]).await?;
+    f.history(&empty).await?;
+    f.lookup(&empty).await?;
+    f.input(b"do not send\n/abandon stale\n").await?;
+    let output = f.finish().await?;
+    assert!(!output.status.success());
+    let diagnostics = String::from_utf8(output.stderr)?;
+    assert!(diagnostics.contains(&format!("/abandon {id}")));
+    assert!(diagnostics.contains("Input not sent"));
+    assert!(diagnostics.contains("expected the current unconfirmed request ID"));
+
+    let mut f = Fixture::in_home(Some(home.path()), &[]).await?;
+    f.history(&empty).await?;
+    f.lookup(&empty).await?;
+    f.input(format!("/abandon {id}\nno automatic replacement\n").as_bytes())
+        .await?;
+    f.lookup(&empty).await?;
+    let output = f.finish().await?;
+    assert!(output.status.success());
+    assert!(String::from_utf8(output.stderr)?.contains("Request released"));
+
+    let mut f = Fixture::in_home(Some(home.path()), &[]).await?;
+    f.history(&empty).await?;
+    f.input(b"/detach\n").await?;
+    assert!(f.finish().await?.status.success());
+    Ok(())
+}
+
+#[tokio::test]
+async fn release_rechecks_history_and_recovers_a_late_receipt() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let id = lost_receipt(home.path()).await?;
+    let done = receipt(&id);
+    let mut f = Fixture::in_home(Some(home.path()), &[]).await?;
+    f.history(&json!([])).await?;
+    f.lookup(&json!([])).await?;
+    f.input(format!("/abandon {id}\n").as_bytes()).await?;
+    f.lookup(&done).await?;
+    let output = f.finish().await?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8(output.stderr)?.contains("now appears in history"));
+
+    let mut f = Fixture::in_home(Some(home.path()), &[]).await?;
+    f.history(&done).await?;
+    f.lookup(&done).await?;
+    f.input(b"/detach\n").await?;
+    let output = f.finish().await?;
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"Recovered\n");
+    Ok(())
+}
+
+#[tokio::test]
+async fn competing_turn_between_snapshots_blocks_a_new_send() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let id = lost_receipt(home.path()).await?;
+    let done = receipt(&id);
+    let mut f = Fixture::in_home(Some(home.path()), &[]).await?;
+    f.history(&done).await?;
+    f.input(b"do not send\n").await?;
+    f.lookup(&json!([
+        {"id":"other","status":"inProgress","itemsView":"full","items":[]},
+        done[0]
+    ]))
+    .await?;
+    assert!(!f.finish().await?.status.success());
+    Ok(())
+}
+
+#[tokio::test]
+async fn unverified_resume_override_cannot_replace_the_workspace_binding() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    lost_receipt(home.path()).await?;
+    let output = Command::new(env!("CARGO_BIN_EXE_orbe"))
+        .args(["--socket", "absent", "--resume", "other"])
+        .env("HOME", home.path())
+        .current_dir(home.path().join("project"))
+        .output()
+        .await?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8(output.stderr)?.contains("saved thread"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_aliases_and_parent_repositories_cannot_contain_the_database() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let project = root.path().join("project");
+    let alias = root.path().join("alias");
+    let sub = project.join("sub");
+    std::fs::create_dir_all(&sub)?;
+    std::os::unix::fs::symlink(&project, &alias)?;
+    for cwd in [&project, &sub] {
+        if cwd == &sub {
+            std::fs::create_dir(project.join(".git"))?;
+        }
+        let output = Command::new(env!("CARGO_BIN_EXE_orbe"))
+            .args(["--socket", "absent"])
+            .env("HOME", &alias)
+            .current_dir(cwd)
+            .output()
+            .await?;
+        assert!(!output.status.success());
+        assert!(String::from_utf8(output.stderr)?.contains("outside the workspace"));
+        assert!(!project.join(".orbe").exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_output_keeps_an_acknowledged_answer_available() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut f = Fixture::in_home(Some(home.path()), &[]).await?;
+    f.start().await?;
+    f.input(b"first request\n/detach\n").await?;
+    let request = f.receive("turn/start").await?;
+    f.reply(&request, json!({"turn":{"id":"t", "status":"inProgress"}}))
+        .await?;
+    assert!(f.finish().await?.status.success());
+
+    // A known receipt still identifies the turn when older histories lack the client ID.
+    let done = json!([{"id":"t","status":"completed","itemsView":"full","items":[
+        {"type":"agentMessage","text":"Recovered"}
+    ]}]);
+    let mut f = Fixture::in_home(Some(home.path()), &[]).await?;
+    drop(f.child.stdout.take());
+    f.history(&done).await?;
+    f.lookup(&done).await?;
+    assert!(f.finish().await?.status.success());
+
+    let mut f = Fixture::in_home(Some(home.path()), &[]).await?;
+    f.history(&done).await?;
+    f.lookup(&done).await?;
+    f.input(b"/detach\n").await?;
+    let output = f.finish().await?;
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"Recovered\n");
+    Ok(())
+}
+
+#[tokio::test]
+async fn empty_launch_does_not_bind_a_project_to_an_unused_thread() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    for _ in 0..2 {
+        let mut f = Fixture::in_home(Some(home.path()), &[]).await?;
+        f.start().await?;
+        f.input(b"/detach\n").await?;
+        assert!(f.finish().await?.status.success());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failure_while_detached_is_reported_once_and_exits_with_failure() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let id = lost_receipt(home.path()).await?;
+    let mut failed = receipt(&id);
+    failed[0]["status"] = json!("failed");
+    let mut f = Fixture::in_home(Some(home.path()), &[]).await?;
+    f.history(&failed).await?;
+    f.lookup(&failed).await?;
+    drop(f.child.stdin.take());
+    let output = f.finish().await?;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8(output.stderr)?.contains("turn t Failed"));
+    assert_eq!(output.stdout, b"Recovered\n");
+
+    let mut f = Fixture::in_home(Some(home.path()), &[]).await?;
+    f.history(&failed).await?;
+    f.input(b"/detach\n").await?;
+    let output = f.finish().await?;
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"");
     Ok(())
 }

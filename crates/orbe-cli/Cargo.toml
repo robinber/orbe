@@ -13,13 +13,14 @@ path = "src/main.rs"
 [dependencies]
 orbe-core.workspace = true
 orbe-codex.workspace = true
+orbe-storage.workspace = true
 rustix = { version = "1.1.6", features = ["event"] }
-tokio = { workspace = true, features = ["macros", "rt", "signal", "sync"] }
+tokio = { workspace = true, features = ["fs", "macros", "rt", "signal", "sync"] }
 
 [dev-dependencies]
 futures-util.workspace = true
 serde_json.workspace = true
-tempfile = "3.27"
+tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "process"] }
 tokio-tungstenite.workspace = true
 

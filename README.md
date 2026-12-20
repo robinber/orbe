@@ -2,7 +2,7 @@
 
 Orbe is a planned Rust app for macOS that lets you talk to coding agents with a keyboard shortcut. Start a task, close the microphone, and come back later to ask the same agent how it went.
 
-**Status** · The macOS text client connects to a local Codex App Server. You can stream a reply, detach during work and resume with the exact thread ID. Automatic session lookup, approval decisions, Orca delegation and voice input are planned.
+**Status** · The macOS text client connects to a local Codex App Server. You can stream a reply, detach during work and reopen the same thread from the same directory. Approval decisions, Orca delegation and voice input are planned.
 
 ## Try the text client
 
@@ -22,17 +22,23 @@ cd /path/to/project
 "$orbe" --socket "$HOME/.orbe/codex.sock"
 ```
 
-Save the thread ID printed on startup. Send one message per line. Type `/detach` or press Ctrl-C to leave without interrupting the turn. Reconnect in the same project with the ID you saved.
+Send one message per line. Type `/detach` or press Ctrl-C to leave without interrupting the turn. After the first message, run the same command again from the same directory to resume the saved thread. Orbe shows an answer that arrived while you were away.
 
-```sh
-"$orbe" --socket "$HOME/.orbe/codex.sock" --resume THREAD_ID
-```
+Use `--resume THREAD_ID` to attach to an existing Codex thread. Orbe verifies the directory and refuses to replace a different saved thread.
 
-Orbe asks for a read-only sandbox with network access disabled and user review of untrusted commands. It checks the workspace and effective policy before sending input. This version displays pending approvals and leaves them unanswered. It never retries a request automatically. If the connection drops, resume and inspect the latest turn before sending another message.
+Orbe asks for a read-only sandbox with network access disabled and user review of untrusted commands. It checks the workspace and effective policy before sending input. This version displays pending approvals and leaves them unanswered.
 
 Replies go to stdout. Thread IDs, turn status and diagnostics go to stderr. End of input waits for the current turn to finish or request approval. Normal detach exits with status 0. Argument, connection and turn failures exit with status 1.
 
-**Live check with Codex CLI 0.177.4** · With Orca absent from the client’s PATH, the same server kept an active turn running after detach. Orbe rejoined it, recovered the answer and continued the conversation. A separate approval request was still pending after disconnect and reappeared on resume. These checks cover a client restart while the server stays up.
+## Local data and recovery
+
+Orbe uses SQLx with SQLite at `$HOME/.orbe/orbe.sqlite3`. Keep this directory private and outside the workspace and Git repositories. The database holds canonical project paths, session and turn identifiers, request states, timestamps and the last displayed turn. Codex keeps the transcript. Orbe stores no prompts, replies, tool output or credentials.
+
+Orbe records an intent before sending. If the connection drops before acknowledgement, reopen the same project. Orbe checks the exact thread for a matching client message ID and checks again when an active turn finishes. It never automatically resends a request. If the server cannot verify the thread, check the socket and reconnect.
+
+If history has no matching receipt, Orbe blocks new messages. Check the thread before using the exact `/abandon REQUEST_ID` command shown by Orbe. This rechecks history, releases the unresolved local request and exits. It cannot cancel remote work. Sending the same request again could duplicate work.
+
+**Live checks with Codex CLI 0.177.4** · With the same server running and Orca absent from the client’s PATH, Orbe rejoined an active turn and continued the thread. An unanswered approval reappeared after reconnect. Cutting the connection before delivery left the send blocked until explicit release. Cutting it after Codex accepted the message but before Orbe received the receipt recovered the answer once. A deliberate follow-up reached the same conversation.
 
 ## A conversation across two sessions
 
@@ -61,7 +67,7 @@ Text client → Orbe → Codex App Server
                 └── Local session references
 ```
 
-Orbe will own the conversation and track its workspace. Codex will reason about requests and run tools. If a task calls for extra agents, Orbe can delegate it to Orca and keep the original conversation open. A single-agent conversation will run without Orca.
+Orbe owns the conversation and tracks its workspace. Codex reasons about requests and runs tools. If a task calls for extra agents, Orbe can delegate it to Orca and keep the original conversation open. A single-agent conversation will run without Orca.
 
 A voice session, a coordinator turn, and a background task can all end at different times. Closing the microphone should leave work running. A completed turn might only acknowledge a request. Orbe should report completion only when the coordinator has a result.
 
@@ -89,7 +95,7 @@ cd orbe
 
 For an existing checkout, run `git submodule update --init .agents/skills/rust-strict`. For Rust and Cargo work, follow the pinned skill in `.agents/skills/rust-strict/SKILL.md`.
 
-With Rust 1.100 or later, run the simulated conversation and local socket tests.
+With Rust 1.100 or later, run the simulated conversation, SQLite and local socket tests.
 
 ```sh
 cargo test --locked --workspace

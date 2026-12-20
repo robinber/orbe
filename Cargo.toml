@@ -36,7 +36,11 @@ multiple_unsafe_ops_per_block = "deny"
 [workspace.dependencies]
 orbe-core = { path = "crates/orbe-core" }
 orbe-codex = { path = "crates/orbe-codex" }
+orbe-storage = { path = "crates/orbe-storage" }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 serde_json = "1.0.157"
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite-bundled"] }
+tempfile = "3.27"
+thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["net", "time"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
