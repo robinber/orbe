@@ -3,13 +3,15 @@
 #![forbid(unsafe_code)]
 
 mod input;
+mod session;
 
 use std::env;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use orbe_codex::{Client, Event, Status};
-use orbe_core::ThreadId;
+use orbe_codex::{Event, Status};
+use orbe_core::{Runtime, ThreadId};
+use session::Local;
 use tokio::sync::mpsc::Receiver;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -54,10 +56,13 @@ fn display(text: &str) -> io::Result<()> {
     output.flush()
 }
 
-async fn interact(options: Options, mut lines: Receiver<String>) -> Result<()> {
-    let cwd = env::current_dir()?.canonicalize()?;
-    let (mut client, history) =
-        Client::open(&options.socket, &cwd, options.resume.as_ref()).await?;
+async fn interact(
+    options: &Options,
+    cwd: &Path,
+    directory: &Path,
+    mut lines: Receiver<String>,
+) -> Result<()> {
+    let (mut local, mut client, history) = Local::connect(options, cwd, directory).await?;
     writeln!(
         io::stderr(),
         "Codex in {}\nthread {}",
@@ -70,12 +75,19 @@ async fn interact(options: Options, mut lines: Receiver<String>) -> Result<()> {
         writeln!(io::stderr(), "turn {} {:?}", history.id, history.status)?;
         if history.status == Status::InProgress {
             fallback = history.reply;
-        } else if let Some(reply) = history.reply {
-            display(&reply)?;
-            display("\n")?;
+        } else {
+            if let Some(reply) = history.reply {
+                display(&reply)?;
+                display("\n")?;
+            }
+            let recovered = local.displayed(&history.id).await?;
+            if recovered && history.status == Status::Failed {
+                return Err("Codex turn failed".into());
+            }
         }
     }
 
+    let mut streamed = false;
     let mut eof = false;
     let mut pending = false;
     while !eof || (client.conversation().active_turn().is_some() && !pending) {
@@ -88,9 +100,16 @@ async fn interact(options: Options, mut lines: Receiver<String>) -> Result<()> {
                     _ if client.conversation().active_turn().is_some() => {
                         writeln!(io::stderr(), "Turn active. Wait or use /detach. Input not sent.")?;
                     }
+                    text if text.starts_with("/abandon ") => {
+                        local.abandon(&mut client, text["/abandon ".len()..].trim()).await?;
+                        break;
+                    }
+                    _ if local.unconfirmed() => {
+                        writeln!(io::stderr(), "Send unconfirmed. Input not sent. Use /detach or the exact /abandon command.")?;
+                    }
                     text if text.starts_with('/') => writeln!(io::stderr(), "Unknown command. Use /detach to leave.")?,
                     text => {
-                        let turn = client.start_turn(text).await?;
+                        let turn = local.send(&mut client, text).await?;
                         writeln!(io::stderr(), "turn {turn} InProgress")?;
                     }
                 }
@@ -99,6 +118,7 @@ async fn interact(options: Options, mut lines: Receiver<String>) -> Result<()> {
                 Event::Text(text) => {
                     fallback = None;
                     display(&text)?;
+                    streamed |= !text.is_empty();
                 }
                 Event::ApprovalPending => {
                     pending = true;
@@ -106,11 +126,20 @@ async fn interact(options: Options, mut lines: Receiver<String>) -> Result<()> {
                 }
                 Event::Finished(id, status) => {
                     pending = false;
+                    // A client message ID can first appear in history at completion.
+                    if local.unconfirmed() || (!streamed && fallback.is_none() && status == Status::Completed) {
+                        let found = local.recover(&mut client, Some(&id)).await?;
+                        if !streamed {
+                            fallback = found.and_then(|turn| turn.reply).or(fallback);
+                        }
+                    }
                     if let Some(reply) = fallback.take() {
                         display(&reply)?;
                     }
+                    streamed = false;
                     display("\n")?;
                     writeln!(io::stderr(), "turn {id} {status:?}")?;
+                    local.displayed(&id).await?;
                     if status == Status::Failed {
                         return Err("Codex turn failed".into());
                     }
@@ -130,13 +159,15 @@ pub fn run() -> Result<()> {
     let Some(options) = options()? else {
         return Ok(writeln!(io::stdout(), "{USAGE}")?);
     };
+    let cwd = env::current_dir()?.canonicalize()?;
+    let directory = session::data_directory(&cwd)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     input::with_lines(|lines| {
         runtime.block_on(async {
             tokio::select! {
-                result = interact(options, lines) => result,
+                result = interact(&options, &cwd, &directory, lines) => result,
                 signal = tokio::signal::ctrl_c() => Ok(signal?),
             }
         })

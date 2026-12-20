@@ -1,0 +1,165 @@
+use std::env;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use orbe_codex::{Client, History, Status};
+use orbe_core::storage::{PendingRequest, SessionId, Storage};
+use orbe_core::{Runtime, TurnId, dispatch};
+use orbe_storage::SqliteStore;
+
+use crate::{Options, Result};
+
+pub(super) fn data_directory(workspace: &Path) -> Result<PathBuf> {
+    let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is unset")?);
+    if !home.is_absolute() {
+        return Err("HOME must be an absolute path".into());
+    }
+    // Resolve parent aliases before creating anything. The store rejects a symlink
+    // at the final directory or file and requires both to be private.
+    let directory = home.canonicalize()?.join(".orbe");
+    for parent in directory.ancestors() {
+        if parent == workspace || parent.join(".git").try_exists()? {
+            return Err("Orbe data must live outside the workspace and Git repositories".into());
+        }
+    }
+    Ok(directory)
+}
+
+pub(super) struct Local {
+    store: SqliteStore,
+    pending: Option<(SessionId, PendingRequest)>,
+}
+
+impl Local {
+    pub(super) async fn connect(
+        options: &Options,
+        workspace: &Path,
+        directory: &Path,
+    ) -> Result<(Self, Client, Option<History>)> {
+        let store = SqliteStore::open(directory).await?;
+        let session = store.load(workspace).await?;
+        let saved = session.as_ref().map(|session| &session.thread);
+        if let (Some(saved), Some(requested)) = (saved, &options.resume)
+            && saved != requested
+        {
+            return Err("requested thread differs from this workspace's saved thread".into());
+        }
+        let resume = saved.or(options.resume.as_ref());
+        let (mut client, mut history) = match Client::open(&options.socket, workspace, resume).await
+        {
+            Ok(opened) => opened,
+            Err(error) if saved.is_some() => {
+                writeln!(
+                    io::stderr(),
+                    "Saved thread unchanged. Check the server and socket, then reconnect."
+                )?;
+                return Err(error.into());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let mut local = Self {
+            store,
+            pending: None,
+        };
+        if let Some(session) = session {
+            local.pending = session.pending.map(|request| (session.id, request));
+            if let Some(found) = local.recover(&mut client, None).await? {
+                history = Some(found);
+            } else if history.as_ref().is_some_and(|turn| {
+                turn.status != Status::InProgress
+                    && session.last_displayed.as_ref() == Some(&turn.id)
+            }) {
+                history = None;
+            }
+        }
+        Ok((local, client, history))
+    }
+
+    pub(super) async fn recover(
+        &mut self,
+        client: &mut Client,
+        finished: Option<&TurnId>,
+    ) -> Result<Option<History>> {
+        let Some((session, request)) = &mut self.pending else {
+            return Ok(None);
+        };
+        let Some(found) = client.recover(request).await? else {
+            if request.turn.is_some() {
+                return Err(
+                    "acknowledged turn missing from history, reconnect to check again".into(),
+                );
+            }
+            if client.conversation().active_turn().is_some() {
+                writeln!(
+                    io::stderr(),
+                    "Send unconfirmed. Checking again when the active turn finishes."
+                )?;
+            } else {
+                writeln!(
+                    io::stderr(),
+                    "Send unconfirmed. No matching receipt in history. Check the thread before releasing this request with /abandon {}. This does not cancel work.",
+                    request.id
+                )?;
+            }
+            return Ok(None);
+        };
+        if finished.is_some_and(|id| id != &found.id || found.status == Status::InProgress) {
+            return Err("history differs from the completed turn, reconnect to check again".into());
+        }
+        if request.turn.is_none() {
+            self.store
+                .acknowledge(session, &request.id, &found.id)
+                .await?;
+            request.turn = Some(found.id.clone());
+        }
+        Ok(Some(found))
+    }
+
+    pub(super) async fn send(&mut self, client: &mut Client, text: &str) -> Result<TurnId> {
+        let (session, id, turn) = dispatch(&self.store, client, text).await?;
+        self.pending = Some((
+            session,
+            PendingRequest {
+                id,
+                turn: Some(turn.clone()),
+            },
+        ));
+        Ok(turn)
+    }
+
+    pub(super) fn unconfirmed(&self) -> bool {
+        self.pending.as_ref().is_some_and(|(_, p)| p.turn.is_none())
+    }
+
+    pub(super) async fn abandon(&self, client: &mut Client, id: &str) -> Result<()> {
+        let Some((session, request)) = &self.pending else {
+            return Err("no unconfirmed send".into());
+        };
+        if request.turn.is_some() || id != request.id.as_str() {
+            return Err("expected the current unconfirmed request ID".into());
+        }
+        if client.recover(request).await?.is_some() {
+            return Err("the send now appears in history, reconnect to recover it".into());
+        }
+        self.store.abandon(session, &request.id).await?;
+        writeln!(
+            io::stderr(),
+            "Request released. Reconnect to send another message."
+        )?;
+        Ok(())
+    }
+
+    // Only a matching pending request completes here. Other history is informational.
+    pub(super) async fn displayed(&mut self, turn: &TurnId) -> Result<bool> {
+        if let Some((session, request)) = &self.pending
+            && request.turn.as_ref() == Some(turn)
+        {
+            self.store
+                .finish_displayed(session, &request.id, turn)
+                .await?;
+            self.pending = None;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}

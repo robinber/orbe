@@ -5,7 +5,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-/// A runtime identifier or turn event that cannot be applied to this conversation.
+/// An identifier or turn event that cannot be applied to this conversation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConversationError {
     /// An identifier is empty, oversized, or contains whitespace or control characters.
@@ -21,7 +21,7 @@ pub enum ConversationError {
 impl fmt::Display for ConversationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::InvalidId => "invalid runtime identifier",
+            Self::InvalidId => "invalid conversation identifier",
             Self::WrongThread => "event belongs to a different thread",
             Self::TurnInProgress => "another turn is active",
             Self::StaleTurn => "turn is no longer active",
@@ -31,7 +31,7 @@ impl fmt::Display for ConversationError {
 
 impl std::error::Error for ConversationError {}
 
-macro_rules! runtime_id {
+macro_rules! identifier {
     ($name:ident, $doc:literal) => {
         #[doc = $doc]
         #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -54,7 +54,7 @@ macro_rules! runtime_id {
                 Ok(Self(value))
             }
 
-            /// Borrow the ID as issued by the runtime.
+            /// Borrow the ID without changing its spelling.
             #[must_use]
             pub fn as_str(&self) -> &str {
                 &self.0
@@ -69,11 +69,17 @@ macro_rules! runtime_id {
     };
 }
 
-runtime_id!(
+identifier!(
     ThreadId,
     "A persistent conversation in the selected runtime."
 );
-runtime_id!(TurnId, "One turn within a runtime thread.");
+identifier!(TurnId, "One turn within a runtime thread.");
+
+mod dispatch;
+/// Durable session metadata and the async storage boundary.
+pub mod storage;
+
+pub use dispatch::{DispatchError, Runtime, dispatch};
 
 #[derive(Debug)]
 enum Turn {

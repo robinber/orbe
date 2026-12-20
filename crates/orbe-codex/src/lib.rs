@@ -2,13 +2,15 @@
 
 #![forbid(unsafe_code)]
 
+mod history;
 mod rpc;
 
 use std::collections::HashSet;
 use std::fmt;
 use std::path::Path;
 
-use orbe_core::{Conversation, ConversationError, ThreadId, TurnId};
+use orbe_core::storage::RequestId;
+use orbe_core::{Conversation, ConversationError, Runtime, ThreadId, TurnId};
 use serde_json::{Value, json};
 
 use rpc::Rpc;
@@ -40,6 +42,12 @@ pub enum Error {
     /// The session permissions differ from Orbe's requested policy.
     #[error("expected a read-only Codex sandbox with user approval for untrusted commands")]
     Permissions,
+    /// More than one history item could be the uncertain send.
+    #[error("ambiguous request in Codex history, no request was resent")]
+    AmbiguousHistory,
+    /// The available history could not be checked in full.
+    #[error("incomplete Codex history, no request was resent")]
+    IncompleteHistory,
     /// The runtime identifier or transition is invalid.
     #[error(transparent)]
     Conversation(#[from] ConversationError),
@@ -82,7 +90,7 @@ impl Status {
     }
 }
 
-/// Most recent turn when resuming an existing conversation.
+/// A turn retrieved from the attached conversation.
 pub struct History {
     /// Runtime turn identifier.
     pub id: TurnId,
@@ -199,6 +207,25 @@ impl Client {
         {
             return Err(Error::Permissions);
         }
+        if resume.is_none() {
+            // On Codex 0.177.4, reading the empty history materializes the
+            // rollout before the first send. Never hydrate a resumed thread.
+            let read = rpc
+                .request(
+                    "thread/read",
+                    json!({
+                        "threadId": id.as_str(), "includeTurns": true
+                    }),
+                )
+                .await?;
+            verify(&read["thread"], cwd, Some(&id))?;
+            if !read["thread"]["turns"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+            {
+                return Err(Error::Mismatch);
+            }
+        }
         let mut client = Self {
             rpc,
             conversation: Conversation::new(id, workspace.to_owned()),
@@ -211,57 +238,6 @@ impl Client {
             None
         };
         Ok((client, history))
-    }
-
-    async fn restore(&mut self) -> Result<Option<History>, Error> {
-        let thread = self.conversation.thread_id().clone();
-        let response = self.rpc.request("thread/turns/list", json!({
-            "threadId": thread.as_str(), "itemsView": "full", "sortDirection": "desc", "limit": 1
-        })).await?;
-        let Some(turn) = response["data"].as_array().ok_or(Error::Protocol)?.first() else {
-            return Ok(None);
-        };
-        let id = TurnId::new(string(&turn["id"])?)?;
-        let status = Status::parse(turn)?;
-        let reply = turn["items"]
-            .as_array()
-            .ok_or(Error::Protocol)?
-            .iter()
-            .rev()
-            .find(|item| item["type"] == "agentMessage")
-            .map(|item| string(&item["text"]).map(str::to_owned))
-            .transpose()?;
-        self.conversation.begin(&thread, id.clone())?;
-        if status == Status::InProgress {
-            self.rejoined = true;
-        } else {
-            self.conversation.finish(&thread, &id)?;
-        }
-        Ok(Some(History { id, status, reply }))
-    }
-
-    /// The selected thread and its current turn.
-    #[must_use]
-    pub fn conversation(&self) -> &Conversation {
-        &self.conversation
-    }
-
-    /// Send a new user message once and wait for its runtime acknowledgement.
-    ///
-    /// # Errors
-    ///
-    /// Refuses overlapping turns. On transport errors, detach and verify history before retrying.
-    pub async fn start_turn(&mut self, text: &str) -> Result<TurnId, Error> {
-        if self.conversation.active_turn().is_some() {
-            return Err(ConversationError::TurnInProgress.into());
-        }
-        let thread = self.conversation.thread_id().clone();
-        let response = self.rpc.request("turn/start", json!({
-            "threadId": thread.as_str(), "input": [{"type": "text", "text": text, "text_elements": []}]
-        })).await?;
-        let id = TurnId::new(string(&response["turn"]["id"])?)?;
-        self.conversation.begin(&thread, id.clone())?;
-        Ok(id)
     }
 
     /// Read output from the current turn, ignoring unrelated or stale notifications.
@@ -322,5 +298,33 @@ impl Client {
                 _ => {}
             }
         }
+    }
+}
+
+impl Runtime for Client {
+    type Error = Error;
+
+    fn conversation(&self) -> &Conversation {
+        &self.conversation
+    }
+
+    async fn start_turn(&mut self, text: &str, request: &RequestId) -> Result<TurnId, Error> {
+        if self.conversation.active_turn().is_some() {
+            return Err(ConversationError::TurnInProgress.into());
+        }
+        let thread = self.conversation.thread_id().clone();
+        let response = self
+            .rpc
+            .request(
+                "turn/start",
+                json!({
+                    "threadId": thread.as_str(), "clientUserMessageId": request.as_str(),
+                    "input": [{"type": "text", "text": text, "text_elements": []}]
+                }),
+            )
+            .await?;
+        let id = TurnId::new(string(&response["turn"]["id"])?)?;
+        self.conversation.begin(&thread, id.clone())?;
+        Ok(id)
     }
 }
