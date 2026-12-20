@@ -1,9 +1,11 @@
+mod delegation;
+
 use std::env;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use orbe_codex::{Client, History, Status};
-use orbe_core::storage::{PendingRequest, SessionId, Storage};
+use orbe_core::storage::{PendingRequest, Session, Storage};
 use orbe_core::{Runtime, TurnId, dispatch};
 use orbe_storage::SqliteStore;
 
@@ -27,7 +29,8 @@ pub(super) fn data_directory(workspace: &Path) -> Result<PathBuf> {
 
 pub(super) struct Local {
     store: SqliteStore,
-    pending: Option<(SessionId, PendingRequest)>,
+    session: Option<Session>,
+    preview: Option<delegation::Preview>,
 }
 
 impl Local {
@@ -59,18 +62,18 @@ impl Local {
         };
         let mut local = Self {
             store,
-            pending: None,
+            session,
+            preview: None,
         };
-        if let Some(session) = session {
-            local.pending = session.pending.map(|request| (session.id, request));
-            if let Some(found) = local.recover(&mut client, None).await? {
-                history = Some(found);
-            } else if history.as_ref().is_some_and(|turn| {
+        if let Some(found) = local.recover(&mut client, None).await? {
+            history = Some(found);
+        } else if let Some(session) = &local.session
+            && history.as_ref().is_some_and(|turn| {
                 turn.status != Status::InProgress
                     && session.last_displayed.as_ref() == Some(&turn.id)
-            }) {
-                history = None;
-            }
+            })
+        {
+            history = None;
         }
         Ok((local, client, history))
     }
@@ -80,7 +83,12 @@ impl Local {
         client: &mut Client,
         finished: Option<&TurnId>,
     ) -> Result<Option<History>> {
-        let Some((session, request)) = &mut self.pending else {
+        let Some(Session {
+            id: session,
+            pending: Some(request),
+            ..
+        }) = &mut self.session
+        else {
             return Ok(None);
         };
         let Some(found) = client.recover(request).await? else {
@@ -117,22 +125,32 @@ impl Local {
 
     pub(super) async fn send(&mut self, client: &mut Client, text: &str) -> Result<TurnId> {
         let (session, id, turn) = dispatch(&self.store, client, text).await?;
-        self.pending = Some((
-            session,
-            PendingRequest {
+        self.session = Some(Session {
+            id: session,
+            thread: client.conversation().thread_id().clone(),
+            last_displayed: self.session.take().and_then(|s| s.last_displayed),
+            pending: Some(PendingRequest {
                 id,
                 turn: Some(turn.clone()),
-            },
-        ));
+            }),
+        });
         Ok(turn)
     }
 
     pub(super) fn unconfirmed(&self) -> bool {
-        self.pending.as_ref().is_some_and(|(_, p)| p.turn.is_none())
+        self.session
+            .as_ref()
+            .and_then(|s| s.pending.as_ref())
+            .is_some_and(|p| p.turn.is_none())
     }
 
     pub(super) async fn abandon(&self, client: &mut Client, id: &str) -> Result<()> {
-        let Some((session, request)) = &self.pending else {
+        let Some(Session {
+            id: session,
+            pending: Some(request),
+            ..
+        }) = &self.session
+        else {
             return Err("no unconfirmed send".into());
         };
         if request.turn.is_some() || id != request.id.as_str() {
@@ -151,13 +169,15 @@ impl Local {
 
     // Only a matching pending request completes here. Other history is informational.
     pub(super) async fn displayed(&mut self, turn: &TurnId) -> Result<bool> {
-        if let Some((session, request)) = &self.pending
+        if let Some(session) = &mut self.session
+            && let Some(request) = &session.pending
             && request.turn.as_ref() == Some(turn)
         {
             self.store
-                .finish_displayed(session, &request.id, turn)
+                .finish_displayed(&session.id, &request.id, turn)
                 .await?;
-            self.pending = None;
+            session.pending = None;
+            session.last_displayed = Some(turn.clone());
             return Ok(true);
         }
         Ok(false)

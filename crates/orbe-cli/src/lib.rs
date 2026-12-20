@@ -4,6 +4,7 @@
 
 mod controls;
 mod input;
+mod orca;
 mod session;
 
 use std::env;
@@ -73,6 +74,7 @@ async fn interact(
         cwd.to_string_lossy().escape_debug(),
         client.conversation().thread_id().as_str().escape_debug()
     )?;
+    local.refresh_delegation().await?;
     // The final message may already be in history while the turn is still active.
     let mut fallback = None;
     if let Some(history) = history {
@@ -110,8 +112,16 @@ async fn interact(
                 }
                 Event::ApprovalPending => {
                     if let Some(request) = client.approvals().last() {
-                        controls::approval(request)?;
+                        if request.orca.is_some() {
+                            let id = request.id.clone();
+                            local.orca_request(&mut client, &id).await?;
+                        } else {
+                            controls::approval(request)?;
+                        }
                     }
+                }
+                Event::UnsupportedTool(id) => {
+                    controls::report(client.reject_tool(&id).await, "Unsupported tool request refused.")?;
                 }
                 Event::ApprovalResolved => {
                     writeln!(io::stderr(), "Approval resolved elsewhere. Use /status to check remaining requests.")?;

@@ -1,0 +1,309 @@
+use super::*;
+use crate::{SqliteConnectOptions, SqlitePoolOptions, private_database};
+use orbe_core::storage::Storage;
+use orbe_core::{Conversation, ThreadId};
+use tempfile::{TempDir, tempdir};
+
+async fn project(root: &TempDir, name: &str) -> Result<Conversation, Error> {
+    let path = root.path().join(name);
+    tokio::fs::create_dir(&path).await?;
+    Ok(Conversation::new(ThreadId::new(name)?, path))
+}
+
+#[track_caller]
+fn denied(result: Result<(), Error>) {
+    assert!(matches!(result.unwrap_err(), Error::DelegationConflict));
+}
+
+#[tokio::test]
+async fn upgrades_v1_without_losing_an_open_request_and_recovers_the_chat() -> Result<(), Error> {
+    let root = tempdir()?;
+    let data = root.path().join("data");
+    let project = project(&root, "project").await?;
+    let options = SqliteConnectOptions::new().filename(private_database(&data).await?);
+    let pool = SqlitePoolOptions::new().connect_with(options).await?;
+    sqlx::raw_sql(include_str!("../../migrations/0001.sql"))
+        .execute(&pool)
+        .await?;
+    let old = SqliteStore { pool };
+    let (session, parent) = old.record_intent(&project).await?;
+    let turn = TurnId::new("turn")?;
+    old.acknowledge(&session, &parent, &turn).await?;
+    old.pool.close().await;
+
+    let store = SqliteStore::open(&data).await?;
+    let saved = store.load(project.workspace()).await?.unwrap();
+    assert_eq!(saved.id, session);
+    assert_eq!(saved.pending.unwrap().id, parent);
+    assert_eq!(store.latest_delegation(&session).await?, None);
+    let call = CallId::new("call")?;
+    let chat = ChatId::new("chat")?;
+    let receipt = ReceiptId::new("receipt")?;
+    store
+        .begin_delegation(&session, &parent, &turn, &call, Target::New)
+        .await?;
+    store.record_chat(&session, &call, &chat).await?;
+    store
+        .record_receipt(&session, &call, &chat, &receipt)
+        .await?;
+    store.finish_displayed(&session, &parent, &turn).await?;
+    store.pool.close().await;
+
+    let store = SqliteStore::open(&data).await?;
+    let saved = store.latest_delegation(&session).await?.unwrap();
+    assert_eq!(saved.parent, parent);
+    assert_eq!(saved.call, call);
+    assert_eq!(saved.chat.as_ref(), Some(&chat));
+    assert_eq!(saved.receipt.as_ref(), Some(&receipt));
+    assert_eq!(saved.status, ChatStatus::Accepted);
+    assert!(saved.observed_at > 0);
+    let host: (String, String) = sqlx::query_as("SELECT tool, host FROM delegations")
+        .fetch_one(&store.pool)
+        .await?;
+    assert_eq!(host, ("orca".into(), "local".into()));
+    let columns: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('delegations')")
+            .fetch_all(&store.pool)
+            .await?;
+    assert_eq!(
+        columns,
+        [
+            "id",
+            "parent_id",
+            "call_id",
+            "tool",
+            "host",
+            "chat_id",
+            "receipt_id",
+            "status",
+            "observed_at"
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn claims_once_across_clients_replays_and_missing_receipts() -> Result<(), Error> {
+    let root = tempdir()?;
+    let data = root.path().join("data");
+    let project = project(&root, "project").await?;
+    let (a, b) = tokio::try_join!(SqliteStore::open(&data), SqliteStore::open(&data))?;
+    let (id, parent) = a.record_intent(&project).await?;
+    let turn = TurnId::new("turn")?;
+    let one = CallId::new("one")?;
+    let two = CallId::new("two")?;
+    denied(
+        a.begin_delegation(&id, &parent, &turn, &one, Target::New)
+            .await,
+    );
+    a.acknowledge(&id, &parent, &turn).await?;
+    let stale = TurnId::new("stale")?;
+    denied(
+        a.begin_delegation(&id, &parent, &stale, &one, Target::New)
+            .await,
+    );
+    let held = a.pool.acquire().await?;
+    tokio::select! {
+        biased;
+        _ = a.begin_delegation(&id, &parent, &turn, &one, Target::New) => panic!("claimed without a connection"),
+        () = std::future::ready(()) => {}
+    }
+    drop(held);
+    assert_eq!(b.latest_delegation(&id).await?, None);
+    let winner = match tokio::join!(
+        a.begin_delegation(&id, &parent, &turn, &one, Target::New),
+        b.begin_delegation(&id, &parent, &turn, &two, Target::New),
+    ) {
+        (Ok(()), Err(Error::DelegationConflict)) => one,
+        (Err(Error::DelegationConflict), Ok(())) => two,
+        other => panic!("unexpected claims {other:?}"),
+    };
+    let saved = b.latest_delegation(&id).await?.unwrap();
+    assert_eq!(saved.call, winner);
+    assert_eq!(saved.status, ChatStatus::Unconfirmed);
+    assert_eq!(saved.chat, None);
+    let chat = ChatId::new("chat")?;
+    a.record_chat(&id, &winner, &chat).await?;
+    a.pool.close().await;
+    b.pool.close().await;
+
+    let store = SqliteStore::open(&data).await?;
+    let saved = store.latest_delegation(&id).await?.unwrap();
+    assert_eq!(saved.chat.as_ref(), Some(&chat));
+    assert_eq!(saved.receipt, None);
+    denied(
+        store
+            .begin_delegation(&id, &parent, &turn, &winner, Target::New)
+            .await,
+    );
+    denied(store.record_chat(&id, &winner, &chat).await);
+    store.finish_displayed(&id, &parent, &turn).await?;
+    let (_, next) = store.record_intent(&project).await?;
+    let next_turn = TurnId::new("next")?;
+    store.acknowledge(&id, &next, &next_turn).await?;
+    denied(
+        store
+            .begin_delegation(&id, &next, &next_turn, &winner, Target::New)
+            .await,
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn follow_up_needs_the_latest_confirmed_chat_in_this_session() -> Result<(), Error> {
+    let root = tempdir()?;
+    let store = SqliteStore::open(&root.path().join("data")).await?;
+    let a = project(&root, "first").await?;
+    let b = project(&root, "second").await?;
+    let (id, parent) = store.record_intent(&a).await?;
+    let (other, second) = store.record_intent(&b).await?;
+    let turn = TurnId::new("turn")?;
+    let call = CallId::new("call")?;
+    let chat = ChatId::new("chat")?;
+    let wrong = ChatId::new("wrong")?;
+    let receipt = ReceiptId::new("receipt")?;
+    store.acknowledge(&id, &parent, &turn).await?;
+    store.acknowledge(&other, &second, &turn).await?;
+    denied(
+        store
+            .begin_delegation(&other, &parent, &turn, &call, Target::New)
+            .await,
+    );
+    store
+        .begin_delegation(&id, &parent, &turn, &call, Target::New)
+        .await?;
+    denied(store.record_chat(&other, &call, &chat).await);
+    store.record_chat(&id, &call, &chat).await?;
+    denied(store.record_receipt(&id, &call, &wrong, &receipt).await);
+    denied(store.record_receipt(&other, &call, &chat, &receipt).await);
+    store.record_receipt(&id, &call, &chat, &receipt).await?;
+    denied(store.record_not_sent(&id, &call).await);
+    denied(
+        store
+            .observe_chat(&other, &chat, &receipt, ChatStatus::Replied)
+            .await,
+    );
+    assert_eq!(store.latest_delegation(&other).await?, None);
+    store.finish_displayed(&id, &parent, &turn).await?;
+
+    let (_, next) = store.record_intent(&a).await?;
+    let follow = CallId::new("follow")?;
+    let next_turn = TurnId::new("next")?;
+    store.acknowledge(&id, &next, &next_turn).await?;
+    denied(
+        store
+            .begin_delegation(&other, &second, &turn, &follow, Target::FollowUp(&chat))
+            .await,
+    );
+    denied(
+        store
+            .begin_delegation(&id, &next, &next_turn, &follow, Target::FollowUp(&wrong))
+            .await,
+    );
+    store
+        .begin_delegation(&id, &next, &next_turn, &follow, Target::FollowUp(&chat))
+        .await?;
+    denied(store.record_chat(&id, &follow, &wrong).await);
+    store.finish_displayed(&id, &next, &next_turn).await?;
+    store
+        .observe_chat(&id, &chat, &receipt, ChatStatus::Replied)
+        .await?;
+    let latest = store.latest_delegation(&id).await?.unwrap();
+    assert_eq!(latest.call, follow);
+    assert_eq!(latest.chat.as_ref(), Some(&chat));
+    assert_eq!(latest.status, ChatStatus::Unconfirmed);
+    store.finish_displayed(&other, &second, &turn).await?;
+    let third_call = CallId::new("third")?;
+    denied(
+        store
+            .begin_delegation(&other, &second, &turn, &third_call, Target::New)
+            .await,
+    );
+
+    let (_, third) = store.record_intent(&a).await?;
+    let last = TurnId::new("third")?;
+    store.acknowledge(&id, &third, &last).await?;
+    denied(
+        store
+            .begin_delegation(&id, &third, &last, &third_call, Target::FollowUp(&chat))
+            .await,
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_late_wait_never_downgrades_a_verified_chat_outcome() -> Result<(), Error> {
+    let root = tempdir()?;
+    let store = SqliteStore::open(&root.path().join("data")).await?;
+    let project = project(&root, "project").await?;
+    let chat = ChatId::new("chat")?;
+    for (i, outcome) in [
+        ChatStatus::Replied,
+        ChatStatus::Shared,
+        ChatStatus::Failed,
+        ChatStatus::Refused,
+        ChatStatus::Fenced,
+        ChatStatus::Interrupted,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (id, parent) = store.record_intent(&project).await?;
+        let turn = TurnId::new(format!("turn-{i}"))?;
+        let call = CallId::new(format!("call-{i}"))?;
+        let receipt = ReceiptId::new(format!("receipt-{i}"))?;
+        store.acknowledge(&id, &parent, &turn).await?;
+        let target = if i == 0 {
+            Target::New
+        } else {
+            Target::FollowUp(&chat)
+        };
+        store
+            .begin_delegation(&id, &parent, &turn, &call, target)
+            .await?;
+        if i == 0 {
+            store.record_chat(&id, &call, &chat).await?;
+        }
+        store.record_receipt(&id, &call, &chat, &receipt).await?;
+        store.finish_displayed(&id, &parent, &turn).await?;
+        store
+            .observe_chat(&id, &chat, &receipt, ChatStatus::TimedOut)
+            .await?;
+        store.observe_chat(&id, &chat, &receipt, outcome).await?;
+        denied(
+            store
+                .observe_chat(&id, &chat, &receipt, ChatStatus::TimedOut)
+                .await,
+        );
+        assert_eq!(store.latest_delegation(&id).await?.unwrap().status, outcome);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unsent_call_stays_claimed_and_cannot_acquire_a_late_chat() -> Result<(), Error> {
+    let root = tempdir()?;
+    let store = SqliteStore::open(&root.path().join("data")).await?;
+    let project = project(&root, "project").await?;
+    let (session, parent) = store.record_intent(&project).await?;
+    let turn = TurnId::new("turn")?;
+    let call = CallId::new("call")?;
+    store.acknowledge(&session, &parent, &turn).await?;
+    store
+        .begin_delegation(&session, &parent, &turn, &call, Target::New)
+        .await?;
+    store.record_not_sent(&session, &call).await?;
+    assert_eq!(store.latest_delegation(&session).await?, None);
+    denied(store.record_not_sent(&session, &call).await);
+    denied(
+        store
+            .record_chat(&session, &call, &ChatId::new("late")?)
+            .await,
+    );
+    denied(
+        store
+            .begin_delegation(&session, &parent, &turn, &call, Target::New)
+            .await,
+    );
+    Ok(())
+}

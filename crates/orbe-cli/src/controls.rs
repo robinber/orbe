@@ -63,7 +63,11 @@ fn status(client: &Client, local: &Local) -> io::Result<()> {
         writeln!(io::stderr(), "Send unconfirmed. New messages are blocked.")?;
     }
     for request in client.approvals() {
-        approval(request)?;
+        if let Some(call) = &request.orca {
+            local.show_preview(request, call, conversation.workspace())?;
+        } else {
+            approval(request)?;
+        }
     }
     Ok(())
 }
@@ -95,24 +99,28 @@ async fn history(client: &mut Client) -> Result<()> {
     Ok(())
 }
 
-fn report(result: std::result::Result<(), Error>, success: &str) -> Result<()> {
+pub(super) fn report(result: std::result::Result<(), Error>, success: &str) -> Result<()> {
     match result {
-        Ok(()) => writeln!(io::stderr(), "{success}")?,
-        Err(
-            error @ (Error::StaleApproval
-            | Error::UnsupportedDecision
-            | Error::EmptyDirection
-            | Error::Conversation(ConversationError::StaleTurn)
-            | Error::Rejected(_)),
-        ) => {
+        Ok(()) => Ok(writeln!(io::stderr(), "{success}")?),
+        Err(error) => control_error(error),
+    }
+}
+
+pub(super) fn control_error(error: Error) -> Result<()> {
+    match error {
+        Error::StaleApproval
+        | Error::UnsupportedDecision
+        | Error::EmptyDirection
+        | Error::Conversation(ConversationError::StaleTurn)
+        | Error::Rejected(_) => {
             writeln!(
                 io::stderr(),
                 "{error}. Use /status to check the current turn."
             )?;
+            Ok(())
         }
-        Err(error) => return Err(error.into()),
+        other => Err(other.into()),
     }
-    Ok(())
 }
 
 pub(super) async fn handle(
@@ -127,7 +135,10 @@ pub(super) async fn handle(
     match (name, args) {
         ("", "") => {}
         ("/detach", "") => return Ok(ControlFlow::Break(())),
-        ("/status", "") => status(client, local)?,
+        ("/status", "") => {
+            status(client, local)?;
+            local.refresh_delegation().await?;
+        }
         ("/history", "") => history(client).await?,
         ("/approve" | "/decline", id) if !id.is_empty() && !id.contains(char::is_whitespace) => {
             let (decision, message) = if name == "/approve" {
@@ -135,7 +146,15 @@ pub(super) async fn handle(
             } else {
                 (Decision::Decline, "Decline sent.")
             };
-            report(client.decide(id, decision).await, message)?;
+            if client
+                .approvals()
+                .iter()
+                .any(|a| a.id == id && a.orca.is_some())
+            {
+                local.orca_decision(client, id, decision).await?;
+            } else {
+                report(client.decide(id, decision).await, message)?;
+            }
         }
         ("/steer", _) | ("/interrupt", "") => {
             if let Some(turn) = client.conversation().active_turn().cloned() {

@@ -5,6 +5,7 @@
 mod approvals;
 mod controls;
 mod history;
+mod orca;
 mod rpc;
 
 use std::collections::HashSet;
@@ -17,6 +18,7 @@ use serde_json::{Value, json};
 
 use approvals::Approvals;
 pub use approvals::{Approval, Decision};
+pub use orca::{OrcaAction, OrcaCall};
 use rpc::Rpc;
 
 /// Failures do not include server messages, prompts or raw frames.
@@ -128,6 +130,8 @@ pub enum Event {
     Text(String),
     /// A server request needs a decision. Detaching leaves it unanswered.
     ApprovalPending,
+    /// Invalid dynamic tool request. Only a fixed failure reply is available.
+    UnsupportedTool(String),
     /// A pending request was resolved outside this client.
     ApprovalResolved,
     /// A terminal status.
@@ -139,6 +143,7 @@ impl fmt::Debug for Event {
         match self {
             Self::Text(_) => f.write_str("Text(..)"),
             Self::ApprovalPending => f.write_str("ApprovalPending"),
+            Self::UnsupportedTool(_) => f.write_str("UnsupportedTool(..)"),
             Self::ApprovalResolved => f.write_str("ApprovalResolved"),
             Self::Finished(id, status) => {
                 f.debug_tuple("Finished").field(id).field(status).finish()
@@ -210,7 +215,8 @@ impl Client {
                 "thread/start",
                 json!({
                     "cwd": cwd, "ephemeral": false, "sandbox": "read-only",
-                    "approvalPolicy": "untrusted", "approvalsReviewer": "user"
+                    "approvalPolicy": "untrusted", "approvalsReviewer": "user",
+                    "developerInstructions": orca::INSTRUCTIONS, "dynamicTools": [orca::spec()]
                 }),
             )
             .await?
@@ -313,11 +319,11 @@ impl Client {
                 continue;
             }
             if message.get("id").is_some() {
-                if self
-                    .approvals
-                    .register(&message, turn, self.conversation.workspace())?
+                if let Some(event) =
+                    self.approvals
+                        .register(&message, turn, self.conversation.workspace())?
                 {
-                    return Ok(Event::ApprovalPending);
+                    return Ok(event);
                 }
                 continue;
             }

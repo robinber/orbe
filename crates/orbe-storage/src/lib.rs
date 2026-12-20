@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+mod delegation;
+
 use orbe_core::storage::{PendingRequest, RequestId, Session, SessionId, Storage};
 use orbe_core::{Conversation, ConversationError, ThreadId, TurnId};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteQueryResult};
@@ -39,6 +41,9 @@ pub enum Error {
     /// A receipt or terminal event no longer matches the open request.
     #[error("the pending request has changed, reload the session")]
     StaleRequest,
+    /// The call was already handled, or its parent, target or receipt changed.
+    #[error("delegation already recorded or no longer current, check its status")]
+    DelegationConflict,
 }
 
 /// One local Orbe database. Each client serializes its writes through a single connection.
@@ -64,17 +69,21 @@ impl SqliteStore {
 
         // Serialize the version check and migration across concurrent first launches.
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        match sqlx::query_scalar("PRAGMA user_version")
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut *tx)
-            .await?
-        {
-            0 => {
-                sqlx::raw_sql(include_str!("../migrations/0001.sql"))
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            1 => {}
-            other => return Err(Error::Schema(other)),
+            .await?;
+        if !(0..=2).contains(&version) {
+            return Err(Error::Schema(version));
+        }
+        if version == 0 {
+            sqlx::raw_sql(include_str!("../migrations/0001.sql"))
+                .execute(&mut *tx)
+                .await?;
+        }
+        if version < 2 {
+            sqlx::raw_sql(include_str!("../migrations/0002.sql"))
+                .execute(&mut *tx)
+                .await?;
         }
         tx.commit().await?;
         Ok(Self { pool })
@@ -119,9 +128,9 @@ async fn project_key(workspace: &Path) -> io::Result<Vec<u8>> {
     Ok(path.into_os_string().into_vec())
 }
 
-fn require_one(result: &SqliteQueryResult) -> Result<(), Error> {
+fn require_one(result: &SqliteQueryResult, conflict: Error) -> Result<(), Error> {
     if result.rows_affected() != 1 {
-        return Err(Error::StaleRequest);
+        return Err(conflict);
     }
     Ok(())
 }
@@ -215,7 +224,7 @@ impl Storage for SqliteStore {
         .bind(request.as_str())
         .execute(&self.pool)
         .await?;
-        require_one(&result)
+        require_one(&result, Error::StaleRequest)
     }
 
     async fn abandon(&self, session: &SessionId, request: &RequestId) -> Result<(), Error> {
@@ -227,7 +236,7 @@ impl Storage for SqliteStore {
         .bind(request.as_str())
         .execute(&self.pool)
         .await?;
-        require_one(&result)
+        require_one(&result, Error::StaleRequest)
     }
 
     async fn finish_displayed(
@@ -246,13 +255,13 @@ impl Storage for SqliteStore {
         .bind(turn.as_str())
         .execute(&mut *tx)
         .await?;
-        require_one(&result)?;
+        require_one(&result, Error::StaleRequest)?;
         let result = sqlx::query("UPDATE sessions SET last_displayed = ? WHERE id = ?")
             .bind(turn.as_str())
             .bind(session.as_str())
             .execute(&mut *tx)
             .await?;
-        require_one(&result)?;
+        require_one(&result, Error::StaleRequest)?;
         tx.commit().await?;
         Ok(())
     }
