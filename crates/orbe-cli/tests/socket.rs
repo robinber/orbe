@@ -51,6 +51,9 @@ impl Fixture {
             .args(args)
             .current_dir(&cwd)
             .env("HOME", home)
+            // Tests see only a deliberately installed fake, never the developer's Orca.
+            .env("PATH", home.join("bin"))
+            .env_remove("ORCA_CLI_COMMAND")
             .stdin(Stdio::piped())
             .stdout(output)
             .stderr(Stdio::piped())
@@ -71,6 +74,7 @@ impl Fixture {
         };
         let request = fixture.receive("initialize").await?;
         assert_eq!(request["params"]["clientInfo"]["name"], "orbe");
+        assert_eq!(request["params"]["capabilities"]["experimentalApi"], true);
         fixture.reply(&request, json!({})).await?;
         fixture.receive("initialized").await?;
         Ok(fixture)
@@ -105,6 +109,11 @@ impl Fixture {
         assert_eq!(params["approvalPolicy"], "untrusted");
         assert_eq!(params["approvalsReviewer"], "user");
         assert_eq!(params["ephemeral"], false);
+        assert!(
+            params["dynamicTools"]
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "orbe_orca"))
+        );
         self.reply(&request, self.opened.clone()).await?;
         if self.opened["approvalPolicy"] == "untrusted" {
             let read = self.receive("thread/read").await?;

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 /// An identifier or turn event that cannot be applied to this conversation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConversationError {
-    /// An identifier is empty, oversized, or contains whitespace or control characters.
+    /// An identifier is empty, oversized or contains a forbidden character.
     InvalidId,
     /// The event belongs to another thread.
     WrongThread,
@@ -32,7 +32,7 @@ impl fmt::Display for ConversationError {
 impl std::error::Error for ConversationError {}
 
 macro_rules! identifier {
-    ($name:ident, $doc:literal) => {
+    ($name:ident, $doc:literal $(, $valid:path)?) => {
         #[doc = $doc]
         #[derive(Clone, Debug, Eq, Hash, PartialEq)]
         pub struct $name(String);
@@ -42,12 +42,14 @@ macro_rules! identifier {
             ///
             /// # Errors
             ///
-            /// Rejects empty IDs, whitespace, control characters and IDs over 256 bytes.
+            /// Rejects empty IDs, whitespace, control characters, IDs over 256 bytes
+            /// and values outside the identifier type's alphabet.
             pub fn new(value: impl Into<String>) -> Result<Self, ConversationError> {
                 let value = value.into();
                 if value.is_empty()
                     || value.len() > 256
                     || value.chars().any(|c| c.is_whitespace() || c.is_control())
+                    $(|| !$valid(&value))?
                 {
                     return Err(ConversationError::InvalidId);
                 }
@@ -75,6 +77,8 @@ identifier!(
 );
 identifier!(TurnId, "One turn within a runtime thread.");
 
+/// References to work delegated from the active conversation.
+pub mod delegation;
 mod dispatch;
 /// Durable session metadata and the async storage boundary.
 pub mod storage;

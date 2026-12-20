@@ -4,9 +4,10 @@ use std::hash::{BuildHasher, RandomState};
 use std::path::{Path, PathBuf};
 
 use orbe_core::TurnId;
+use orbe_core::delegation::CallId;
 use serde_json::{Value, json};
 
-use crate::{Client, Error};
+use crate::{Client, Error, Event, OrcaCall, orca};
 
 /// An explicit response to one command. No persistent grants are supported.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -31,6 +32,9 @@ pub struct Approval {
     pub can_accept: bool,
     /// An explicit refusal is available.
     pub can_decline: bool,
+    /// A valid Orca proposal must go through the separate delegation flow.
+    pub orca: Option<OrcaCall>,
+    unsupported_tool: bool,
     server_id: Value,
 }
 
@@ -43,15 +47,16 @@ impl fmt::Debug for Approval {
     }
 }
 
-fn safe_command(text: &str) -> bool {
-    !text.trim().is_empty() && !text.chars().any(|c| {
-        c.is_control() || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-    })
+pub(super) fn unsafe_character(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 impl Approval {
     fn parse(message: &Value, id: String, turn: &TurnId, workspace: &Path) -> Self {
         let params = &message["params"];
+        let tool = message["method"] == "item/tool/call";
+        let orca = if tool { OrcaCall::parse(params) } else { None };
         let command_request = message["method"] == "item/commandExecution/requestApproval"
             && params["kind"] == "command";
         let command = params["command"].as_str().filter(|_| command_request);
@@ -61,7 +66,8 @@ impl Approval {
                 .as_array()
                 .is_some_and(|choices| choices.iter().any(|value| value == choice))
         };
-        let supported = command.is_some_and(safe_command)
+        let supported = command
+            .is_some_and(|text| !text.trim().is_empty() && !text.chars().any(unsafe_character))
             && cwd.is_some_and(|cwd| Some(cwd) == workspace.to_str())
             && params["itemId"]
                 .as_str()
@@ -77,6 +83,8 @@ impl Approval {
             cwd: cwd.map(PathBuf::from),
             can_accept: supported && offered("accept"),
             can_decline: supported && offered("decline"),
+            unsupported_tool: tool && orca.is_none(),
+            orca,
             server_id: message["id"].clone(),
         }
     }
@@ -94,15 +102,16 @@ impl Approval {
 pub(super) struct Approvals {
     tokens: RandomState,
     seen: HashSet<Value>,
+    calls: HashSet<CallId>,
     pending: Vec<Approval>,
 }
 
 impl Approvals {
     fn remember(&mut self, id: &Value) -> Result<bool, Error> {
         if !id.is_i64()
-            && !id
-                .as_str()
-                .is_some_and(|id| !id.is_empty() && id.len() <= 256)
+            && !id.as_str().is_some_and(|id| {
+                !id.trim().is_empty() && id.len() <= 256 && !id.chars().any(unsafe_character)
+            })
         {
             return Err(Error::Protocol);
         }
@@ -112,12 +121,17 @@ impl Approvals {
         Ok(self.seen.insert(id.clone()))
     }
 
+    fn token(&self, message: &Value) -> String {
+        // A new connection gets a fresh token for a replayed callback.
+        format!("{:016x}", self.tokens.hash_one(message))
+    }
+
     pub(super) fn register(
         &mut self,
         message: &Value,
         turn: &TurnId,
         workspace: &Path,
-    ) -> Result<bool, Error> {
+    ) -> Result<Option<Event>, Error> {
         if message["params"]["command"]
             .as_str()
             .is_some_and(|text| text.len() > 64 * 1024)
@@ -127,9 +141,7 @@ impl Approvals {
         {
             return Err(Error::Overflow);
         }
-        // A fresh randomized token namespace on reconnect prevents an old
-        // decision from being applied to the next callback with the same ID.
-        let token = format!("{:016x}", self.tokens.hash_one(message));
+        let token = self.token(message);
         let server_id = &message["id"];
         if !self.remember(server_id)? {
             if self
@@ -140,14 +152,26 @@ impl Approvals {
                 self.resolve(server_id)?;
                 return Err(Error::Protocol);
             }
-            return Ok(false);
+            return Ok(None);
         }
         if self.pending.iter().any(|a| a.id == token) {
             return Err(Error::Protocol);
         }
-        self.pending
-            .push(Approval::parse(message, token, turn, workspace));
-        Ok(true)
+        let approval = Approval::parse(message, token, turn, workspace);
+        if let Some(proposal) = &approval.orca
+            && !self.calls.insert(proposal.call.clone())
+        {
+            self.pending
+                .retain(|a| a.orca.as_ref().is_none_or(|p| p.call != proposal.call));
+            return Err(Error::Protocol);
+        }
+        let event = if approval.unsupported_tool {
+            Event::UnsupportedTool(approval.id.clone())
+        } else {
+            Event::ApprovalPending
+        };
+        self.pending.push(approval);
+        Ok(Some(event))
     }
 
     pub(super) fn clear_pending(&mut self) {
@@ -169,13 +193,7 @@ impl Client {
         &self.approvals.pending
     }
 
-    /// Reply once to the exact callback shown to the user.
-    ///
-    /// # Errors
-    ///
-    /// Refuses stale IDs and decisions outside the offered scope. If a write
-    /// fails, reconnect to check the outcome before making another decision.
-    pub async fn decide(&mut self, id: &str, decision: Decision) -> Result<(), Error> {
+    fn checked_approval(&self, id: &str) -> Result<&Approval, Error> {
         let approval = self
             .approvals()
             .iter()
@@ -183,17 +201,106 @@ impl Client {
             .ok_or(Error::StaleApproval)?;
         self.check_turn(&approval.turn)?;
         if self.rpc.queued().any(|message| {
-            message["id"] == approval.server_id
-                || (message["method"] == "serverRequest/resolved"
-                    && message["params"]["threadId"] == self.conversation.thread_id().as_str()
-                    && message["params"]["requestId"] == approval.server_id)
+            if message["id"] == approval.server_id {
+                return self.approvals.token(message) != approval.id;
+            }
+            approval.orca.as_ref().is_some_and(|proposal| {
+                message["method"] == "item/tool/call"
+                    && message["params"]["callId"] == proposal.call.as_str()
+            }) || (message["method"] == "serverRequest/resolved"
+                && message["params"]["threadId"] == self.conversation.thread_id().as_str()
+                && message["params"]["requestId"] == approval.server_id)
         }) {
             return Err(Error::StaleApproval);
         }
-        let result = approval.result(decision)?;
-        let server_id = approval.server_id.clone();
+        Ok(approval)
+    }
+
+    async fn answer(&mut self, server_id: Value, result: Value) -> Result<(), Error> {
         self.approvals.resolve(&server_id)?;
         self.rpc.reply(server_id, result).await
+    }
+
+    /// Reply once to the exact callback shown to the user.
+    ///
+    /// # Errors
+    ///
+    /// Refuses stale IDs and decisions outside the offered scope. If a write
+    /// fails, reconnect to check the outcome before making another decision.
+    pub async fn decide(&mut self, id: &str, decision: Decision) -> Result<(), Error> {
+        let approval = self.checked_approval(id)?;
+        self.answer(approval.server_id.clone(), approval.result(decision)?)
+            .await
+    }
+
+    /// Verify that the exact proposal is still pending before acting on it.
+    ///
+    /// # Errors
+    ///
+    /// Rejects stale callbacks, shell approvals and malformed tool calls.
+    pub fn orca_call(&self, id: &str) -> Result<&OrcaCall, Error> {
+        self.checked_approval(id)?
+            .orca
+            .as_ref()
+            .ok_or(Error::UnsupportedDecision)
+    }
+
+    async fn pending_orca(&mut self, id: &str, call: &CallId) -> Result<Value, Error> {
+        self.rpc.drain_ready().await?;
+        let approval = self.checked_approval(id)?;
+        if approval
+            .orca
+            .as_ref()
+            .is_none_or(|proposal| &proposal.call != call)
+        {
+            return Err(Error::StaleApproval);
+        }
+        Ok(approval.server_id.clone())
+    }
+
+    /// Recheck a proposal immediately before each external side effect.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the connection, request, call or turn is no longer valid.
+    pub async fn check_orca(&mut self, id: &str, call: &CallId) -> Result<(), Error> {
+        self.pending_orca(id, call).await.map(drop)
+    }
+
+    /// Return the outcome for this exact proposal once. No external work runs here.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a stale or mismatched call. A failed write is never retried.
+    pub async fn reply_orca(
+        &mut self,
+        id: &str,
+        call: &CallId,
+        success: bool,
+        text: &str,
+    ) -> Result<(), Error> {
+        let server_id = self.pending_orca(id, call).await?;
+        self.answer(server_id, orca::result(success, text)).await
+    }
+
+    /// Decline an unsupported tool call without executing anything.
+    ///
+    /// # Errors
+    ///
+    /// Refuses stale IDs and callbacks that are not unsupported tools.
+    pub async fn reject_tool(&mut self, id: &str) -> Result<(), Error> {
+        let approval = self.checked_approval(id)?;
+        if !approval.unsupported_tool {
+            return Err(Error::UnsupportedDecision);
+        }
+        self.answer(
+            approval.server_id.clone(),
+            orca::result(
+                false,
+                "Unsupported tool or invalid arguments. No action was taken.",
+            ),
+        )
+        .await
     }
 }
 
@@ -283,15 +390,15 @@ mod tests {
         let first = request();
         let turn = TurnId::new("turn")?;
         let workspace = Path::new("/project");
-        assert!(approvals.register(&first, &turn, workspace)?);
-        assert!(!approvals.register(&first, &turn, workspace)?);
+        assert!(approvals.register(&first, &turn, workspace)?.is_some());
+        assert!(approvals.register(&first, &turn, workspace)?.is_none());
         let token = approvals.pending.first().ok_or(Error::Protocol)?.id.clone();
 
         let mut second = first.clone();
         second["id"] = json!("7");
-        assert!(approvals.register(&second, &turn, workspace)?);
+        assert!(approvals.register(&second, &turn, workspace)?.is_some());
         assert!(approvals.resolve(&json!(7))?);
-        assert!(!approvals.register(&first, &turn, workspace)?);
+        assert!(approvals.register(&first, &turn, workspace)?.is_none());
         assert_eq!(approvals.pending.len(), 1);
         assert_eq!(
             approvals.pending.first().ok_or(Error::Protocol)?.server_id,
@@ -299,7 +406,7 @@ mod tests {
         );
 
         let mut reconnected = Approvals::default();
-        assert!(reconnected.register(&first, &turn, workspace)?);
+        assert!(reconnected.register(&first, &turn, workspace)?.is_some());
         assert_ne!(
             reconnected.pending.first().ok_or(Error::Protocol)?.id,
             token

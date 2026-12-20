@@ -591,6 +591,7 @@ dependencies = [
  "rustix",
  "serde_json",
  "tempfile",
+ "thiserror",
  "tokio",
  "tokio-tungstenite",
 ]

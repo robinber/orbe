@@ -2,7 +2,7 @@
 
 Orbe is a planned Rust app for macOS that lets you talk to coding agents with a keyboard shortcut. Start a task, close the microphone, and come back later to ask the same agent how it went.
 
-**Status** · The macOS text client connects to a local Codex App Server. You can stream a reply, steer or interrupt work, review shell commands and reopen the same thread from the same directory. Orca delegation and voice input are planned.
+**Status** · The macOS text client connects to a local Codex App Server. You can stream a reply, steer or interrupt work, review shell commands and reopen the same thread from the same directory. Orca is an optional tool for delegated work. Voice input is planned.
 
 ## Try the text client
 
@@ -30,7 +30,7 @@ Use `--resume THREAD_ID` to attach to an existing Codex thread. Orbe verifies th
 
 | Command | Effect |
 | --- | --- |
-| `/status` | Show the attached thread, active turn and pending decisions. |
+| `/status` | Show the attached thread, active turn and pending decisions. Refresh the latest Orca receipt if available. |
 | `/history` | Show the status and last assistant message of up to eight recent turns, oldest first. |
 | `/steer TEXT` | Redirect the current turn. Orbe includes its expected ID and never starts a replacement. |
 | `/interrupt` | Ask Codex to stop the current turn. Wait for the terminal status before sending more work. |
@@ -42,9 +42,20 @@ For a supported local shell request, inspect the quoted command and directory. U
 
 Replies, including those requested with `/history`, go to stdout. Status, diagnostics, approval prompts and command previews go to stderr. End of input waits for the current turn to finish or request approval. Normal detach exits with status 0. Argument, connection and turn failures exit with status 1.
 
+## Delegate to Orca
+
+A normal conversation works without Orca. To delegate, make the `orca` executable available on Orbe’s PATH and open the project in local Orca. New Codex threads receive an `orbe_orca` tool. Opening Orbe never launches an Orca chat.
+
+1. Ask “Have Orca run two independent reviews, one on the fix and one on test coverage.” Orbe shows the local host, workspace, target and quoted assignment. Check the full text before using `/approve ID` or `/decline ID`.
+2. Approval allows one assignment to a dedicated Orca coordinator. Orbe records the chat and receipt. After the main turn finishes, ask “While they work, explain the original failure.”
+3. Run `/status`, ask for an update or reopen the same project. A short wait can end while the coordinator is still working. A coordinator reply can acknowledge work that has yet to finish. Orbe labels the latest chat message as untrusted because it can cover several requests. It cannot verify individual worker outcomes.
+4. Ask “Have the coverage reviewer reproduce the missing case.” Check the existing chat ID before approving the follow-up. If delivery was uncertain, Orbe never retries or switches chats automatically. Starting a replacement requires another explicit approval and may duplicate work.
+
+Orca runs its own agents with their own permissions. The main Codex thread’s sandbox does not govern them. Keep secrets out of assignments. The local Orca CLI receives the approved text as a command-line argument.
+
 ## Local data and recovery
 
-Orbe uses SQLx with SQLite at `$HOME/.orbe/orbe.sqlite3`. Keep this directory private and outside the workspace and Git repositories. The database holds canonical project paths, session and turn identifiers, request states, timestamps and the last displayed turn. Codex keeps the transcript. Orbe stores no prompts, replies, tool output or credentials.
+Orbe uses SQLx with SQLite at `$HOME/.orbe/orbe.sqlite3`. Keep this directory private and outside the workspace and Git repositories. The database holds canonical project paths, session and turn identifiers, request states, timestamps and the last displayed turn. Delegations add the parent request, tool call, host, chat, receipt and latest observed chat state. Codex and Orca keep their own transcripts. Orbe stores no prompts, replies, tool output or credentials.
 
 Orbe records an intent before sending. If the connection drops before acknowledgement, reopen the same project. Orbe checks the exact thread for a matching client message ID and checks again when an active turn finishes. It never automatically resends a request. If the server cannot verify the thread, check the socket and reconnect.
 
@@ -66,7 +77,7 @@ Later, after restarting Orbe, you press the shortcut again.
 
 > **You** — What still needs my attention?
 >
-> **Orbe** — The coverage review is complete. The concurrency reviewer found a possible race during shutdown.
+> **Orbe** — The coordinator reports that the coverage review is complete and the concurrency reviewer found a possible race during shutdown.
 >
 > **You** — Ask that reviewer for a minimal reproduction.
 
@@ -75,13 +86,12 @@ The last request should reach the original coordinator with its review context i
 ## How it fits together
 
 ```text
-Text client → Orbe → Codex App Server
-                │       ├── Terminal and tools
-                │       └── Orca (optional delegation)
-                └── Local session references
+Text client → Orbe → Codex App Server → Terminal and tools
+                ├── Local session references in SQLite
+                └── Orca CLI → Coordinator chat (optional)
 ```
 
-Orbe owns the conversation and tracks its workspace. Codex reasons about requests and runs tools. If a task calls for extra agents, Orbe can delegate it to Orca and keep the original conversation open. A single-agent conversation will run without Orca.
+Orbe owns the conversation and tracks its workspace. Codex reasons about requests and runs tools. If a task calls for extra agents, Orbe can delegate it to Orca and keep the original conversation open. A single-agent conversation runs without Orca.
 
 A voice session, a coordinator turn, and a background task can all end at different times. Closing the microphone should leave work running. A completed turn might only acknowledge a request. Orbe should report completion only when the coordinator has a result.
 

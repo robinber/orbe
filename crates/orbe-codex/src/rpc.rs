@@ -19,6 +19,7 @@ pub(super) struct Rpc {
     socket: WebSocketStream<UnixStream>,
     next_id: u64,
     pending: VecDeque<Value>,
+    buffered_bytes: usize,
 }
 
 impl Rpc {
@@ -26,14 +27,26 @@ impl Rpc {
         timeout(DEADLINE, async {
             let stream = UnixStream::connect(path).await?;
             let config = WebSocketConfig::default().max_message_size(Some(MAX_BYTES));
-            let (socket, _) = client_async_with_config("ws://localhost/", stream, Some(config)).await?;
-            let mut rpc = Self { socket, next_id: 1, pending: VecDeque::new() };
-            rpc.request("initialize", json!({
-                "capabilities": null, "clientInfo": {"name": "orbe", "version": env!("CARGO_PKG_VERSION")}
-            })).await?;
+            let (socket, _) =
+                client_async_with_config("ws://localhost/", stream, Some(config)).await?;
+            let mut rpc = Self {
+                socket,
+                next_id: 1,
+                pending: VecDeque::new(),
+                buffered_bytes: 0,
+            };
+            rpc.request(
+                "initialize",
+                json!({
+                    "capabilities": {"experimentalApi": true, "requestAttestation": false},
+                    "clientInfo": {"name": "orbe", "version": env!("CARGO_PKG_VERSION")}
+                }),
+            )
+            .await?;
             rpc.send(json!({"method": "initialized"})).await?;
             Ok(rpc)
-        }).await?
+        })
+        .await?
     }
 
     async fn send(&mut self, message: Value) -> Result<(), Error> {
@@ -65,16 +78,11 @@ impl Rpc {
             self.next_id += 1;
             self.send(json!({"method": method, "id": id, "params": params}))
                 .await?;
-            let mut bytes = 0;
             loop {
                 let (mut message, len) = self.read().await?;
                 // Server requests use their own IDs and may precede the reply.
                 if message.get("method").is_some() {
-                    bytes += len;
-                    if bytes > MAX_BYTES || self.pending.len() >= 1024 {
-                        return Err(Error::Overflow);
-                    }
-                    self.pending.push_back(message);
+                    self.buffer(message, len)?;
                 } else if message["id"] != id {
                     return Err(Error::Protocol);
                 } else if message.get("error").is_some() {
@@ -88,6 +96,32 @@ impl Rpc {
             }
         })
         .await?
+    }
+
+    fn buffer(&mut self, message: Value, bytes: usize) -> Result<(), Error> {
+        // Bound each backlog across successive RPCs until delivery catches up.
+        if self.pending.is_empty() {
+            self.buffered_bytes = 0;
+        }
+        if bytes > MAX_BYTES - self.buffered_bytes || self.pending.len() >= 1024 {
+            return Err(Error::Overflow);
+        }
+        self.buffered_bytes += bytes;
+        self.pending.push_back(message);
+        Ok(())
+    }
+
+    pub(super) async fn drain_ready(&mut self) -> Result<(), Error> {
+        // The socket may have become readable while another operation ran.
+        // Allow one reactor tick for readiness, retaining partial WebSocket frames.
+        while let Ok(frame) = timeout(Duration::from_millis(1), self.read()).await {
+            let (message, bytes) = frame?;
+            if !message["method"].is_string() {
+                return Err(Error::Protocol);
+            }
+            self.buffer(message, bytes)?;
+        }
+        Ok(())
     }
 
     pub(super) fn queued(&self) -> impl Iterator<Item = &Value> {
@@ -137,6 +171,7 @@ mod tests {
                 socket: WebSocketStream::from_raw_socket(socket, Role::Client, None).await,
                 next_id: 1,
                 pending: VecDeque::new(),
+                buffered_bytes: 0,
             },
             conversation,
             approvals: Approvals::default(),
@@ -273,6 +308,168 @@ mod tests {
             json!({"method":"turn/completed","params":{"threadId":"thread","turn":finished}}),
         ]);
         assert!(matches!(client.next_event().await?, Event::Finished(..)));
+        Ok(())
+    }
+
+    fn tool(id: u32) -> serde_json::Value {
+        json!({"method":"item/tool/call","id":id,"params":{
+            "threadId":"thread","turnId":"turn","namespace":null,"tool":"orbe_orca","callId":"call",
+            "arguments":{"action":"start","assignment":"Two reviews"}
+        }})
+    }
+
+    #[tokio::test]
+    async fn proposal_is_bound_to_the_exact_call_and_replies_only_once() -> Result<(), Error> {
+        use futures_util::StreamExt;
+        use orbe_core::delegation::CallId;
+
+        let (mut client, peer) = fixture().await?;
+        let mut server = WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
+        client.rpc.pending.extend([tool(1), tool(1)]);
+        assert!(matches!(client.next_event().await?, Event::ApprovalPending));
+        let id = client.approvals().first().unwrap().id.clone();
+        let proposal = client.orca_call(&id)?.clone();
+        assert_eq!(proposal.assignment, "Two reviews");
+        assert!(client.decide(&id, Decision::AcceptOnce).await.is_err());
+        assert!(client.reject_tool(&id).await.is_err());
+        assert!(
+            client
+                .reply_orca(&id, &CallId::new("other")?, true, "wrong")
+                .await
+                .is_err()
+        );
+        client
+            .reply_orca(&id, &proposal.call, true, "Receipt saved")
+            .await?;
+        let message = server.next().await.unwrap()?;
+        let response: serde_json::Value = serde_json::from_str(message.to_text()?).unwrap();
+        assert_eq!(
+            response,
+            json!({"id":1,"result":{"success":true,
+            "contentItems":[{"type":"inputText","text":"Receipt saved"}]}})
+        );
+        assert!(
+            client
+                .reply_orca(&id, &proposal.call, true, "duplicate")
+                .await
+                .is_err()
+        );
+
+        let (mut resumed, _peer) = fixture().await?;
+        resumed.rpc.pending.push_back(tool(2));
+        assert!(matches!(
+            resumed.next_event().await?,
+            Event::ApprovalPending
+        ));
+        let new_id = &resumed.approvals().first().unwrap().id;
+        assert!(resumed.orca_call(&id).is_err());
+        assert_eq!(resumed.orca_call(new_id)?.call, proposal.call);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unsupported_tool_allows_only_a_fixed_failure() -> Result<(), Error> {
+        use futures_util::StreamExt;
+        let (mut client, peer) = fixture().await?;
+        let mut server = WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
+        let mut foreign = tool(1);
+        foreign["params"]["threadId"] = json!("foreign");
+        let mut malformed = tool(2);
+        malformed["params"]["namespace"] = json!("not-local");
+        client.rpc.pending.extend([foreign, malformed]);
+        let Event::UnsupportedTool(id) = client.next_event().await? else {
+            return Err(Error::Protocol);
+        };
+        assert!(client.orca_call(&id).is_err());
+        assert!(client.decide(&id, Decision::AcceptOnce).await.is_err());
+        client.reject_tool(&id).await?;
+        let message = server.next().await.unwrap()?;
+        let reply: serde_json::Value = serde_json::from_str(message.to_text()?).unwrap();
+        assert_eq!(reply["id"], 2);
+        assert_eq!(reply["result"]["success"], false);
+        assert!(!message.to_text()?.contains("Two reviews"));
+        assert!(client.approvals().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn competing_callbacks_for_one_call_block_execution() -> Result<(), Error> {
+        let (mut client, _peer) = fixture().await?;
+        client.rpc.pending.extend([tool(1), tool(2)]);
+        assert!(matches!(client.next_event().await?, Event::ApprovalPending));
+        let id = &client.approvals().first().unwrap().id;
+        assert!(matches!(client.orca_call(id), Err(Error::StaleApproval)));
+        assert!(matches!(client.next_event().await, Err(Error::Protocol)));
+        assert!(client.approvals().is_empty());
+        Ok(())
+    }
+    #[tokio::test]
+    async fn buffered_invalidations_block_both_the_next_action_and_the_reply() -> Result<(), Error>
+    {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let mut changed = tool(7);
+        changed["params"]["arguments"]["assignment"] = json!("Other work");
+        for invalidation in [
+            json!({"method":"serverRequest/resolved","params":{"threadId":"thread","requestId":7}}),
+            json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"interrupted"}}}),
+            changed,
+            tool(8),
+        ] {
+            let (mut client, peer) = fixture().await?;
+            let mut server = WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
+            client.rpc.pending.push_back(tool(7));
+            assert!(matches!(client.next_event().await?, Event::ApprovalPending));
+            let id = client.approvals().first().unwrap().id.clone();
+            let call = client.orca_call(&id)?.call.clone();
+            client.check_orca(&id, &call).await?;
+            for frame in [
+                json!({"method":"item/agentMessage/delta","params":{"threadId":"thread",
+                    "turnId":"turn","itemId":"i","delta":"preserved"}}),
+                invalidation,
+            ] {
+                server.send(Message::text(frame.to_string())).await?;
+            }
+            assert!(client.check_orca(&id, &call).await.is_err());
+            assert!(client.reply_orca(&id, &call, true, "stale").await.is_err());
+            assert!(matches!(client.next_event().await?, Event::Text(text) if text == "preserved"));
+            assert!(matches!(
+                server.into_inner().into_std()?.read(&mut [0]),
+                Err(error) if error.kind() == ErrorKind::WouldBlock
+            ));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn finishing_a_tool_rechecks_the_socket_and_preserves_distinct_ids() -> Result<(), Error>
+    {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let (mut client, peer) = fixture().await?;
+        let mut server = WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
+        client.rpc.pending.push_back(tool(7));
+        assert!(matches!(client.next_event().await?, Event::ApprovalPending));
+        let id = client.approvals().first().unwrap().id.clone();
+        let call = client.orca_call(&id)?.call.clone();
+        let resolve = |request| {
+            Message::text(json!({
+            "method":"serverRequest/resolved","params":{"threadId":"thread","requestId":request}
+        }).to_string())
+        };
+        server.send(resolve(json!("7"))).await?;
+        client.check_orca(&id, &call).await?;
+        server.send(resolve(json!(7))).await?;
+        assert!(matches!(
+            client.reply_orca(&id, &call, true, "stale").await,
+            Err(Error::StaleApproval)
+        ));
+        assert!(matches!(
+            client.next_event().await?,
+            Event::ApprovalResolved
+        ));
         Ok(())
     }
 }

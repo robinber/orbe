@@ -1,3 +1,5 @@
+mod delegation;
+
 use super::{Fixture, Result, WAIT};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader, Lines};
