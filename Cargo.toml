@@ -32,3 +32,11 @@ panic = "deny"
 allow_attributes_without_reason = "deny"
 undocumented_unsafe_blocks = "deny"
 multiple_unsafe_ops_per_block = "deny"
+
+[workspace.dependencies]
+orbe-core = { path = "crates/orbe-core" }
+orbe-codex = { path = "crates/orbe-codex" }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54.1", features = ["net", "time"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
