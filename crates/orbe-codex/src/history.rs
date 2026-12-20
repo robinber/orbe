@@ -92,6 +92,30 @@ impl Client {
         self.rpc.request("thread/turns/list", params).await
     }
 
+    /// Return the eight most recent turns in chronological order without
+    /// changing the active turn or the displayed-history cursor.
+    ///
+    /// # Errors
+    ///
+    /// Returns runtime or protocol failures when the page cannot be verified.
+    pub async fn history(&mut self) -> Result<Vec<History>, Error> {
+        let page = self.page(PAGE_SIZE, None).await?;
+        let history = page["data"]
+            .as_array()
+            .ok_or(Error::Protocol)?
+            .iter()
+            .rev()
+            .map(History::parse)
+            .collect::<Result<Vec<_>, _>>()?;
+        if history.iter().any(|entry| {
+            self.conversation.active_turn() == Some(&entry.id) && entry.status != Status::InProgress
+        }) {
+            self.terminal_seen = true;
+            self.approvals.clear_pending();
+        }
+        Ok(history)
+    }
+
     pub(super) async fn restore(&mut self) -> Result<Option<History>, Error> {
         let page = self.page(1, None).await?;
         let Some(turn) = page["data"].as_array().ok_or(Error::Protocol)?.first() else {
@@ -103,7 +127,7 @@ impl Client {
         if history.status == Status::InProgress {
             self.rejoined = true;
         } else {
-            self.conversation.finish(&thread, &history.id)?;
+            self.finish(&thread, &history.id)?;
         }
         Ok(Some(history))
     }
@@ -132,8 +156,7 @@ impl Client {
                     self.conversation.begin(&thread, history.id.clone())?;
                     self.rejoined = true;
                 } else if self.conversation.active_turn().is_some() {
-                    self.conversation.finish(&thread, &history.id)?;
-                    self.rejoined = false;
+                    self.finish(&thread, &history.id)?;
                 }
             }
             return Ok(found);
