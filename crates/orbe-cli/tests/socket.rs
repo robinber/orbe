@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod controls;
+mod failures;
 
 use std::path::Path;
 use std::process::{Output, Stdio};
