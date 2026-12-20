@@ -1,0 +1,27 @@
+[package]
+name = "orbe-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "orbe"
+path = "src/main.rs"
+
+[dependencies]
+orbe-core.workspace = true
+orbe-codex.workspace = true
+rustix = { version = "1.1.6", features = ["event"] }
+tokio = { workspace = true, features = ["macros", "rt", "signal", "sync"] }
+
+[dev-dependencies]
+futures-util.workspace = true
+serde_json.workspace = true
+tempfile = "3.27"
+tokio = { workspace = true, features = ["io-util", "process"] }
+tokio-tungstenite.workspace = true
+
+[lints]
+workspace = true

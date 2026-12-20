@@ -1,0 +1,18 @@
+[package]
+name = "orbe-codex"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+orbe-core.workspace = true
+futures-util.workspace = true
+serde_json.workspace = true
+thiserror = "2.0.21"
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+
+[lints]
+workspace = true
