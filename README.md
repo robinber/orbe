@@ -2,7 +2,7 @@
 
 Orbe is a planned Rust app for macOS that lets you talk to coding agents with a keyboard shortcut. Start a task, close the microphone, and come back later to ask the same agent how it went.
 
-**Status** · The macOS text client connects to a local Codex App Server. You can stream a reply, detach during work and reopen the same thread from the same directory. Approval decisions, Orca delegation and voice input are planned.
+**Status** · The macOS text client connects to a local Codex App Server. You can stream a reply, steer or interrupt work, review shell commands and reopen the same thread from the same directory. Orca delegation and voice input are planned.
 
 ## Try the text client
 
@@ -26,9 +26,21 @@ Send one message per line. Type `/detach` or press Ctrl-C to leave without inter
 
 Use `--resume THREAD_ID` to attach to an existing Codex thread. Orbe verifies the directory and refuses to replace a different saved thread.
 
-Orbe asks for a read-only sandbox with network access disabled and user review of untrusted commands. It checks the workspace and effective policy before sending input. This version displays pending approvals and leaves them unanswered.
+## While a turn is running
 
-Replies go to stdout. Thread IDs, turn status and diagnostics go to stderr. End of input waits for the current turn to finish or request approval. Normal detach exits with status 0. Argument, connection and turn failures exit with status 1.
+| Command | Effect |
+| --- | --- |
+| `/status` | Show the attached thread, active turn and pending decisions. |
+| `/history` | Show the status and last assistant message of up to eight recent turns, oldest first. |
+| `/steer TEXT` | Redirect the current turn. Orbe includes its expected ID and never starts a replacement. |
+| `/interrupt` | Ask Codex to stop the current turn. Wait for the terminal status before sending more work. |
+| `/detach` | Leave the conversation without stopping the turn or answering approvals. |
+
+Orbe asks for a read-only sandbox with network access disabled and user review of untrusted commands. It checks the workspace and effective policy before sending input.
+
+For a supported local shell request, inspect the quoted command and directory. Use `/approve ID` to allow that invocation once or `/decline ID` to refuse it when Codex offers that choice. Use the ID printed beside the current request. Reconnecting issues a new ID. Plain text, silence and stale IDs never grant permission. Orbe does not grant session-wide access or change approval rules.
+
+Replies, including those requested with `/history`, go to stdout. Status, diagnostics, approval prompts and command previews go to stderr. End of input waits for the current turn to finish or request approval. Normal detach exits with status 0. Argument, connection and turn failures exit with status 1.
 
 ## Local data and recovery
 
@@ -39,6 +51,8 @@ Orbe records an intent before sending. If the connection drops before acknowledg
 If history has no matching receipt, Orbe blocks new messages. Check the thread before using the exact `/abandon REQUEST_ID` command shown by Orbe. This rechecks history, releases the unresolved local request and exits. It cannot cancel remote work. Sending the same request again could duplicate work.
 
 **Live checks with Codex CLI 0.177.4** · With the same server running and Orca absent from the client’s PATH, Orbe rejoined an active turn and continued the thread. An unanswered approval reappeared after reconnect. Cutting the connection before delivery left the send blocked until explicit release. Cutting it after Codex accepted the message but before Orbe received the receipt recovered the answer once. A deliberate follow-up reached the same conversation.
+
+In a local shell check, Orbe rejected a stale approval ID after reconnecting and accepted a single command with the current ID. The tested request offered `accept` and `cancel` with no `decline` option. Orbe used `/interrupt` to stop a separate pending command before execution. An offline socket test covers explicit refusal when Codex offers `decline`. Live checks also verified steering within one turn, interruption and history after relaunch.
 
 ## A conversation across two sessions
 

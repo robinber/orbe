@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+mod approvals;
+mod controls;
 mod history;
 mod rpc;
 
@@ -13,6 +15,8 @@ use orbe_core::storage::RequestId;
 use orbe_core::{Conversation, ConversationError, Runtime, ThreadId, TurnId};
 use serde_json::{Value, json};
 
+use approvals::Approvals;
+pub use approvals::{Approval, Decision};
 use rpc::Rpc;
 
 /// Failures do not include server messages, prompts or raw frames.
@@ -48,6 +52,15 @@ pub enum Error {
     /// The available history could not be checked in full.
     #[error("incomplete Codex history, no request was resent")]
     IncompleteHistory,
+    /// No current request has this approval ID.
+    #[error("approval is stale or no longer pending")]
+    StaleApproval,
+    /// The decision would exceed the request or the client's supported scope.
+    #[error("decision unavailable for this request")]
+    UnsupportedDecision,
+    /// Steering requires a message.
+    #[error("steering requires a message")]
+    EmptyDirection,
     /// The runtime identifier or transition is invalid.
     #[error(transparent)]
     Conversation(#[from] ConversationError),
@@ -115,6 +128,8 @@ pub enum Event {
     Text(String),
     /// A server request needs a decision. Detaching leaves it unanswered.
     ApprovalPending,
+    /// A pending request was resolved outside this client.
+    ApprovalResolved,
     /// A terminal status.
     Finished(TurnId, Status),
 }
@@ -124,6 +139,7 @@ impl fmt::Debug for Event {
         match self {
             Self::Text(_) => f.write_str("Text(..)"),
             Self::ApprovalPending => f.write_str("ApprovalPending"),
+            Self::ApprovalResolved => f.write_str("ApprovalResolved"),
             Self::Finished(id, status) => {
                 f.debug_tuple("Finished").field(id).field(status).finish()
             }
@@ -150,6 +166,9 @@ fn verify(thread: &Value, cwd: &str, expected: Option<&ThreadId>) -> Result<Thre
 pub struct Client {
     rpc: Rpc,
     conversation: Conversation,
+    approvals: Approvals,
+    // History can report completion before the live terminal event arrives.
+    terminal_seen: bool,
     // A resumed turn may already be partway through its first live message.
     rejoined: bool,
     streamed_items: HashSet<String>,
@@ -229,6 +248,8 @@ impl Client {
         let mut client = Self {
             rpc,
             conversation: Conversation::new(id, workspace.to_owned()),
+            approvals: Approvals::default(),
+            terminal_seen: false,
             rejoined: false,
             streamed_items: HashSet::new(),
         };
@@ -238,6 +259,15 @@ impl Client {
             None
         };
         Ok((client, history))
+    }
+
+    fn finish(&mut self, thread: &ThreadId, turn: &TurnId) -> Result<(), Error> {
+        self.conversation.finish(thread, turn)?;
+        self.rejoined = false;
+        self.terminal_seen = false;
+        self.streamed_items.clear();
+        self.approvals.clear_pending();
+        Ok(())
     }
 
     /// Read output from the current turn, ignoring unrelated or stale notifications.
@@ -251,10 +281,29 @@ impl Client {
             let message = self.rpc.next().await?;
             let method = string(&message["method"])?;
             let params = &message["params"];
-            let Some(turn) = self.conversation.active_turn() else {
+            let active = self.conversation.active_turn();
+            let thread = self.conversation.thread_id();
+            // Callback IDs are connection-wide. A foreign callback cannot
+            // share the response ID of a pending or future local decision.
+            if let Some(callback) = message.get("id")
+                && (self.terminal_seen
+                    || params["threadId"] != thread.as_str()
+                    || active.is_none_or(|turn| params["turnId"] != turn.as_str()))
+            {
+                if self.approvals.resolve(callback)? {
+                    return Err(Error::Protocol);
+                }
+                continue;
+            }
+            let Some(turn) = active else {
                 continue;
             };
-            let thread = self.conversation.thread_id();
+            if method == "serverRequest/resolved" && params["threadId"] == thread.as_str() {
+                if self.approvals.resolve(&params["requestId"])? {
+                    return Ok(Event::ApprovalResolved);
+                }
+                continue;
+            }
             let id = if method == "turn/completed" {
                 &params["turn"]["id"]
             } else {
@@ -264,7 +313,13 @@ impl Client {
                 continue;
             }
             if message.get("id").is_some() {
-                return Ok(Event::ApprovalPending);
+                if self
+                    .approvals
+                    .register(&message, turn, self.conversation.workspace())?
+                {
+                    return Ok(Event::ApprovalPending);
+                }
+                continue;
             }
             match method {
                 "item/agentMessage/delta" if !self.rejoined => {
@@ -290,9 +345,7 @@ impl Client {
                         return Err(Error::Protocol);
                     }
                     let (thread, turn) = (thread.clone(), turn.clone());
-                    self.conversation.finish(&thread, &turn)?;
-                    self.rejoined = false;
-                    self.streamed_items.clear();
+                    self.finish(&thread, &turn)?;
                     return Ok(Event::Finished(turn, status));
                 }
                 _ => {}

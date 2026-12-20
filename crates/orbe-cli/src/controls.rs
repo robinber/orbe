@@ -1,0 +1,178 @@
+use std::io::{self, Write};
+use std::ops::ControlFlow;
+
+use orbe_codex::{Approval, Client, Decision, Error};
+use orbe_core::{ConversationError, Runtime};
+
+use crate::session::Local;
+use crate::{Result, display};
+
+pub(super) const HELP: &str =
+    "Use /status, /history, /steer TEXT, /interrupt, /approve ID, /decline ID or /detach.";
+
+pub(super) fn approval(request: &Approval) -> io::Result<()> {
+    let mut out = io::stderr().lock();
+    writeln!(
+        out,
+        "\nApproval pending {} for turn {}",
+        request.id,
+        request.turn.as_str().escape_debug()
+    )?;
+    if let Some(command) = &request.command {
+        writeln!(out, "Command {command:?}")?;
+    }
+    if let Some(cwd) = &request.cwd {
+        writeln!(
+            out,
+            "Directory \"{}\"",
+            cwd.to_string_lossy().escape_debug()
+        )?;
+    }
+    if request.can_accept {
+        writeln!(out, "Allow once with /approve {}", request.id)?;
+    }
+    if request.can_decline {
+        writeln!(out, "Refuse with /decline {}", request.id)?;
+    }
+    if !request.can_accept && !request.can_decline {
+        writeln!(out, "No supported decision is available for this request.")?;
+    }
+    writeln!(
+        out,
+        "Use /interrupt to stop the turn or /detach to leave it unanswered."
+    )
+}
+
+fn status(client: &Client, local: &Local) -> io::Result<()> {
+    let conversation = client.conversation();
+    writeln!(
+        io::stderr(),
+        "thread {}",
+        conversation.thread_id().as_str().escape_debug()
+    )?;
+    if let Some(turn) = conversation.active_turn() {
+        writeln!(
+            io::stderr(),
+            "turn {} InProgress",
+            turn.as_str().escape_debug()
+        )?;
+    } else {
+        writeln!(io::stderr(), "No active turn.")?;
+    }
+    if local.unconfirmed() {
+        writeln!(io::stderr(), "Send unconfirmed. New messages are blocked.")?;
+    }
+    for request in client.approvals() {
+        approval(request)?;
+    }
+    Ok(())
+}
+
+async fn history(client: &mut Client) -> Result<()> {
+    let turns = match client.history().await {
+        Ok(turns) => turns,
+        Err(Error::Rejected(_)) => {
+            writeln!(io::stderr(), "Codex could not provide recent history.")?;
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if turns.is_empty() {
+        writeln!(io::stderr(), "No turns yet.")?;
+    }
+    for turn in turns {
+        writeln!(
+            io::stderr(),
+            "turn {} {:?}",
+            turn.id.as_str().escape_debug(),
+            turn.status
+        )?;
+        if let Some(reply) = turn.reply {
+            display(&reply)?;
+            display("\n")?;
+        }
+    }
+    Ok(())
+}
+
+fn report(result: std::result::Result<(), Error>, success: &str) -> Result<()> {
+    match result {
+        Ok(()) => writeln!(io::stderr(), "{success}")?,
+        Err(
+            error @ (Error::StaleApproval
+            | Error::UnsupportedDecision
+            | Error::EmptyDirection
+            | Error::Conversation(ConversationError::StaleTurn)
+            | Error::Rejected(_)),
+        ) => {
+            writeln!(
+                io::stderr(),
+                "{error}. Use /status to check the current turn."
+            )?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+pub(super) async fn handle(
+    client: &mut Client,
+    local: &mut Local,
+    line: &str,
+) -> Result<ControlFlow<()>> {
+    let text = line.trim();
+    let (name, args) = text
+        .split_once(char::is_whitespace)
+        .map_or((text, ""), |(name, rest)| (name, rest.trim_start()));
+    match (name, args) {
+        ("", "") => {}
+        ("/detach", "") => return Ok(ControlFlow::Break(())),
+        ("/status", "") => status(client, local)?,
+        ("/history", "") => history(client).await?,
+        ("/approve" | "/decline", id) if !id.is_empty() && !id.contains(char::is_whitespace) => {
+            let (decision, message) = if name == "/approve" {
+                (Decision::AcceptOnce, "One-time approval sent.")
+            } else {
+                (Decision::Decline, "Decline sent.")
+            };
+            report(client.decide(id, decision).await, message)?;
+        }
+        ("/steer", _) | ("/interrupt", "") => {
+            if let Some(turn) = client.conversation().active_turn().cloned() {
+                if name == "/steer" {
+                    report(client.steer(&turn, args).await, "Steering sent.")?;
+                } else {
+                    report(client.interrupt(&turn).await, "Interruption requested.")?;
+                }
+            } else {
+                writeln!(io::stderr(), "No active turn. Nothing sent.")?;
+            }
+        }
+        ("/abandon", id) if client.conversation().active_turn().is_none() && !id.is_empty() => {
+            local.abandon(client, id).await?;
+            return Ok(ControlFlow::Break(()));
+        }
+        _ if text.starts_with('/') => writeln!(io::stderr(), "{HELP}")?,
+        _ if client.conversation().active_turn().is_some() => {
+            writeln!(
+                io::stderr(),
+                "Turn active. Input not sent. Use /steer TEXT to redirect it."
+            )?;
+        }
+        _ if local.unconfirmed() => {
+            writeln!(
+                io::stderr(),
+                "Send unconfirmed. Input not sent. Use /detach or the exact /abandon command."
+            )?;
+        }
+        _ => {
+            let turn = local.send(client, text).await?;
+            writeln!(
+                io::stderr(),
+                "turn {} InProgress",
+                turn.as_str().escape_debug()
+            )?;
+        }
+    }
+    Ok(ControlFlow::Continue(()))
+}

@@ -3,6 +3,8 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
+mod controls;
+
 use std::path::Path;
 use std::process::{Output, Stdio};
 use std::time::Duration;
@@ -32,6 +34,10 @@ impl Fixture {
     }
 
     async fn in_home(home: Option<&Path>, args: &[&str]) -> Result<Self> {
+        Self::with_stdout(home, args, Stdio::piped()).await
+    }
+
+    async fn with_stdout(home: Option<&Path>, args: &[&str], output: Stdio) -> Result<Self> {
         let dir = tempfile::tempdir_in("/tmp")?;
         let path = dir.path().join("codex.sock");
         let home = home.unwrap_or_else(|| dir.path());
@@ -46,7 +52,7 @@ impl Fixture {
             .current_dir(&cwd)
             .env("HOME", home)
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdout(output)
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()?;
@@ -70,9 +76,13 @@ impl Fixture {
         Ok(fixture)
     }
 
-    async fn receive(&mut self, method: &str) -> Result<Value> {
+    async fn frame(&mut self) -> Result<Value> {
         let message = timeout(WAIT, self.socket.next()).await?.ok_or("closed")??;
-        let value: Value = serde_json::from_str(message.to_text()?)?;
+        Ok(serde_json::from_str(message.to_text()?)?)
+    }
+
+    async fn receive(&mut self, method: &str) -> Result<Value> {
+        let value = self.frame().await?;
         assert_eq!(value["method"], method);
         Ok(value)
     }
@@ -537,8 +547,10 @@ async fn failed_output_keeps_an_acknowledged_answer_available() -> Result<()> {
     let done = json!([{"id":"t","status":"completed","itemsView":"full","items":[
         {"type":"agentMessage","text":"Recovered"}
     ]}]);
-    let mut f = Fixture::in_home(Some(home.path()), &[]).await?;
-    drop(f.child.stdout.take());
+    // Give the child a pipe with no reader from the moment it starts.
+    let (reader, writer) = std::io::pipe()?;
+    drop(reader);
+    let mut f = Fixture::with_stdout(Some(home.path()), &[], writer.into()).await?;
     f.history(&done).await?;
     f.lookup(&done).await?;
     assert!(f.finish().await?.status.success());

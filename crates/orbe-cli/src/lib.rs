@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod controls;
 mod input;
 mod session;
 
@@ -50,7 +51,10 @@ fn display(text: &str) -> io::Result<()> {
     let mut output = io::stdout().lock();
     let safe: String = text
         .chars()
-        .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
+        .filter(|ch| {
+            (!ch.is_control() || matches!(ch, '\n' | '\t'))
+                && !matches!(ch, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
         .collect();
     output.write_all(safe.as_bytes())?;
     output.flush()
@@ -67,12 +71,17 @@ async fn interact(
         io::stderr(),
         "Codex in {}\nthread {}",
         cwd.to_string_lossy().escape_debug(),
-        client.conversation().thread_id()
+        client.conversation().thread_id().as_str().escape_debug()
     )?;
     // The final message may already be in history while the turn is still active.
     let mut fallback = None;
     if let Some(history) = history {
-        writeln!(io::stderr(), "turn {} {:?}", history.id, history.status)?;
+        writeln!(
+            io::stderr(),
+            "turn {} {:?}",
+            history.id.as_str().escape_debug(),
+            history.status
+        )?;
         if history.status == Status::InProgress {
             fallback = history.reply;
         } else {
@@ -89,31 +98,10 @@ async fn interact(
 
     let mut streamed = false;
     let mut eof = false;
-    let mut pending = false;
-    while !eof || (client.conversation().active_turn().is_some() && !pending) {
+    while !eof || (client.conversation().active_turn().is_some() && client.approvals().is_empty()) {
         tokio::select! {
-            line = lines.recv(), if !eof => {
-                let Some(line) = line else { eof = true; continue };
-                match line.trim() {
-                    "" => {}
-                    "/detach" => break,
-                    _ if client.conversation().active_turn().is_some() => {
-                        writeln!(io::stderr(), "Turn active. Wait or use /detach. Input not sent.")?;
-                    }
-                    text if text.starts_with("/abandon ") => {
-                        local.abandon(&mut client, text["/abandon ".len()..].trim()).await?;
-                        break;
-                    }
-                    _ if local.unconfirmed() => {
-                        writeln!(io::stderr(), "Send unconfirmed. Input not sent. Use /detach or the exact /abandon command.")?;
-                    }
-                    text if text.starts_with('/') => writeln!(io::stderr(), "Unknown command. Use /detach to leave.")?,
-                    text => {
-                        let turn = local.send(&mut client, text).await?;
-                        writeln!(io::stderr(), "turn {turn} InProgress")?;
-                    }
-                }
-            }
+            // Apply queued resolutions and terminal events before a typed decision.
+            biased;
             event = client.next_event() => match event? {
                 Event::Text(text) => {
                     fallback = None;
@@ -121,11 +109,14 @@ async fn interact(
                     streamed |= !text.is_empty();
                 }
                 Event::ApprovalPending => {
-                    pending = true;
-                    writeln!(io::stderr(), "Approval pending. Use /detach to leave it unanswered.")?;
+                    if let Some(request) = client.approvals().last() {
+                        controls::approval(request)?;
+                    }
+                }
+                Event::ApprovalResolved => {
+                    writeln!(io::stderr(), "Approval resolved elsewhere. Use /status to check remaining requests.")?;
                 }
                 Event::Finished(id, status) => {
-                    pending = false;
                     // A client message ID can first appear in history at completion.
                     if local.unconfirmed() || (!streamed && fallback.is_none() && status == Status::Completed) {
                         let found = local.recover(&mut client, Some(&id)).await?;
@@ -138,11 +129,17 @@ async fn interact(
                     }
                     streamed = false;
                     display("\n")?;
-                    writeln!(io::stderr(), "turn {id} {status:?}")?;
+                    writeln!(io::stderr(), "turn {} {status:?}", id.as_str().escape_debug())?;
                     local.displayed(&id).await?;
                     if status == Status::Failed {
                         return Err("Codex turn failed".into());
                     }
+                }
+            },
+            line = lines.recv(), if !eof => {
+                let Some(line) = line else { eof = true; continue };
+                if controls::handle(&mut client, &mut local, &line).await?.is_break() {
+                    break;
                 }
             }
         }
@@ -157,7 +154,7 @@ async fn interact(
 /// Returns argument, input, output and runtime failures to the binary.
 pub fn run() -> Result<()> {
     let Some(options) = options()? else {
-        return Ok(writeln!(io::stdout(), "{USAGE}")?);
+        return Ok(writeln!(io::stdout(), "{USAGE}\n{}", controls::HELP)?);
     };
     let cwd = env::current_dir()?.canonicalize()?;
     let directory = session::data_directory(&cwd)?;
