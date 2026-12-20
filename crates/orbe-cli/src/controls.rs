@@ -43,6 +43,8 @@ pub(super) fn approval(request: &Approval) -> io::Result<()> {
     )
 }
 
+const FINALIZING: &str = "Controls closed, waiting for the final event.";
+
 fn status(client: &Client, local: &Local) -> io::Result<()> {
     let conversation = client.conversation();
     writeln!(
@@ -51,9 +53,14 @@ fn status(client: &Client, local: &Local) -> io::Result<()> {
         conversation.thread_id().as_str().escape_debug()
     )?;
     if let Some(turn) = conversation.active_turn() {
+        let state = if client.awaiting_final_event() {
+            FINALIZING
+        } else {
+            "InProgress"
+        };
         writeln!(
             io::stderr(),
-            "turn {} InProgress",
+            "turn {} {state}",
             turn.as_str().escape_debug()
         )?;
     } else {
@@ -172,6 +179,9 @@ pub(super) async fn handle(
             return Ok(ControlFlow::Break(()));
         }
         _ if text.starts_with('/') => writeln!(io::stderr(), "{HELP}")?,
+        _ if client.awaiting_final_event() => {
+            writeln!(io::stderr(), "{FINALIZING} Input not sent.")?;
+        }
         _ if client.conversation().active_turn().is_some() => {
             writeln!(
                 io::stderr(),

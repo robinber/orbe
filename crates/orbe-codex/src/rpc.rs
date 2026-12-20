@@ -178,6 +178,7 @@ mod tests {
             terminal_seen: false,
             rejoined: false,
             streamed_items: HashSet::new(),
+            line_item: None,
         };
         Ok((client, peer))
     }

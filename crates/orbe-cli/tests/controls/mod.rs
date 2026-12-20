@@ -234,3 +234,72 @@ async fn stale_steer_receipt_and_a_queued_finish_cannot_target_another_turn() ->
     assert!(log.contains("No active turn"));
     Ok(())
 }
+
+#[tokio::test]
+async fn separate_messages_preserve_deltas_and_completed_text_after_rejoin() -> Result<()> {
+    for resume in [false, true] {
+        let mut f = if resume {
+            let mut f = Fixture::launch(&["--resume", "thread-1"]).await?;
+            f.history(&json!([{"id":"t","status":"inProgress","items":[]}]))
+                .await?;
+            f
+        } else {
+            let mut f = Fixture::launch(&[]).await?;
+            begin(&mut f).await?;
+            f
+        };
+        let complete = |id: &str, text: &str| {
+            json!({"method":"item/completed","params":{
+                "threadId":"thread-1","turnId":"t","item":{"id":id,"type":"agentMessage","text":text}
+            }})
+        };
+        f.send(super::delta("thread-1", "t", "Checking.")).await?;
+        f.send(complete("i", "Checking.")).await?;
+        for fragment in ["Report", " ready."] {
+            let mut delta = super::delta("thread-1", "t", fragment);
+            delta["params"]["itemId"] = json!("report");
+            f.send(delta).await?;
+        }
+        f.send(complete("report", "Report ready.")).await?;
+        f.send(complete("summary", "Two changes.\n")).await?;
+        f.send(complete("result", "Tests passed.")).await?;
+        f.send(super::completed()).await?;
+        drop(f.child.stdin.take());
+        let output = f.finish().await?;
+        assert!(output.status.success());
+        assert_eq!(
+            output.stdout,
+            b"Checking.\nReport ready.\nTwo changes.\nTests passed.\n"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn terminal_history_closes_controls_but_still_delivers_final_output() -> Result<()> {
+    let mut f = Fixture::launch(&[]).await?;
+    let mut lines = diagnostics(&mut f)?;
+    begin(&mut f).await?;
+    f.input(b"/history\n/status\n").await?;
+    f.lookup(&json!([{"id":"t","status":"completed","items":[]}]))
+        .await?;
+    until(&mut lines, "turn t Completed").await?;
+    let status = until(&mut lines, "turn t ").await?;
+    assert!(!status.contains("InProgress"));
+    assert!(status.contains("Controls closed"));
+    assert!(status.contains("waiting for the final event"));
+    f.input(b"too soon\n").await?;
+    let blocked = until(&mut lines, "Input not sent").await?;
+    assert!(!blocked.contains("/steer"));
+
+    f.send(super::delta("thread-1", "t", "Final answer"))
+        .await?;
+    f.send(super::completed()).await?;
+    until(&mut lines, "turn t Completed").await?;
+    f.input(b"/status\n/detach\n").await?;
+    until(&mut lines, "No active turn").await?;
+    let output = f.finish().await?;
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"Final answer\n");
+    Ok(())
+}

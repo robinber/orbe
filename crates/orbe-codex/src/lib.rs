@@ -177,6 +177,8 @@ pub struct Client {
     // A resumed turn may already be partway through its first live message.
     rejoined: bool,
     streamed_items: HashSet<String>,
+    // The message whose last fragment left the current line open.
+    line_item: Option<String>,
 }
 
 impl fmt::Debug for Client {
@@ -258,6 +260,7 @@ impl Client {
             terminal_seen: false,
             rejoined: false,
             streamed_items: HashSet::new(),
+            line_item: None,
         };
         let history = if resume.is_some() {
             client.restore().await?
@@ -272,8 +275,30 @@ impl Client {
         self.rejoined = false;
         self.terminal_seen = false;
         self.streamed_items.clear();
+        self.line_item = None;
         self.approvals.clear_pending();
         Ok(())
+    }
+
+    /// History has closed turn controls, but the live stream may still have output.
+    #[must_use]
+    pub fn awaiting_final_event(&self) -> bool {
+        self.terminal_seen
+    }
+
+    fn agent_text(&mut self, item: &str, text: &str) -> Event {
+        let previous = self.line_item.as_deref();
+        let separate = previous.is_some_and(|id| id != item) && !text.starts_with('\n');
+        if text.ends_with('\n') {
+            self.line_item = None;
+        } else if previous != Some(item) {
+            self.line_item = Some(item.to_owned());
+        }
+        Event::Text(if separate {
+            format!("\n{text}")
+        } else {
+            text.to_owned()
+        })
     }
 
     /// Read output from the current turn, ignoring unrelated or stale notifications.
@@ -335,14 +360,18 @@ impl Client {
                         if !self.streamed_items.contains(item) {
                             self.streamed_items.insert(item.to_owned());
                         }
-                        return Ok(Event::Text(delta.to_owned()));
+                        return Ok(self.agent_text(item, delta));
                     }
                 }
                 "item/completed" if params["item"]["type"] == "agentMessage" => {
                     self.rejoined = false;
                     let item = &params["item"];
-                    if !self.streamed_items.remove(string(&item["id"])?) {
-                        return Ok(Event::Text(string(&item["text"])?.to_owned()));
+                    let id = string(&item["id"])?;
+                    if !self.streamed_items.remove(id) {
+                        let text = string(&item["text"])?;
+                        if !text.is_empty() {
+                            return Ok(self.agent_text(id, text));
+                        }
                     }
                 }
                 "turn/completed" => {
