@@ -4,6 +4,7 @@
 
 mod rpc;
 
+use std::collections::HashSet;
 use std::fmt;
 use std::path::Path;
 
@@ -143,6 +144,7 @@ pub struct Client {
     conversation: Conversation,
     // A resumed turn may already be partway through its first live message.
     rejoined: bool,
+    streamed_items: HashSet<String>,
 }
 
 impl fmt::Debug for Client {
@@ -201,6 +203,7 @@ impl Client {
             rpc,
             conversation: Conversation::new(id, workspace.to_owned()),
             rejoined: false,
+            streamed_items: HashSet::new(),
         };
         let history = if resume.is_some() {
             client.restore().await?
@@ -289,11 +292,21 @@ impl Client {
             }
             match method {
                 "item/agentMessage/delta" if !self.rejoined => {
-                    return Ok(Event::Text(string(&params["delta"])?.to_owned()));
+                    let delta = string(&params["delta"])?;
+                    if !delta.is_empty() {
+                        let item = string(&params["itemId"])?;
+                        if !self.streamed_items.contains(item) {
+                            self.streamed_items.insert(item.to_owned());
+                        }
+                        return Ok(Event::Text(delta.to_owned()));
+                    }
                 }
-                "item/completed" if self.rejoined && params["item"]["type"] == "agentMessage" => {
+                "item/completed" if params["item"]["type"] == "agentMessage" => {
                     self.rejoined = false;
-                    return Ok(Event::Text(string(&params["item"]["text"])?.to_owned()));
+                    let item = &params["item"];
+                    if !self.streamed_items.remove(string(&item["id"])?) {
+                        return Ok(Event::Text(string(&item["text"])?.to_owned()));
+                    }
                 }
                 "turn/completed" => {
                     let status = Status::parse(&params["turn"])?;
@@ -303,6 +316,7 @@ impl Client {
                     let (thread, turn) = (thread.clone(), turn.clone());
                     self.conversation.finish(&thread, &turn)?;
                     self.rejoined = false;
+                    self.streamed_items.clear();
                     return Ok(Event::Finished(turn, status));
                 }
                 _ => {}

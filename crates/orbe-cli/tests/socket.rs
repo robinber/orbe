@@ -283,3 +283,30 @@ async fn reconnect_after_message_before_terminal_event_shows_answer_once() -> Re
     assert_eq!(output.stdout, b"Only answer\n");
     Ok(())
 }
+
+#[tokio::test]
+async fn fresh_message_prints_once_with_or_without_deltas() -> Result<()> {
+    for stream in [false, true] {
+        let mut f = Fixture::launch(&[]).await?;
+        f.start().await?;
+        f.input(b"prompt\n").await?;
+        let request = f.receive("turn/start").await?;
+        f.reply(&request, json!({"turn":{"id":"t","status":"inProgress"}}))
+            .await?;
+        if stream {
+            f.send(delta("thread-1", "t", "An")).await?;
+            f.send(delta("thread-1", "t", "swer")).await?;
+        }
+        f.send(json!({"method":"item/completed","params":{
+            "threadId":"thread-1","turnId":"t",
+            "item":{"id":"i","type":"agentMessage","text":"Answer"}
+        }}))
+        .await?;
+        f.send(completed()).await?;
+        drop(f.child.stdin.take());
+        let output = f.finish().await?;
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"Answer\n");
+    }
+    Ok(())
+}
