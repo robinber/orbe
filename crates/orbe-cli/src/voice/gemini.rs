@@ -15,8 +15,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_conf
 use super::{Incoming, Intent, Outgoing, Provider};
 use crate::Result;
 
-pub(super) const NOTICE: &str =
-    "Voice sends your held-key audio, task status and short answer excerpts to Google.";
+pub(super) const NOTICE: &str = "Voice sends your held-key audio, task status and short Codex \
+    excerpts to Google. Excerpts are unfiltered and may contain sensitive text.";
 
 const ENDPOINT: &str = "wss://generativelanguage.googleapis.com/v1beta/interactions/live";
 const ASK: &str = "ask_orbe";
