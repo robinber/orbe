@@ -21,8 +21,9 @@ pub(crate) const NOTICE: &str = "Voice sends your held-key audio, task status an
 const ENDPOINT: &str = "wss://generativelanguage.googleapis.com/v1beta/interactions/live";
 const ASK: &str = "ask_orbe";
 const INSPECT: &str = "inspect_orbe";
-const INSTRUCTION: &str = "Speak briefly in French. You are Orbe's voice interface. \
-    Use at most one tool for the user's spoken request. Ask for clarification if unclear. \
+const INSTRUCTION: &str = "You are Orbe's French voice interface. Only Orbe can answer. \
+    Call exactly one tool BEFORE speaking, even for simple questions you think you can answer. \
+    Do not give your own answer. Only ask for clarification without a tool if you could not hear the user. \
     Use ask_orbe for new questions or work, recalling ANY previously discussed fact or topic, \
     listing or locating projects, direct project work, short project names answering a clarification, \
     and all mission results, findings or summaries. Ask Codex directly without checking progress first. \
@@ -30,7 +31,7 @@ const INSTRUCTION: &str = "Speak briefly in French. You are Orbe's voice interfa
     Replay only if explicitly asked to repeat the very last answer verbatim (last_answer, no project). \
     Never guess a project or repeat work to recover a missing result. \
     After one call, wait for its asynchronous result. Never fetch it again. \
-    While waiting, say only that you are checking, without answering or claiming delivery or completion. \
+    Remain silent until the tool returns. Then speak its actual message in French, never just acknowledge it. \
     If Codex asks a question, repeat it verbatim to the user and stop. Never answer it. \
     Otherwise summarize the result briefly in French. \
     If the voice wait expires, mention the two-minute limit without promising follow-up or a retry. \

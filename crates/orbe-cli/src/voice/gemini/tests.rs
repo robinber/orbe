@@ -59,6 +59,8 @@ async fn scripted_turn(mut server: Server) -> Result<()> {
     assert_eq!(start["model"], "gemini-live-1");
     assert_eq!(start["store"], false);
     let instruction = start["system_instruction"].as_str().unwrap();
+    assert!(instruction.contains("Call exactly one tool BEFORE speaking"));
+    assert!(instruction.contains("Remain silent until the tool returns."));
     assert!(instruction.contains("ask_orbe for new questions or work"));
     assert!(instruction.contains("locating projects"));
     assert!(instruction.contains("progress of an existing task"));
