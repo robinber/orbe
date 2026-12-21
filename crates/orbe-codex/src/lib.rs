@@ -22,9 +22,7 @@ pub use orca::{OrcaAction, OrcaCall};
 use rpc::Rpc;
 
 const ANSWER_GUIDANCE: &str = "When compatible with the user's requested format, start the final \
-    answer with one short plain sentence suitable for speech. Use plain text on its own line, \
-    without Markdown, quotes or code. Leave identifiers, private data and quoted reports for later. \
-    For a requested commit, use the word commit and its short hash.";
+    answer with one short plain sentence suitable for speech on its own line.";
 
 /// Failures do not include server messages, prompts or raw frames.
 #[derive(Debug, thiserror::Error)]

@@ -6,7 +6,7 @@ use crate::session::DelegationStatus;
 use crate::{Local, Result};
 
 const MISSING: &str = "No matching recent answer is available. Check the terminal.";
-const PRIVATE: &str = "The answer is in the terminal. No spoken excerpt is available.";
+const EXCERPT_LIMIT: usize = 280;
 
 pub(super) async fn read(
     client: &mut Client,
@@ -101,101 +101,20 @@ pub(super) fn delegation(state: DelegationStatus) -> String {
 }
 
 fn spoken(reply: &str) -> String {
-    if let Some(text) = excerpt(reply) {
-        return text.into();
-    }
-    // A formatted reference alone says nothing about fault or success.
-    if let Some(rest) = reply
-        .strip_prefix("Le commit ")
-        .or_else(|| reply.strip_prefix("The commit "))
-        && let Some(word) = rest
-            .lines()
-            .next()
-            .and_then(|line| line.split_whitespace().next())
-    {
-        let hash = word.trim_matches(['*', '`']);
-        if short_hash(hash) {
-            return format!(
-                "The answer mentions commit {hash}. Check the terminal for the conclusion."
-            );
-        }
-    }
-    PRIVATE.into()
-}
-
-fn short_hash(word: &str) -> bool {
-    (7..=8).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-// Only plain opening prose. A short commit reference can be a useful
-// conclusion, but never read back an opaque identifier, path or code block.
-fn excerpt(reply: &str) -> Option<&str> {
-    let line = reply.lines().next()?.trim_end();
-    let text = line.find(". ").map_or(line, |end| &line[..=end]);
-    let body = text.strip_suffix(['.', '!', '?']).unwrap_or(text);
-    if !body.starts_with(char::is_alphabetic)
-        || text.chars().nth(280).is_some()
-        || !body
-            .chars()
-            .all(|c| c.is_alphabetic() || c.is_ascii_digit() || " ,’'-€\u{a0}\u{202f}".contains(c))
-    {
-        return None;
-    }
-    // Allow a euro suffix, including French non-breaking spaces before it.
-    // Keep the amount subject to the same numeric limits as other words.
-    for (at, symbol) in body.match_indices(['€', '\u{a0}', '\u{202f}']) {
-        let rest = &body[at + symbol.len()..];
-        if symbol == "€" {
-            if !body[..at]
-                .trim_end()
-                .ends_with(|c: char| c.is_ascii_digit())
-                || rest.starts_with(char::is_alphanumeric)
-            {
-                return None;
-            }
-        } else if !rest.starts_with('€') {
-            return None;
-        }
-    }
-    let lower = body.to_lowercase();
-    if lower.contains("mot de passe") {
-        return None;
-    }
-    let mut commit = false;
-    for word in lower
-        .split([' ', ',', '’', '\'', '-', '€', '\u{a0}', '\u{202f}'])
-        .filter(|word| !word.is_empty())
-    {
-        let hex = word.bytes().all(|b| b.is_ascii_hexdigit());
-        let hash = commit && short_hash(word);
-        if !hash
-            && (word.chars().nth(24).is_some()
-                || (hex && word.len() >= 7)
-                || (word.bytes().any(|b| b.is_ascii_digit())
-                    && (word.len() > 4 || !word.bytes().all(|b| b.is_ascii_digit()))))
-        {
-            return None;
-        }
-        if matches!(
-            word,
-            "key"
-                | "clé"
-                | "cle"
-                | "token"
-                | "jeton"
-                | "password"
-                | "secret"
-                | "secrète"
-                | "bearer"
-                | "credential"
-                | "sudo"
-                | "curl"
-        ) {
-            return None;
-        }
-        commit = word == "commit";
-    }
-    Some(text)
+    let line = reply
+        .trim_start()
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim_end();
+    let Some((limit, _)) = line.char_indices().nth(EXCERPT_LIMIT) else {
+        return line.into();
+    };
+    // Keep non-breaking spaces intact and leave room for an ellipsis.
+    let Some((prefix, _)) = line[..limit].rsplit_once([' ', '\t']) else {
+        return "Read the full answer in the terminal.".into();
+    };
+    format!("{}…", prefix.trim_end())
 }
 
 #[cfg(test)]
@@ -239,22 +158,25 @@ mod tests {
     }
 
     #[test]
-    fn a_marked_up_commit_is_only_a_reference() {
-        let reference =
-            "The answer mentions commit 5395447. Check the terminal for the conclusion.";
+    fn preserves_the_first_nonempty_line_without_rewriting_its_contents() {
         for line in [
-            "Le commit **`5395447`** (« Include the boundary in the capacity check ») a introduit la surréservation.\ndiff --git a/file b/file",
             "The commit `5395447` did not cause the issue.",
+            "Le total atteint 899 € pour 37 articles.",
+            "Le montant est de 39,50€.",
+            "Le coût est de 19\u{a0}€.",
+            "Les achats représentent 853\u{202f}€.",
+            "12345 € — **+10 %**.",
+            "The token count in src/main.rs is 123456.",
+            "Use `git status` to check the branch.",
+            "The tests pass. Deployment is pending.",
         ] {
-            assert_eq!(spoken(line), reference);
+            assert_eq!(spoken(line), line);
         }
-        for line in [
-            "The commit **abcdef1234567890** was reviewed.",
-            "Le commit **1234xyz** est en cause.",
-            "Details about the commit **5395447**.",
-        ] {
-            assert_eq!(spoken(line), PRIVATE);
-        }
+        assert_eq!(
+            spoken("1. Chiffre d’affaires : 743 €\n2. Articles : 27"),
+            "1. Chiffre d’affaires : 743 €"
+        );
+        assert_eq!(spoken("\n  Résumé\r\nMore details."), "Résumé");
     }
 
     #[test]
@@ -288,56 +210,19 @@ mod tests {
     }
 
     #[test]
-    fn reads_euro_amounts_without_exposing_private_details() {
-        for line in [
-            "Le total atteint 899 € pour 37 articles.",
-            "Le montant est de 39,50€.",
-            "Le coût est de 19\u{a0}€.",
-            "Les achats représentent 853\u{202f}€.",
-        ] {
-            assert_eq!(spoken(line), line);
-        }
-        for line in [
-            "Le prix est de 12345 €.",
-            "Le prix est de 12345€.",
-            "Le total est de 12 € avec le token abc.",
-            "La clé€ est privée.",
-            "La valeur est sec€ret.",
-            "La valeur est 123€456.",
-        ] {
-            assert_eq!(spoken(line), PRIVATE, "{line}");
-        }
-    }
-
-    #[test]
-    fn only_a_short_plain_conclusion_leaves_the_terminal() {
+    fn bounds_long_replies_at_a_word_boundary() {
+        let exact = "é".repeat(280);
+        assert_eq!(spoken(&exact), exact);
         assert_eq!(
-            excerpt("Les tests passent.\nPrivate details."),
-            Some("Les tests passent.")
+            spoken(&"é".repeat(281)),
+            "Read the full answer in the terminal."
         );
-        for text in [
-            "Le commit 5395447 a introduit le problème.",
-            "Le commit efd75e92 est en cause.",
-        ] {
-            assert_eq!(excerpt(text), Some(text));
-        }
-        for text in [
-            "diff --git a/file b/file",
-            "~~~rust",
-            "curl https://example.invalid",
-            "PASSWORD is hidden",
-            "token abc",
-            "Clé secrète",
-            "Turn abcd1234",
-            "7f35dea",
-            "Le commit 0011223344556677 est en cause.",
-            "La commande est `git status`.",
-            "/Users/example/project",
-            "Orca report: output",
-            "Connection string postgres://localhost",
-            &"one ".repeat(100),
-        ] {
-            assert_eq!(excerpt(text), None, "{text}");
-        }
+        let prefix = "é".repeat(278);
+        assert_eq!(spoken(&format!("{prefix} 12345 €")), format!("{prefix}…"));
+        let prefix = "é".repeat(276);
+        assert_eq!(
+            spoken(&format!("{prefix}\t1\u{202f}234 €")),
+            format!("{prefix}…")
+        );
     }
 }

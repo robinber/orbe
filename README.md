@@ -41,7 +41,7 @@ Replies go to stdout. Status, diagnostics and permission prompts go to stderr. E
 
 ## Try voice on macOS
 
-**Voice shares data with Google.** Orbe sends the audio captured during each press, brief status messages and selected excerpts of Codex replies. Each press starts a separate Gemini Live exchange and can consume API quota. Orbe requests `store: false` and keeps no separate recording or transcript. See [Google’s retention guidance](https://aistudio.google.com/docs/zdr). Codex receives submitted requests in the project conversation. On new threads, Orbe asks Codex to start replies with a short plain sentence when the requested format allows it.
+**Voice shares data with Google.** Orbe sends the audio captured during each press, brief status messages and short excerpts of Codex replies. Orbe does not filter the contents of these excerpts. They can include sensitive text. Each press starts a separate Gemini Live exchange and can consume API quota. Orbe requests `store: false` and keeps no separate recording or transcript. See [Google’s retention guidance](https://aistudio.google.com/docs/zdr). Codex receives submitted requests in the project conversation. On new threads, Orbe asks Codex to start replies with a short plain sentence when the requested format allows it.
 
 Use a personal [Gemini API key](https://aistudio.google.com/apikey) with access to the Generative Language API. Add it to the macOS login Keychain once. Leave `-w` last so the command prompts for the value without putting it in your shell history.
 
@@ -52,10 +52,10 @@ security add-generic-password -s orbe -a gemini -w
 
 If macOS asks for microphone access, grant access and type `/voice on`. Wait for **Ready** and the project name in the menu bar. Hold **Control + Shift + Space** to speak and release to end your turn. Pressing the shortcut during playback cuts off the spoken reply. To choose another shortcut, set `ORBE_VOICE_SHORTCUT` before launch, for example `Control+Shift+K`.
 
-Try asking in French which commit introduced a regression. Orbe shows the final transcript it submits to Codex. The terminal displays the full reply. While the exchange is open, Orbe can read a short opening sentence or let you know a decision is needed. After a decision or a long wait, ask for the last answer. Use text only for projects whose replies must stay out of Gemini. The excerpt filter cannot recognize every secret.
+Try asking in French which commit introduced a regression. Orbe shows the final transcript it submits to Codex. The terminal displays the full reply. While the exchange is open, Orbe can read a short excerpt or let you know a decision is needed. After a decision or a long wait, ask for the last answer. Use text only for projects whose replies must stay out of Gemini.
 
 - Ask for progress while a turn is active. Orbe will not queue or redirect another request.
-- To hear a reply again, reopen voice and ask for the last answer. Orbe checks that the latest turn matches the saved result. If it cannot select a short excerpt, read the answer in the terminal.
+- To hear a reply again, reopen voice and ask for the last answer. Orbe checks that the latest turn matches the saved result. It sends up to 280 characters from the first nonempty line without content filtering. That line can contain several sentences. The full answer stays in the terminal.
 - Review commands and assignments in the terminal. Voice cannot approve, decline, steer, interrupt or abandon work.
 
 Use `/voice off` to stop voice while keeping the terminal open. Neither a new press nor closing voice cancels work already sent. After sleep, a device error or a connection failure, check the terminal and use `/voice on` to try again. Orbe discards unfinished audio. If access is denied, check the [API key settings](https://aistudio.google.com/docs/api-key) and your project's access to Gemini Live. If Google reports that payment is required, check the project and balance in [AI Studio Billing](https://aistudio.google.com/billing).
