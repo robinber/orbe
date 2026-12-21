@@ -137,9 +137,25 @@ fn excerpt(reply: &str) -> Option<&str> {
         || text.chars().nth(280).is_some()
         || !body
             .chars()
-            .all(|c| c.is_alphabetic() || c.is_ascii_digit() || " ,’'-".contains(c))
+            .all(|c| c.is_alphabetic() || c.is_ascii_digit() || " ,’'-€\u{a0}\u{202f}".contains(c))
     {
         return None;
+    }
+    // Allow a euro suffix, including French non-breaking spaces before it.
+    // Keep the amount subject to the same numeric limits as other words.
+    for (at, symbol) in body.match_indices(['€', '\u{a0}', '\u{202f}']) {
+        let rest = &body[at + symbol.len()..];
+        if symbol == "€" {
+            if !body[..at]
+                .trim_end()
+                .ends_with(|c: char| c.is_ascii_digit())
+                || rest.starts_with(char::is_alphanumeric)
+            {
+                return None;
+            }
+        } else if !rest.starts_with('€') {
+            return None;
+        }
     }
     let lower = body.to_lowercase();
     if lower.contains("mot de passe") {
@@ -147,7 +163,7 @@ fn excerpt(reply: &str) -> Option<&str> {
     }
     let mut commit = false;
     for word in lower
-        .split([' ', ',', '’', '\'', '-'])
+        .split([' ', ',', '’', '\'', '-', '€', '\u{a0}', '\u{202f}'])
         .filter(|word| !word.is_empty())
     {
         let hex = word.bytes().all(|b| b.is_ascii_hexdigit());
@@ -269,6 +285,28 @@ mod tests {
         };
         assert_eq!(select(&[missing], &id), Ok(None));
         Ok(())
+    }
+
+    #[test]
+    fn reads_euro_amounts_without_exposing_private_details() {
+        for line in [
+            "Le total atteint 899 € pour 37 articles.",
+            "Le montant est de 39,50€.",
+            "Le coût est de 19\u{a0}€.",
+            "Les achats représentent 853\u{202f}€.",
+        ] {
+            assert_eq!(spoken(line), line);
+        }
+        for line in [
+            "Le prix est de 12345 €.",
+            "Le prix est de 12345€.",
+            "Le total est de 12 € avec le token abc.",
+            "La clé€ est privée.",
+            "La valeur est sec€ret.",
+            "La valeur est 123€456.",
+        ] {
+            assert_eq!(spoken(line), PRIVATE, "{line}");
+        }
     }
 
     #[test]
