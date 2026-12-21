@@ -70,7 +70,7 @@ async fn missing_or_rejected_thread_keeps_the_unconfirmed_send_recoverable() -> 
     let mut f = Fixture::in_home(Some(home.path()), &[]).await?;
     let done = receipt(&id);
     f.history(&done).await?;
-    f.lookup(&done).await?;
+    f.search(&done).await?;
     f.input(b"/detach\n").await?;
     let output = f.finish().await?;
     assert!(output.status.success());

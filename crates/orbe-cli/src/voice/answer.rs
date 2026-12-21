@@ -3,7 +3,7 @@ use orbe_core::delegation::ChatStatus;
 use orbe_core::{Runtime, TurnId};
 
 use super::{View, busy};
-use crate::session::DelegationStatus;
+use crate::session::{DelegationStatus, same_name};
 use crate::{Local, Result};
 
 const MISSING: &str = "No matching recent answer is available.";
@@ -24,7 +24,7 @@ pub(super) async fn inspect(
             && cwd
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_none_or(|n| n.to_lowercase() != name.to_lowercase())
+                .is_none_or(|n| !same_name(n, name))
         {
             return Ok("This CLI conversation belongs to a different project.".into());
         }
@@ -42,7 +42,10 @@ pub(super) async fn inspect(
         Err(reason) => {
             return Ok(turn.map_or_else(|| reason.into(), |status| format!("{status} {reason}")));
         }
-        Ok(Some(state)) => return Ok(delegation(state)),
+        // The user can hear which project was understood.
+        Ok(Some((name, state))) => {
+            return Ok(format!("Project {name:?}. {}", delegation(state)));
+        }
         Ok(None) => {}
     }
     if view != View::Status {
