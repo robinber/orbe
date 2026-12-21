@@ -123,11 +123,8 @@ impl Local {
         let project = match (self.assistant_home.as_deref(), call.project.as_deref()) {
             (None, None) => None,
             (Some(home), Some("")) if call.action == OrcaAction::Status => {
-                let report = match projects::registered(&orca::Client::local(), home).await {
-                    Ok(list) => Report::listed(projects::candidates(&list)),
-                    Err(reason) => Report::failed(reason),
-                };
-                return report.reply(client, id, &call_id).await;
+                let registry = projects::registered(&orca::Client::local(), home).await;
+                return Report::listed(registry).reply(client, id, &call_id).await;
             }
             (Some(home), Some(name)) => {
                 match projects::resolve(&orca::Client::local(), home, name).await {

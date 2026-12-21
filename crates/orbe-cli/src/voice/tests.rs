@@ -14,6 +14,13 @@ use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
 
 pub(crate) struct Server(WebSocketStream<UnixStream>);
 
+fn check_discovery(guidance: &Value) {
+    let text = guidance.as_str().unwrap_or_default();
+    assert!(text.contains("main assistant") && text.contains("orbe_orca"));
+    assert!(text.contains("read-only shell") && text.contains("Never run Orca in the shell"));
+    assert!(text.contains("working directory unchanged") && text.contains("absolute paths"));
+}
+
 impl Server {
     pub(crate) async fn frame(&mut self) -> Result<Value> {
         let message = self.0.next().await.ok_or("socket closed")??;
@@ -53,11 +60,7 @@ impl Server {
             assert_eq!(params["threadId"], "session");
             assert!(params.get("dynamicTools").is_none());
             if cwd.ends_with("Library/Application Support/Orbe/Assistant") {
-                assert!(
-                    params["developerInstructions"]
-                        .as_str()
-                        .is_some_and(|s| s.contains("main assistant"))
-                );
+                check_discovery(&params["developerInstructions"]);
             }
             server
                 .send(json!({"id":request["id"], "result":opened}))
@@ -77,6 +80,7 @@ impl Server {
                     json!(["action", "assignment", "project"])
                 );
                 assert_eq!(schema["properties"]["project"]["type"], "string");
+                check_discovery(&params["developerInstructions"]);
             } else {
                 assert_eq!(schema["required"], json!(["action", "assignment"]));
                 assert!(schema["properties"].get("project").is_none());
@@ -344,11 +348,7 @@ async fn durable_turn(home: &Path, cwd: &Path) -> Result<()> {
                 let context = &start["params"]["additionalContext"]["orbe"];
                 if cwd.ends_with("Library/Application Support/Orbe/Assistant") {
                     assert_eq!(context["kind"], "application");
-                    assert!(
-                        context["value"]
-                            .as_str()
-                            .is_some_and(|s| s.contains("orbe_orca"))
-                    );
+                    check_discovery(&context["value"]);
                 } else {
                     assert!(context.is_null());
                 }

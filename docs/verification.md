@@ -57,9 +57,11 @@ In a separate test, the local CLI accepted a message and its output was withheld
 
 ### Project selection
 
+On both a fresh and a resumed main thread, ask Codex to locate a disposable project by name with Orca unavailable. Repeat with Orca running and that directory absent from its registry. Supply an explicit path and verify that Codex checks it directly. Inspect any shell commands for read-only access from the unchanged Assistant directory. Check for clarification when the name is unknown or matches two directories. Confirm no files changed, no registration was added and no chat was started. Explicitly request an Orca assignment in the unregistered directory and verify that Orbe stops without starting the work itself.
+
 Use the main conversation with an isolated Orca profile. The local adapter expects the complete `orca worktree list --environment local --json` response, including host scope, truncation status and each local worktree’s top-level `instanceId`.
 
-1. Register two distinct projects and two directories with the same name under different parents. Include a stale entry. Ask for the available projects on both a fresh thread and a resumed main thread. Check that the names refer to existing local directories and no shell approval appears.
+1. Register two distinct projects and two directories with the same name under different parents. Include a stale entry. Ask for the projects registered in Orca on both a fresh thread and a resumed main thread. Check that the names refer to existing local directories and no shell approval appears.
 2. Ask for a review by the shared name. Expect a clarification and no launch or send. Identify one parent and compare the exact directory and assignment in the capsule. Decline and check that no new chat exists.
 3. Approve separate assignments in the two distinct projects. Ask an unrelated question while the workers run. Reopen the app and ask for progress and findings in the first project. Check the original chat and receipt. Confirm that a follow-up targets that same chat. Ask about a missing project and check that Orbe gives no result from another project.
 4. Change a worktree registration while its approval is pending. Check that accepting the old proposal sends nothing. The offline fixture also replaces the instance during chat launch and during a follow-up database commit. A follow-up stopped before dispatch must leave the previous receipt available once the original registration returns.
