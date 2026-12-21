@@ -107,7 +107,7 @@ struct Review {
     id: String,
     title: &'static str,
     details: String,
-    accept: bool,
+    accept: Option<&'static str>,
     decline: bool,
 }
 
@@ -129,7 +129,17 @@ impl Review {
                 format!(
                     "{destination}\nOrca agents use their own permissions.\n\nAssignment\n{assignment}"
                 ),
+                Some("Allow once"),
                 true,
+            )
+        } else if let Some((path, reason)) = request.project_write() {
+            (
+                "Project write access",
+                format!(
+                    "Directory \"{}\"\nCodex can change files here for this turn only. Network access stays off.\n\nReason\n{reason:?}",
+                    path.to_string_lossy().escape_debug()
+                ),
+                Some("Allow for this turn"),
                 true,
             )
         } else {
@@ -154,7 +164,7 @@ impl Review {
             (
                 "Codex command",
                 format!("Directory {directory}\n{warning}\n\nCommand\n{command}"),
-                request.can_accept,
+                request.can_accept.then_some("Allow once"),
                 request.can_decline,
             )
         };
@@ -169,9 +179,7 @@ impl Review {
 
     fn action(&self, allow: bool) -> Option<String> {
         let verb = if allow {
-            if !self.accept {
-                return None;
-            }
+            self.accept?;
             "/approve"
         } else if self.decline {
             "/decline"

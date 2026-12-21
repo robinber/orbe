@@ -280,8 +280,12 @@ impl Content {
                 &request.details,
             )?);
             let mut x = w - 135.0;
-            if let Some(action) = request.action(true) {
-                content.button(&view, rect(x, 14.0, 120.0, 32.0), "Allow once", action);
+            if let Some(title) = request.accept
+                && let Some(action) = request.action(true)
+            {
+                let width = if title == "Allow once" { 120.0 } else { 154.0 };
+                x = w - width - 15.0;
+                content.button(&view, rect(x, 14.0, width, 32.0), title, action);
                 x -= 125.0;
             }
             if let Some(action) = request.action(false) {

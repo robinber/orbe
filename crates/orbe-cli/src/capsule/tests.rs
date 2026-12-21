@@ -191,6 +191,139 @@ async fn each_card_targets_only_the_displayed_command_or_assignment() -> Result<
     Ok(())
 }
 
+async fn start_direct(server: &mut Server, turn: &str, resume: bool) -> Result<()> {
+    let start = server.frame().await?;
+    assert_eq!(start["method"], "turn/start");
+    let params = &start["params"];
+    for key in ["cwd", "approvalPolicy", "sandboxPolicy"] {
+        assert!(params.get(key).is_none());
+    }
+    if resume {
+        assert!(
+            params["additionalContext"]["orbe"]["value"]
+                .as_str()
+                .is_some_and(|s| s.contains("request_permissions"))
+        );
+    }
+    server
+        .send(json!({"id":start["id"],"result":{"turn":{"id":turn}}}))
+        .await
+}
+
+async fn reject_escalations(server: &mut Server, turn: &str, cwd: &Path) -> Result<()> {
+    for (id, method) in [
+        (12, "item/commandExecution/requestApproval"),
+        (13, "item/fileChange/requestApproval"),
+    ] {
+        server
+            .send(json!({"method":method,"id":id,
+            "params":{"threadId":"session","turnId":turn,"itemId":"command",
+                "kind":"command","environmentId":"local","cwd":cwd,"command":"run",
+                "availableDecisions":["accept","decline","cancel"]}}))
+            .await?;
+        assert_eq!(
+            server.frame().await?,
+            json!({"id":id,"result":{"decision":"decline"}})
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn finder_keeps_the_spoken_answer_after_a_project_write_decision() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().canonicalize()?;
+    let cwd = crate::app::workspace(&home)?;
+    let directory = home.join(".orbe");
+    let project = home.join("Atlas");
+    std::fs::create_dir(&project)?;
+    std::fs::create_dir(home.join("private"))?;
+    let socket = home.join("private/server");
+    let listener = UnixListener::bind(&socket)?;
+    let options = Options {
+        socket,
+        resume: None,
+        voice: true,
+    };
+    for (turn, accept, replace) in [
+        ("first", true, false),
+        ("second", false, false),
+        ("third", true, true),
+    ] {
+        let resume = turn != "first";
+        let port = Port::default();
+        let (lines, clicks) = Lines::new(None);
+        let (switch, mut enabled) = watch::channel(false);
+        let verify = async {
+            let mut server = Server::connect(&listener, &cwd, resume, "on-request").await?;
+            enabled.changed().await?;
+            let mut replies = crate::voice::tests::ask(&port, "Fix the Atlas test");
+            start_direct(&mut server, turn, resume).await?;
+            assert!(replies.recv().await.is_some());
+            let permissions = json!({"fileSystem":{"write":[project],
+                "entries":[{"path":{"type":"path","path":project},"access":"write"}]}});
+            let request = json!({"method":"item/permissions/requestApproval","id":9,
+                "params":{"threadId":"session","turnId":turn,"itemId":"permission","environmentId":"local",
+                    "cwd":cwd,"reason":"Fix the calculation","permissions":permissions}});
+            server.send(request.clone()).await?;
+            let card = review(&port.capsule, "Fix the calculation").await;
+            assert!(card.details.contains(project.to_str().unwrap()));
+            assert!(card.details.contains("this turn"));
+            assert_eq!(card.accept, Some("Allow for this turn"));
+            assert!(replies.try_recv().is_err());
+            if replace {
+                std::fs::rename(&project, home.join("previous"))?;
+                std::fs::create_dir(&project)?;
+            }
+            clicks.send(card.action(accept).unwrap()).await?;
+            let response = server.frame().await?;
+            let expected = if accept && !replace {
+                permissions
+            } else {
+                json!({})
+            };
+            assert_eq!(
+                response,
+                json!({"id":9,"result":{"permissions":expected,"scope":"turn"}})
+            );
+            let mut repeated = request;
+            repeated["id"] = json!(10);
+            server.send(repeated).await?;
+            assert_eq!(
+                server.frame().await?,
+                json!({"id":10,"result":{"permissions":{},"scope":"turn"}})
+            );
+            reject_escalations(&mut server, turn, &cwd).await?;
+            server
+                .send(json!({"method":"item/agentMessage/delta",
+                "params":{"threadId":"session","turnId":turn,"itemId":"answer","delta":"Done"}}))
+                .await?;
+            server
+                .send(json!({"method":"turn/completed",
+                "params":{"threadId":"session","turn":{"id":turn,"status":"completed"}}}))
+                .await?;
+            let summary = if accept && !replace {
+                "Tests passed."
+            } else {
+                "No edits."
+            };
+            server.answer(turn, summary).await?;
+            assert_eq!(replies.recv().await.as_deref(), Some(summary));
+            clicks.send("/detach".into()).await?;
+            clicks.closed().await;
+            Result::Ok(())
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::try_join!(
+                interact(&options, &cwd, &directory, lines, switch, &port),
+                verify
+            )
+        })
+        .await??;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn finder_keeps_controls_open_without_stdin_and_cli_preserves_eof() -> Result<()> {
     use futures_util::FutureExt;

@@ -105,7 +105,8 @@ async fn interact(
     voice: watch::Sender<bool>,
     port: &voice::Port,
 ) -> Result<()> {
-    let (mut local, mut client, history) = Local::connect(options, cwd, directory).await?;
+    let (mut local, mut client, history) =
+        Local::connect(options, cwd, directory, lines.finder()).await?;
     writeln!(
         io::stderr(),
         "Codex in {}\nthread {}",
@@ -177,7 +178,9 @@ async fn interact(
             },
             line = lines.recv(), if !eof => {
                 let Some(line) = line else { eof = true; continue };
-                delivery.typed(port, &line);
+                if !lines.finder() {
+                    delivery.typed(port, &line);
+                }
                 if voice::toggle(&line, options.voice, &voice)? {
                     continue;
                 }

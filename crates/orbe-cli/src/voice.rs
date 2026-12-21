@@ -151,7 +151,10 @@ impl Delivery {
     }
 
     pub(super) fn approval(&mut self, client: &Client) {
-        if client.has_current_approval()
+        // A Finder project grant is handled on screen. Keep the spoken update for the answer.
+        if client
+            .current_approval()
+            .is_some_and(|request| request.project_write().is_none())
             && let Some(id) = client.conversation().active_turn()
             && let Some((_, replies)) = self.0.take_if(|(pending, _)| pending == id)
         {

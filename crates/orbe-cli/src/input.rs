@@ -20,6 +20,10 @@ impl Lines {
         (Self { terminal, clicks }, send)
     }
 
+    pub(super) fn finder(&self) -> bool {
+        self.terminal.is_none()
+    }
+
     pub(super) async fn recv(&mut self) -> Option<String> {
         let Some(terminal) = &mut self.terminal else {
             return self.clicks.recv().await;
