@@ -49,4 +49,6 @@ In a separate test, the local CLI accepted a message and its output was withheld
 
 ## Limits
 
-The live checks cover client restarts with a running local server. They do not establish that running work survives a server shutdown or machine restart. Request recovery checks at most 32 pages of eight turns. If the history is incomplete or ambiguous, the pending request stays blocked. Orca can still act on a command dispatched before a cancellation arrives. Lost receipts, missing threads and worker failures are also exercised offline.
+The live checks cover client restarts with a running local server. They do not establish that running work survives a server shutdown or machine restart. Orca can still act on a command dispatched before a cancellation arrives.
+
+Recovery checks at most 32 pages of eight turns. Without a saved turn ID, Orbe needs the full history to verify a unique match. If the scan reaches that limit with more pages remaining, finds conflicting matches or cannot locate an acknowledged turn, startup exits before `/abandon` is available. The request remains pending and Orbe sends nothing. Reconnecting can only resolve it once the server supplies enough evidence.

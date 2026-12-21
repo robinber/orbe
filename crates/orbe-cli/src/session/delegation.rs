@@ -3,7 +3,7 @@ use std::path::Path;
 
 use orbe_codex::{Approval, Client, Decision, Error, OrcaAction, OrcaCall};
 use orbe_core::Runtime;
-use orbe_core::delegation::{CallId, ChatId, Delegation, DelegationStore, Target};
+use orbe_core::delegation::{CallId, ChatId, ChatStatus, Delegation, DelegationStore, Target};
 use orbe_core::storage::{Session, SessionId};
 
 use super::Local;
@@ -11,6 +11,9 @@ use crate::{Result, controls, orca};
 
 mod status;
 use status::Report;
+
+const FENCED: &str =
+    "The Orca conversation was replaced. Starting a new chat requires explicit approval.";
 
 // Keep the exact destination shown for this token. The runtime owns the assignment.
 pub(super) struct Preview {
@@ -133,6 +136,13 @@ impl Local {
         {
             return Err("Orca delegation already recorded. Do not retry.");
         }
+        if call.action == OrcaAction::FollowUp
+            && previous
+                .as_ref()
+                .is_some_and(|d| d.status == ChatStatus::Fenced)
+        {
+            return Err(FENCED);
+        }
         let preview = Preview {
             id: request.id.clone(),
             previous,
@@ -228,10 +238,18 @@ impl Local {
             ));
         }
         let orca = orca::Client::local();
+        if let Err(error) = client.check_orca(&preview.id, &call.call).await {
+            if let Err(reason) = self.store.record_not_sent(id, &call.call).await {
+                writeln!(
+                    io::stderr(),
+                    "No Orca command ran, but delivery remains unconfirmed in storage ({reason})."
+                )?;
+            }
+            return Err(error);
+        }
         let chat = match target {
             Target::FollowUp(chat) => chat.clone(),
             Target::New => {
-                client.check_orca(&preview.id, &call.call).await?;
                 let chat = match orca.launch(client.conversation().workspace()).await {
                     Ok(chat) => chat,
                     Err(error) => {
@@ -243,11 +261,11 @@ impl Local {
                         "could not save the new chat, no assignment sent",
                     ));
                 }
+                // A terminal event or request resolution can arrive while Orca starts.
+                client.check_orca(&preview.id, &call.call).await?;
                 chat
             }
         };
-        // A terminal event or request resolution can arrive while Orca starts.
-        client.check_orca(&preview.id, &call.call).await?;
         let receipt = match orca.send(&chat, &call.assignment).await {
             Ok(receipt) => receipt,
             Err(error) if matches!(target, Target::FollowUp(_)) => {

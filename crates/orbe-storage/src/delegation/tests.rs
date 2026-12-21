@@ -242,8 +242,8 @@ async fn a_late_wait_never_downgrades_a_verified_chat_outcome() -> Result<(), Er
         ChatStatus::Shared,
         ChatStatus::Failed,
         ChatStatus::Refused,
-        ChatStatus::Fenced,
         ChatStatus::Interrupted,
+        ChatStatus::Fenced,
     ]
     .into_iter()
     .enumerate()
@@ -277,6 +277,19 @@ async fn a_late_wait_never_downgrades_a_verified_chat_outcome() -> Result<(), Er
         );
         assert_eq!(store.latest_delegation(&id).await?.unwrap().status, outcome);
     }
+    // The latest receipt is fenced. Earlier receipts for the same chat cannot authorize reuse.
+    let (id, parent) = store.record_intent(&project).await?;
+    let turn = TurnId::new("next")?;
+    let call = CallId::new("next")?;
+    store.acknowledge(&id, &parent, &turn).await?;
+    denied(
+        store
+            .begin_delegation(&id, &parent, &turn, &call, Target::FollowUp(&chat))
+            .await,
+    );
+    store
+        .begin_delegation(&id, &parent, &turn, &call, Target::New)
+        .await?;
     Ok(())
 }
 

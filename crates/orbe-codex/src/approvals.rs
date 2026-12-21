@@ -193,6 +193,14 @@ impl Client {
         &self.approvals.pending
     }
 
+    /// A callback may already be invalidated by a queued resolution or terminal event.
+    #[must_use]
+    pub fn has_current_approval(&self) -> bool {
+        self.approvals()
+            .iter()
+            .any(|approval| self.checked_approval(&approval.id).is_ok())
+    }
+
     fn checked_approval(&self, id: &str) -> Result<&Approval, Error> {
         let approval = self
             .approvals()

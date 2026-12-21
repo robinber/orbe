@@ -41,6 +41,10 @@ case "$2" in
     printf '{"ok":true,"result":{"status":"accepted","receipt":{"kind":"chat","orcaSessionId":"chat-A","requestId":"%s"}}}' "$receipt" ;;
   wait)
     [ "$3" = first ]
+    if [ -f "$HOME/fenced" ]; then
+        echo '{"ok":true,"result":{"requestId":"first","orcaSessionId":"chat-A","status":"fenced"}}'
+        exit 1
+    fi
     if [ ! -f "$HOME/replied" ]; then
         echo '{"ok":true,"result":{"requestId":"first","orcaSessionId":"chat-A","status":"timed_out"}}'
         exit 2
@@ -307,7 +311,8 @@ async fn stale_callback_during_launch_prevents_both_send_and_tool_reply() -> Res
         f.send(invalidation).await?;
         unblock.write_all(b"go\n").await?;
         if !conflict {
-            f.input(b"/detach\n").await?;
+            f.input(b"/status\n/detach\n").await?;
+            until(&mut lines, "Unconfirmed delivery").await?;
         }
         // Fixture::finish also rejects any unexpected WebSocket reply.
         let output = f.finish().await?;

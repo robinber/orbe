@@ -60,7 +60,9 @@ Use a running local Orca installation with this project already open as a worksp
 1. Ask “Have Orca run two independent read-only reviews, one on the fix and one on test coverage.” Orbe shows the proposed assignment, workspace and destination. Check them before using `/approve ID`. A single coordinator handles the combined assignment.
 2. After Codex finishes that turn, ask “While they work, explain the original failure.” This stays in the original conversation. Closing the client leaves the delegation running.
 3. Reopen the project, type `/status` or ask Orbe for an update. A receipt confirms acceptance by the chat. The coordinator can reply before the workers finish. Its latest message may cover several requests. Orbe identifies it as untrusted and cannot independently verify individual worker outcomes.
-4. Ask “Have the coverage reviewer reproduce the missing case.” Check the existing chat ID before approving the follow-up. If the executable is missing or permission to launch it is denied, the last confirmed chat stays available. If delivery is uncertain, Orbe blocks follow-ups to avoid assuming that the message arrived. A new chat requires explicit approval and could duplicate earlier work.
+4. Ask “Have the coverage reviewer reproduce the missing case.” Check the existing chat ID before approving the follow-up. If Codex withdraws the request before Orbe starts the first Orca command, the last confirmed chat stays available. The same applies if the executable is missing or launch permission is denied.
+
+Orbe blocks follow-ups when delivery is uncertain or the latest receipt is marked `fenced`. A fence means Orca replaced the conversation, even if the chat ID stayed the same. A new chat requires explicit approval and could duplicate earlier work.
 
 Orca agents use their own permissions. The Codex sandbox for the main thread does not govern them. Keep secrets out of assignments. The local Orca CLI receives approved text as a command-line argument.
 

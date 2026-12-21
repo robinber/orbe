@@ -100,7 +100,8 @@ async fn interact(
 
     let mut streamed = false;
     let mut eof = false;
-    while !eof || (client.conversation().active_turn().is_some() && client.approvals().is_empty()) {
+    while !eof || (client.conversation().active_turn().is_some() && !client.has_current_approval())
+    {
         tokio::select! {
             // Apply queued resolutions and terminal events before a typed decision.
             biased;
