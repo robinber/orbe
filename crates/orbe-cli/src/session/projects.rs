@@ -1,5 +1,6 @@
 //! Resolve a user-supplied project against the complete local Orca registry.
 
+use std::ops::Range;
 use std::path::Path;
 
 use orbe_core::delegation::Project;
@@ -24,42 +25,74 @@ pub(super) fn spoken<'a>(
     transcript: &str,
     selector: Option<&str>,
 ) -> Result<Option<&'a str>, &'static str> {
-    let text = transcript.to_lowercase();
-    let mut heard = None;
-    for path in projects {
+    let mut mentioned = Vec::new();
+    for (index, path) in projects.iter().enumerate() {
         let Some((_, name)) = path.rsplit_once('/') else {
             return Err(CLARIFY);
         };
-        let target = if mentions(transcript, path) {
-            path.as_str()
-        } else if mentions(&text, &name.to_lowercase()) {
-            name
-        } else {
+        let mut target = path.as_str();
+        let mut spans = mentions(transcript, path, |a, b| a == b);
+        if spans.is_empty() {
+            target = name;
+            spans = mentions(transcript, name, same_letter);
+        }
+        mentioned.extend(spans.into_iter().map(|span| (span, index, target, name)));
+    }
+    // "Lexis training" means lexis-training, never the lexis inside it.
+    let nested = |span: &Range<usize>| {
+        mentioned.iter().any(|(other, ..)| {
+            other.start <= span.start && span.end <= other.end && span.len() < other.len()
+        })
+    };
+    let mut heard = None;
+    for (span, index, target, name) in &mentioned {
+        if nested(span) {
             continue;
-        };
-        if heard.replace(target).is_some()
-            || selector.is_some_and(|s| s != target && s.to_lowercase() != name.to_lowercase())
+        }
+        if heard.is_some_and(|(other, _)| other != index)
+            || selector.is_some_and(|s| s != *target && !same_name(s, name))
         {
             return Err(CLARIFY);
         }
+        heard = Some((index, *target));
     }
     if selector.is_some() && heard.is_none() {
         return Err(CLARIFY);
     }
-    Ok(heard)
+    Ok(heard.map(|(_, target)| target))
 }
 
-fn mentions(text: &str, name: &str) -> bool {
+// Speech rarely keeps the separators of a directory name.
+fn same_letter(a: char, b: char) -> bool {
+    let separator = |c: char| c.is_whitespace() || matches!(c, '-' | '_');
+    (separator(a) && separator(b)) || a.to_lowercase().eq(b.to_lowercase())
+}
+
+pub(crate) fn same_name(a: &str, b: &str) -> bool {
+    a.chars().count() == b.chars().count()
+        && a.chars().zip(b.chars()).all(|(a, b)| same_letter(a, b))
+}
+
+fn mentions(text: &str, name: &str, same: fn(char, char) -> bool) -> Vec<Range<usize>> {
     let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '/' | '.');
-    !name.is_empty()
-        && text.match_indices(name).any(|(index, _)| {
-            let rest = &text[index + name.len()..];
-            !text[..index].ends_with(part)
-                && (!rest.starts_with(part)
-                    || rest
-                        .strip_prefix('.')
-                        .is_some_and(|s| s.is_empty() || s.starts_with(char::is_whitespace)))
+    if name.is_empty() {
+        return Vec::new();
+    }
+    text.char_indices()
+        .filter_map(|(start, _)| {
+            let mut rest = text[start..].chars();
+            let matches = name
+                .chars()
+                .all(|expected| rest.next().is_some_and(|c| same(c, expected)));
+            let rest = rest.as_str();
+            let ends = !rest.starts_with(part)
+                || rest
+                    .strip_prefix('.')
+                    .is_some_and(|s| s.is_empty() || s.starts_with(char::is_whitespace));
+            (matches && ends && !text[..start].ends_with(part))
+                .then(|| start..text.len() - rest.len())
         })
+        .collect()
 }
 
 fn allowed(home: &Path, path: &Path) -> bool {

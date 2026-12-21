@@ -12,7 +12,9 @@ use tokio_tungstenite::{WebSocketStream, client_async_with_config};
 use crate::Error;
 
 const DEADLINE: Duration = Duration::from_secs(15);
-const MAX_BYTES: usize = 8 * 1024 * 1024;
+const MAX_BACKLOG: usize = 8 * 1024 * 1024;
+// A reply can hold every item of a turn, including command output, in a single frame.
+const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 
 /// A single writer with at most one outstanding client request.
 pub(super) struct Rpc {
@@ -26,7 +28,9 @@ impl Rpc {
     pub(super) async fn connect(path: &Path) -> Result<Self, Error> {
         timeout(DEADLINE, async {
             let stream = UnixStream::connect(path).await?;
-            let config = WebSocketConfig::default().max_message_size(Some(MAX_BYTES));
+            let config = WebSocketConfig::default()
+                .max_message_size(Some(MAX_MESSAGE))
+                .max_frame_size(Some(MAX_MESSAGE));
             let (socket, _) =
                 client_async_with_config("ws://localhost/", stream, Some(config)).await?;
             let mut rpc = Self {
@@ -103,7 +107,7 @@ impl Rpc {
         if self.pending.is_empty() {
             self.buffered_bytes = 0;
         }
-        if bytes > MAX_BYTES - self.buffered_bytes || self.pending.len() >= 1024 {
+        if bytes > MAX_BACKLOG - self.buffered_bytes || self.pending.len() >= 1024 {
             return Err(Error::Overflow);
         }
         self.buffered_bytes += bytes;

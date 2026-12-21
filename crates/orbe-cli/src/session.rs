@@ -12,7 +12,7 @@ use orbe_storage::SqliteStore;
 
 use crate::{Options, Result};
 pub(crate) use delegation::status::{DelegationStatus, Observation, ReceiptObserver};
-pub(crate) use projects::Worktrees;
+pub(crate) use projects::{Worktrees, same_name};
 
 pub(super) const ASSISTANT: &str = "Library/Application Support/Orbe/Assistant";
 
@@ -108,12 +108,14 @@ impl Local {
         let Some(Session {
             id: session,
             pending: Some(request),
+            last_displayed,
             ..
         }) = &mut self.session
         else {
             return Ok(None);
         };
-        let Some(found) = client.recover(request).await? else {
+        // An answer is displayed only once its turn ended, before the next send.
+        let Some(found) = client.recover(request, last_displayed.as_ref()).await? else {
             if request.turn.is_some() {
                 return Err(
                     "acknowledged turn missing from history, reconnect to check again".into(),
@@ -180,6 +182,7 @@ impl Local {
         let Some(Session {
             id: session,
             pending: Some(request),
+            last_displayed,
             ..
         }) = &self.session
         else {
@@ -188,7 +191,11 @@ impl Local {
         if request.turn.is_some() || id != request.id.as_str() {
             return Err("expected the current unconfirmed request ID".into());
         }
-        if client.recover(request).await?.is_some() {
+        if client
+            .recover(request, last_displayed.as_ref())
+            .await?
+            .is_some()
+        {
             return Err("the send now appears in history, reconnect to recover it".into());
         }
         self.store.abandon(session, &request.id).await?;

@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use orbe_core::storage::PendingRequest;
 use orbe_core::{ConversationError, TurnId};
 use serde_json::{Value, json};
@@ -7,8 +9,17 @@ use crate::{Client, Error, History, Status, string};
 const PAGE_SIZE: u32 = 8;
 const MAX_PAGES: usize = 32;
 
+// Turn IDs and states only.
+const BARE: &str = "notLoaded";
+// The first user message and the final answer, without command output.
+const SUMMARY: &str = "summary";
+const FULL: &str = "full";
+
 fn items(turn: &Value) -> Result<&[Value], Error> {
-    if turn.get("itemsView").is_some_and(|view| view != "full") {
+    if turn
+        .get("itemsView")
+        .is_some_and(|view| view != FULL && view != SUMMARY)
+    {
         return Err(Error::IncompleteHistory);
     }
     turn["items"]
@@ -45,7 +56,8 @@ fn scan_page(
         let matches = if let Some(id) = &pending.turn {
             usize::from(string(&turn["id"])? == id.as_str())
         } else {
-            if turn["itemsView"] != "full" {
+            // A summary omits messages added to a turn that was already running.
+            if turn["itemsView"] != FULL {
                 return Err(Error::IncompleteHistory);
             }
             items(turn)?
@@ -73,6 +85,10 @@ fn scan_page(
     if pending.turn.is_some() && found.is_some() {
         return Ok(None);
     }
+    next_cursor(page)
+}
+
+fn next_cursor(page: &Value) -> Result<Option<String>, Error> {
     match page.get("nextCursor") {
         Some(Value::Null) => Ok(None),
         Some(Value::String(cursor)) if !cursor.is_empty() => Ok(Some(cursor.clone())),
@@ -81,10 +97,10 @@ fn scan_page(
 }
 
 impl Client {
-    async fn page(&mut self, limit: u32, cursor: Option<&str>) -> Result<Value, Error> {
+    async fn page(&mut self, view: &str, limit: u32, cursor: Option<&str>) -> Result<Value, Error> {
         let mut params = json!({
             "threadId": self.conversation.thread_id().as_str(),
-            "itemsView": "full", "sortDirection": "desc", "limit": limit
+            "itemsView": view, "sortDirection": "desc", "limit": limit
         });
         if let Some(cursor) = cursor {
             params["cursor"] = json!(cursor);
@@ -99,7 +115,7 @@ impl Client {
     ///
     /// Returns runtime or protocol failures when the page cannot be verified.
     pub async fn history(&mut self) -> Result<Vec<History>, Error> {
-        let page = self.page(PAGE_SIZE, None).await?;
+        let page = self.page(SUMMARY, PAGE_SIZE, None).await?;
         let history = page["data"]
             .as_array()
             .ok_or(Error::Protocol)?
@@ -117,7 +133,7 @@ impl Client {
     }
 
     pub(super) async fn restore(&mut self) -> Result<Option<History>, Error> {
-        let page = self.page(1, None).await?;
+        let page = self.page(SUMMARY, 1, None).await?;
         let Some(turn) = page["data"].as_array().ok_or(Error::Protocol)?.first() else {
             return Ok(None);
         };
@@ -132,19 +148,67 @@ impl Client {
         Ok(Some(history))
     }
 
+    // IDs of the turns newer than a known one. None if it is out of reach.
+    async fn newer_than(&mut self, known: &TurnId) -> Result<Option<HashSet<String>>, Error> {
+        let mut newer = HashSet::new();
+        let mut cursor = None;
+        for _ in 0..MAX_PAGES {
+            let page = self.page(BARE, PAGE_SIZE, cursor.as_deref()).await?;
+            for turn in page["data"].as_array().ok_or(Error::Protocol)? {
+                let id = string(&turn["id"])?;
+                if id == known.as_str() {
+                    return Ok(Some(newer));
+                }
+                newer.insert(id.to_owned());
+            }
+            cursor = next_cursor(&page)?;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(None)
+    }
+
     /// Find a pending send without resubmitting it or guessing from the latest turn.
-    /// Returns no match only after reaching the end of the available history.
+    /// Without a receipt, `known` is a turn that finished before the send. Only newer
+    /// turns can match. If it is absent or out of reach, a missing match is reported
+    /// only after reaching the end of the available history.
     ///
     /// # Errors
     ///
     /// Rejects ambiguous matches, conflicting active turns or history still
     /// incomplete after 32 pages of up to eight turns each.
-    pub async fn recover(&mut self, pending: &PendingRequest) -> Result<Option<History>, Error> {
+    pub async fn recover(
+        &mut self,
+        pending: &PendingRequest,
+        known: Option<&TurnId>,
+    ) -> Result<Option<History>, Error> {
+        let (view, mut unread) = match (&pending.turn, known) {
+            (Some(_), _) => (SUMMARY, None),
+            (None, Some(known)) => (FULL, self.newer_than(known).await?),
+            (None, None) => (FULL, None),
+        };
+        if unread.as_ref().is_some_and(HashSet::is_empty) {
+            return Ok(None);
+        }
         let mut found = None;
         let mut cursor = None;
         for _ in 0..MAX_PAGES {
-            let page = self.page(PAGE_SIZE, cursor.as_deref()).await?;
+            let limit = unread.as_ref().map_or(PAGE_SIZE, |ids| {
+                u32::try_from(ids.len()).map_or(PAGE_SIZE, |len| len.min(PAGE_SIZE))
+            });
+            let page = self.page(view, limit, cursor.as_deref()).await?;
             cursor = scan_page(&mut found, &page, pending, self.conversation.active_turn())?;
+            // Another client can add turns between the two passes. Read on until
+            // every turn seen in the first one has been checked.
+            if let Some(ids) = &mut unread {
+                for turn in page["data"].as_array().ok_or(Error::Protocol)? {
+                    ids.remove(string(&turn["id"])?);
+                }
+                if ids.is_empty() {
+                    cursor = None;
+                }
+            }
             if cursor.is_some() {
                 continue;
             }

@@ -202,7 +202,7 @@ impl Local {
         selector: Option<&str>,
         replay: bool,
         source: &(impl Worktrees + ReceiptObserver),
-    ) -> std::result::Result<Option<DelegationStatus>, &'static str> {
+    ) -> std::result::Result<Option<(String, DelegationStatus)>, &'static str> {
         let Some(home) = &self.assistant_home else {
             return Ok(None);
         };
@@ -227,7 +227,7 @@ impl Local {
             .inspect(None, Some(&project), source)
             .await
             .ok_or(projects::CLARIFY)?;
-        Ok(Some(state.status()))
+        Ok(Some((project.name().to_owned(), state.status())))
     }
 
     pub(crate) async fn refresh_delegation(&self) -> io::Result<()> {

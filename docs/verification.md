@@ -36,6 +36,8 @@ In a separate live check, a local proxy closed the socket just before delivery a
 
 An error reply to `turn/start` closes the request only for JSON-RPC codes -32001, -32600 and -32602. In the Codex 0.177.4 source, these errors are raised before a turn starts. Any other error, including -32603, leaves delivery uncertain. The offline suite covers both cases.
 
+A live check ran the Orbe CLI on Linux with Codex CLI 0.177.4 and a local mock model. With 301 turns in the conversation, an uncertain send could still be identified and released. `/history` then read eight turns totaling about 24 MB.
+
 ### Optional delegation
 
 The live checks used Orca 1.4.314 with a local workspace in a separate profile. A Codex thread launched outside Orca could use its CLI but had no native coordinator mailbox. Orbe therefore opens a dedicated Orca chat only after approval. Each request stays attached to the original Codex conversation.
@@ -75,7 +77,7 @@ Use the main conversation with an isolated Orca profile. The local adapter expec
 
 1. Register two distinct projects and two directories with the same name under different parents. Include a stale entry. Ask for the projects registered in Orca on both a fresh thread and a resumed main thread. Check that the names refer to existing local directories and no shell approval appears.
 2. Ask for a review by the shared name. Expect a clarification and no launch or send. Identify one parent and compare the exact directory and assignment in the capsule. Decline and check that no new chat exists.
-3. Approve separate assignments in the two distinct projects. Ask an unrelated question while the workers run. Reopen the app and ask for progress and findings in the first project. Check the original chat and receipt. Confirm that a follow-up targets that same chat. Ask about a missing project and check that Orbe gives no result from another project.
+3. Approve separate assignments in the two distinct projects. Ask an unrelated question while the workers run. Reopen the app and ask for progress and findings in the first project. Check the original chat and receipt. Confirm that a follow-up targets that same chat. Ask about a missing project and check that Orbe gives no result from another project. With projects named like `atlas` and `atlas-api`, ask by voice about “atlas api” and check that the reply names `atlas-api`.
 4. Change a worktree registration while its approval is pending. Check that accepting the old proposal sends nothing. The offline fixture also replaces the instance during chat launch and during a follow-up database commit. A follow-up stopped before dispatch must leave the previous receipt available once the original registration returns.
 5. Check that an earlier CLI conversation, including any unconfirmed delivery, survives the database upgrade. Verify that restarting the app alone never launches Orca.
 
@@ -104,4 +106,4 @@ A real Gemini session refusal left the terminal usable. The local WebSocket and 
 
 The live checks cover client restarts with a running local server. They do not establish that running work survives a server shutdown or machine restart. Orca can still act on a command dispatched before a cancellation arrives.
 
-Recovery checks at most 32 pages of eight turns. Without a saved turn ID, Orbe needs the full history to verify a unique match. If the scan reaches that limit with more pages remaining, finds conflicting matches or cannot locate an acknowledged turn, startup exits before `/abandon` is available. The request remains pending and Orbe sends nothing. Reconnecting can only resolve it once the server supplies enough evidence.
+Recovery checks at most 32 pages of eight turns. Without a saved turn ID, Orbe reads the turns that follow the last displayed answer. If there is no such answer within reach, it needs the full history to verify a unique match. If the scan reaches that limit with more pages remaining, finds conflicting matches or cannot locate an acknowledged turn, startup exits before `/abandon` is available. The request remains pending and Orbe sends nothing. Reconnecting can only resolve it once the server supplies enough evidence. A single reply from Codex can hold up to 64 MiB.
