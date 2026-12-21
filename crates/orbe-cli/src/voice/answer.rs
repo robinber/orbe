@@ -5,7 +5,7 @@ use orbe_core::delegation::ChatStatus;
 use crate::session::DelegationStatus;
 use crate::{Local, Result};
 
-const MISSING: &str = "No matching recent answer is available. Check the terminal.";
+const MISSING: &str = "No matching recent answer is available.";
 const EXCERPT_LIMIT: usize = 280;
 
 pub(super) async fn read(
@@ -112,7 +112,7 @@ fn spoken(reply: &str) -> String {
     };
     // Keep non-breaking spaces intact and leave room for an ellipsis.
     let Some((prefix, _)) = line[..limit].rsplit_once([' ', '\t']) else {
-        return "Read the full answer in the terminal.".into();
+        return "The answer is too long to read aloud.".into();
     };
     format!("{}…", prefix.trim_end())
 }
@@ -215,7 +215,7 @@ mod tests {
         assert_eq!(spoken(&exact), exact);
         assert_eq!(
             spoken(&"é".repeat(281)),
-            "Read the full answer in the terminal."
+            "The answer is too long to read aloud."
         );
         let prefix = "é".repeat(278);
         assert_eq!(spoken(&format!("{prefix} 12345 €")), format!("{prefix}…"));

@@ -144,6 +144,10 @@ impl Devices {
         self.recording_since.is_some()
     }
 
+    pub(super) fn speaking(&self) -> bool {
+        self.last_play.is_some() && self.queued() > self.discard.load(Ordering::Acquire)
+    }
+
     pub(super) fn stop(&mut self) -> Result<()> {
         if self.recording_since.take().is_some() {
             self.input.pause()?;

@@ -1,32 +1,17 @@
-//! `AppKit` status item and application-wide shortcut, owned by the main thread.
-
-use std::sync::Once;
+//! The shortcut and sleep observer share the lifetime of the microphone.
 
 use global_hotkey::{
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
     hotkey::{HotKey, Modifiers},
 };
 use macos_privacy::{AuthorizationStatus, Permission};
-use objc2::{
-    MainThreadMarker,
-    rc::{Retained, autoreleasepool},
-};
-use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSEventMask, NSStatusBar, NSStatusBarButton,
-    NSStatusItem, NSVariableStatusItemLength,
-};
-use objc2_foundation::{NSDate, NSString, ns_string};
 use rightkit_power::{Event, Power};
 
 use super::Input;
 use crate::Result;
 
-#[must_use = "dropping Desktop removes the shortcut and menu bar indicator"]
+#[must_use = "dropping Desktop removes the shortcut and sleep observer"]
 pub(super) struct Desktop {
-    app: Retained<NSApplication>,
-    item: Retained<NSStatusItem>,
-    button: Retained<NSStatusBarButton>,
-    project: String,
     power: Power,
     _manager: GlobalHotKeyManager,
     shortcut: HotKey,
@@ -34,10 +19,8 @@ pub(super) struct Desktop {
 }
 
 impl Desktop {
-    pub(super) fn open(project: &str, shortcut: &str) -> Result<Self> {
-        static LAUNCH: Once = Once::new();
+    pub(super) fn open(shortcut: &str) -> Result<Self> {
         let shortcut = parse(shortcut)?;
-        let mtm = MainThreadMarker::new().ok_or("voice needs the macOS main thread")?;
         match macos_privacy::status(Permission::Microphone).known() {
             Some(AuthorizationStatus::Authorized) => {}
             Some(AuthorizationStatus::NotDetermined) => {
@@ -48,14 +31,6 @@ impl Desktop {
             _ => return Err("allow microphone access in System Settings".into()),
         }
 
-        let app = NSApplication::sharedApplication(mtm);
-        // Setting the current policy again may return false on reactivation.
-        if app.activationPolicy() != NSApplicationActivationPolicy::Accessory
-            && !app.setActivationPolicy(NSApplicationActivationPolicy::Accessory)
-        {
-            return Err("could not initialize the menu bar".into());
-        }
-        LAUNCH.call_once(|| app.finishLaunching());
         let power = Power::spawn(|| {});
         if !power.is_reading() {
             return Err("sleep notifications unavailable".into());
@@ -69,52 +44,15 @@ impl Desktop {
         }
         manager.register(shortcut)?;
 
-        let bar = NSStatusBar::systemStatusBar();
-        let item = bar.statusItemWithLength(NSVariableStatusItemLength);
-        item.setVisible(true);
-        let Some(button) = item.button(mtm) else {
-            bar.removeStatusItem(&item);
-            return Err("menu bar indicator unavailable".into());
-        };
-        let project = project.escape_debug().take(18).collect();
-        let desktop = Self {
-            app,
-            item,
-            button,
-            project,
+        Ok(Self {
             power,
             _manager: manager,
             shortcut,
             held: false,
-        };
-        desktop.label("Starting");
-        Ok(desktop)
+        })
     }
 
-    pub(super) fn label(&self, state: &str) {
-        autoreleasepool(|_| {
-            self.button
-                .setTitle(&NSString::from_str(&format!("{state} · {}", self.project)));
-        });
-    }
-
-    pub(super) fn pump(&self) -> Result<()> {
-        // AppKit and Carbon share the main run loop. A distant-past deadline
-        // and a bounded batch leave time for terminal and network events.
-        autoreleasepool(|_| {
-            let past = NSDate::distantPast();
-            for _ in 0..32 {
-                let Some(event) = self.app.nextEventMatchingMask_untilDate_inMode_dequeue(
-                    NSEventMask(u64::MAX),
-                    Some(&past),
-                    ns_string!("kCFRunLoopDefaultMode"),
-                    true,
-                ) else {
-                    break;
-                };
-                self.app.sendEvent(&event);
-            }
-        });
+    pub(super) fn check_power(&self) -> Result<()> {
         if self.power.events().iter().any(stop_for_power) {
             return Err("voice disabled after sleep or session change".into());
         }
@@ -132,13 +70,6 @@ impl Desktop {
             return Err("keyboard event backlog".into());
         }
         Ok(input)
-    }
-}
-
-impl Drop for Desktop {
-    fn drop(&mut self) {
-        self.item.setVisible(false);
-        NSStatusBar::systemStatusBar().removeStatusItem(&self.item);
     }
 }
 

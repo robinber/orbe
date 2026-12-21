@@ -2,6 +2,10 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(target_os = "macos")]
+mod app;
+#[cfg(target_os = "macos")]
+mod capsule;
 mod controls;
 mod input;
 mod orca;
@@ -13,7 +17,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use orbe_codex::{Event, Status};
+use orbe_codex::{Event, History, Status};
 use orbe_core::{Runtime, ThreadId};
 use session::Local;
 use tokio::sync::{mpsc::Receiver, watch};
@@ -67,22 +71,7 @@ fn display(text: &str) -> io::Result<()> {
     output.flush()
 }
 
-async fn interact(
-    options: &Options,
-    cwd: &Path,
-    directory: &Path,
-    mut lines: Receiver<String>,
-    voice: watch::Sender<bool>,
-    port: &voice::Port,
-) -> Result<()> {
-    let (mut local, mut client, history) = Local::connect(options, cwd, directory).await?;
-    writeln!(
-        io::stderr(),
-        "Codex in {}\nthread {}",
-        cwd.to_string_lossy().escape_debug(),
-        client.conversation().thread_id().as_str().escape_debug()
-    )?;
-    local.refresh_delegation().await?;
+async fn restore(history: Option<History>, local: &mut Local) -> Result<Option<String>> {
     // The final message may already be in history while the turn is still active.
     let mut fallback = None;
     if let Some(history) = history {
@@ -105,7 +94,26 @@ async fn interact(
             }
         }
     }
+    Ok(fallback)
+}
 
+async fn interact(
+    options: &Options,
+    cwd: &Path,
+    directory: &Path,
+    mut lines: input::Lines,
+    voice: watch::Sender<bool>,
+    port: &voice::Port,
+) -> Result<()> {
+    let (mut local, mut client, history) = Local::connect(options, cwd, directory).await?;
+    writeln!(
+        io::stderr(),
+        "Codex in {}\nthread {}",
+        cwd.to_string_lossy().escape_debug(),
+        client.conversation().thread_id().as_str().escape_debug()
+    )?;
+    local.refresh_delegation().await?;
+    let mut fallback = restore(history, &mut local).await?;
     if options.voice {
         voice.send_replace(true);
     }
@@ -114,6 +122,10 @@ async fn interact(
     let mut eof = false;
     while !eof || (client.conversation().active_turn().is_some() && !client.has_current_approval())
     {
+        #[cfg(target_os = "macos")]
+        if options.voice {
+            port.capsule.sync(&client, &local);
+        }
         tokio::select! {
             // Apply queued resolutions and terminal events before a typed decision.
             biased;
@@ -167,8 +179,14 @@ async fn interact(
                 if voice::toggle(&line, options.voice, &voice)? {
                     continue;
                 }
-                if controls::handle(&mut client, &mut local, &line).await?.is_break() {
-                    break;
+                match controls::handle(&mut client, &mut local, &line).await? {
+                    controls::Outcome::Continue => {}
+                    controls::Outcome::Detach => break,
+                    controls::Outcome::StopRejected(id) => {
+                        writeln!(io::stderr(), "Codex rejected the stop request for {id}. Review the decision again.")?;
+                        #[cfg(target_os = "macos")]
+                        port.capsule.stop_rejected(id);
+                    }
                 }
             }
             Ok(request) = port.receive(), if options.voice && !eof && *voice.borrow() => {
@@ -179,31 +197,60 @@ async fn interact(
     Ok(())
 }
 
+async fn run_session(
+    options: &Options,
+    cwd: &Path,
+    directory: &Path,
+    terminal: Option<Receiver<String>>,
+) -> Result<()> {
+    let (switch, enabled) = watch::channel(false);
+    let port = voice::Port::default();
+    #[cfg(target_os = "macos")]
+    let show = options.voice && (terminal.is_none() || voice::shortcut().is_ok());
+    let (lines, clicks) = input::Lines::new(terminal);
+    let ui = async {
+        #[cfg(target_os = "macos")]
+        if show {
+            return capsule::run(cwd, &port.capsule, clicks).await;
+        }
+        drop(clicks);
+        std::future::pending().await
+    };
+    tokio::select! {
+        result = interact(options, cwd, directory, lines, switch, &port) => result,
+        result = voice::run(enabled, &port) => result,
+        result = ui => result,
+        signal = tokio::signal::ctrl_c() => Ok(signal?),
+    }
+}
+
 /// Run the interactive client with process arguments and standard streams.
 ///
 /// # Errors
 ///
 /// Returns argument, input, output and runtime failures to the binary.
 pub fn run() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if env::current_exe()?.ends_with("Contents/MacOS/Orbe") {
+        return app::run();
+    }
     let Some(options) = options()? else {
         return Ok(writeln!(io::stdout(), "{USAGE}\n{}", controls::HELP)?);
     };
     let cwd = env::current_dir()?.canonicalize()?;
     let directory = session::data_directory(&cwd)?;
+    with_runtime(|runtime| {
+        input::with_lines(|lines| {
+            runtime.block_on(run_session(&options, &cwd, &directory, Some(lines)))
+        })
+    })
+}
+
+fn with_runtime(run: impl FnOnce(&tokio::runtime::Runtime) -> Result<()>) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let result = input::with_lines(|lines| {
-        let (switch, enabled) = watch::channel(false);
-        let port = voice::Port::default();
-        runtime.block_on(async {
-            tokio::select! {
-                result = interact(&options, &cwd, &directory, lines, switch, &port) => result,
-                result = voice::run(&cwd, enabled, &port) => result,
-                signal = tokio::signal::ctrl_c() => Ok(signal?),
-            }
-        })
-    });
+    let result = run(&runtime);
     // A macOS permission dialog can outlive a canceled blocking setup call.
     runtime.shutdown_timeout(Duration::from_secs(2));
     result

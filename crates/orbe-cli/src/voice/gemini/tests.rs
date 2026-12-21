@@ -58,6 +58,9 @@ async fn scripted_turn(mut server: Server) -> Result<()> {
     assert_eq!(start["event_type"], "interaction.create");
     assert_eq!(start["model"], "gemini-live-1");
     assert_eq!(start["store"], false);
+    let instruction = start["system_instruction"].as_str().unwrap();
+    assert!(instruction.contains("capsule only when Orbe reports a pending decision"));
+    assert!(!instruction.contains("require the terminal"));
     let tools = start["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 2);
     assert_eq!(tools[0]["name"], "ask_orbe");

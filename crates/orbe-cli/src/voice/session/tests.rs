@@ -10,9 +10,7 @@ struct Device {
 }
 
 impl Audio for Device {
-    fn open(_: &str, _: &str) -> Result<Self> {
-        Ok(Self::default())
-    }
+    fn finished(&mut self) {}
 
     fn poll(&mut self) -> Result<Option<Input>> {
         Ok(self.events.pop_front())

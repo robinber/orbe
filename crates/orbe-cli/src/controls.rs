@@ -1,5 +1,4 @@
 use std::io::{self, Write};
-use std::ops::ControlFlow;
 
 use orbe_codex::{Approval, Client, Decision, Error};
 use orbe_core::{ConversationError, Runtime, TurnId};
@@ -129,18 +128,24 @@ pub(super) fn control_error(error: Error) -> Result<()> {
     }
 }
 
-pub(super) async fn handle(
+pub(super) enum Outcome<'a> {
+    Continue,
+    Detach,
+    StopRejected(&'a str),
+}
+
+pub(super) async fn handle<'a>(
     client: &mut Client,
     local: &mut Local,
-    line: &str,
-) -> Result<ControlFlow<()>> {
+    line: &'a str,
+) -> Result<Outcome<'a>> {
     let text = line.trim();
     let (name, args) = text
         .split_once(char::is_whitespace)
         .map_or((text, ""), |(name, rest)| (name, rest.trim_start()));
     match (name, args) {
         ("", "") => {}
-        ("/detach", "") => return Ok(ControlFlow::Break(())),
+        ("/detach", "") => return Ok(Outcome::Detach),
         ("/status", "") => {
             status(client, local)?;
             local.refresh_delegation().await?;
@@ -162,6 +167,13 @@ pub(super) async fn handle(
                 report(client.decide(id, decision).await, message)?;
             }
         }
+        ("/interrupt", id) if !id.is_empty() => {
+            let result = client.interrupt_pending(id).await;
+            if matches!(result, Err(Error::Rejected("turn/interrupt"))) {
+                return Ok(Outcome::StopRejected(id));
+            }
+            report(result, "Interruption requested.")?;
+        }
         ("/steer", _) | ("/interrupt", "") => {
             if let Some(turn) = client.conversation().active_turn().cloned() {
                 if name == "/steer" {
@@ -175,14 +187,14 @@ pub(super) async fn handle(
         }
         ("/abandon", id) if client.conversation().active_turn().is_none() && !id.is_empty() => {
             local.abandon(client, id).await?;
-            return Ok(ControlFlow::Break(()));
+            return Ok(Outcome::Detach);
         }
         _ if text.starts_with('/') => writeln!(io::stderr(), "{HELP}")?,
         _ => {
             message(client, local, text).await?;
         }
     }
-    Ok(ControlFlow::Continue(()))
+    Ok(Outcome::Continue)
 }
 
 // Ordinary text from either input has exactly one route into a new turn.

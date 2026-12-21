@@ -32,13 +32,34 @@ impl Preview {
 }
 
 impl Local {
+    // Both interfaces show the same verified destination and replacement warning.
+    pub(crate) fn destination(&self, request: &Approval, call: &OrcaCall) -> Option<String> {
+        let preview = self.preview.as_ref().filter(|p| p.id == request.id)?;
+        let target = match call.action {
+            OrcaAction::Status => return None,
+            OrcaAction::FollowUp => format!("Existing Orca chat {}", preview.follow_up()?),
+            OrcaAction::Start => {
+                let warning = match &preview.previous {
+                    Some(previous) if previous.receipt.is_none() =>
+                        "\nPrevious Orca delegation is unconfirmed. A new chat would replace it and could duplicate work.".into(),
+                    Some(Delegation { chat: Some(chat), .. }) => format!(
+                        "\nThis replaces chat {chat} as the follow-up target. Prior work may still be running."
+                    ),
+                    _ => String::new(),
+                };
+                format!("New Orca chat{warning}")
+            }
+        };
+        Some(format!("Orca host {}\n{target}", orca::HOST))
+    }
+
     pub(crate) fn show_preview(
         &self,
         request: &Approval,
         call: &OrcaCall,
         workspace: &Path,
     ) -> io::Result<()> {
-        let Some(preview) = self.preview.as_ref().filter(|p| p.id == request.id) else {
+        let Some(destination) = self.destination(request, call) else {
             return Ok(());
         };
         let mut out = io::stderr().lock();
@@ -48,32 +69,12 @@ impl Local {
             request.id,
             request.turn.as_str().escape_debug()
         )?;
-        writeln!(out, "Orca host {}", orca::HOST)?;
+        writeln!(out, "{destination}")?;
         writeln!(
             out,
             "Directory \"{}\"",
             workspace.to_string_lossy().escape_debug()
         )?;
-        if call.action == OrcaAction::FollowUp {
-            if let Some(chat) = preview.follow_up() {
-                writeln!(out, "Existing Orca chat {chat}")?;
-            }
-        } else {
-            writeln!(out, "New Orca chat")?;
-            if let Some(previous) = &preview.previous {
-                if previous.receipt.is_none() {
-                    writeln!(
-                        out,
-                        "Previous Orca delegation is unconfirmed. A new chat would replace it and could duplicate work."
-                    )?;
-                } else if let Some(chat) = &previous.chat {
-                    writeln!(
-                        out,
-                        "This replaces chat {chat} as the follow-up target. Prior work may still be running."
-                    )?;
-                }
-            }
-        }
         writeln!(out, "Assignment {:?}", call.assignment)?;
         writeln!(out, "Allow once with /approve {}", request.id)?;
         writeln!(out, "Refuse with /decline {}", request.id)?;

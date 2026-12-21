@@ -196,9 +196,15 @@ impl Client {
     /// A callback may already be invalidated by a queued resolution or terminal event.
     #[must_use]
     pub fn has_current_approval(&self) -> bool {
+        self.current_approval().is_some()
+    }
+
+    /// Oldest unanswered request still valid after queued server updates.
+    #[must_use]
+    pub fn current_approval(&self) -> Option<&Approval> {
         self.approvals()
             .iter()
-            .any(|approval| self.checked_approval(&approval.id).is_ok())
+            .find(|approval| self.checked_approval(&approval.id).is_ok())
     }
 
     fn checked_approval(&self, id: &str) -> Result<&Approval, Error> {
@@ -236,9 +242,21 @@ impl Client {
     /// Refuses stale IDs and decisions outside the offered scope. If a write
     /// fails, reconnect to check the outcome before making another decision.
     pub async fn decide(&mut self, id: &str, decision: Decision) -> Result<(), Error> {
+        self.rpc.drain_ready().await?;
         let approval = self.checked_approval(id)?;
         self.answer(approval.server_id.clone(), approval.result(decision)?)
             .await
+    }
+
+    /// Interrupt only the turn still waiting for this exact approval.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a stale request and propagates interruption failures.
+    pub async fn interrupt_pending(&mut self, id: &str) -> Result<(), Error> {
+        self.rpc.drain_ready().await?;
+        let turn = self.checked_approval(id)?.turn.clone();
+        self.interrupt(&turn).await
     }
 
     /// Verify that the exact proposal is still pending before acting on it.

@@ -2,7 +2,6 @@
 
 use std::cell::Cell;
 use std::io::{self, Write};
-use std::path::Path;
 
 use orbe_codex::{Client, Status};
 use orbe_core::{Runtime, TurnId};
@@ -14,6 +13,8 @@ mod answer;
 #[cfg(target_os = "macos")]
 mod gemini;
 #[cfg(target_os = "macos")]
+pub(super) use gemini::NOTICE;
+#[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]
 mod session;
@@ -21,7 +22,7 @@ mod session;
 use session::{Audio, Incoming, Input, Outgoing, Provider};
 
 #[cfg(all(test, target_os = "macos"))]
-mod tests;
+pub(crate) mod tests;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Intent {
@@ -42,6 +43,8 @@ pub(super) struct Request {
 pub(super) struct Port {
     slot: Cell<Option<oneshot::Sender<Request>>>,
     wants_update: Cell<bool>,
+    #[cfg(target_os = "macos")]
+    pub(super) capsule: crate::capsule::State,
 }
 
 impl Port {
@@ -70,11 +73,11 @@ impl Port {
     }
 }
 
-const APPROVAL: &str = "Codex needs a decision. Review it in the terminal.";
+const APPROVAL: &str = "Codex needs a decision. Review it in the Orbe capsule.";
 
 fn busy(client: &Client, local: &Local) -> Option<&'static str> {
     if local.unconfirmed() {
-        Some("Delivery is unconfirmed. Check the terminal before starting more work.")
+        Some("Delivery is unconfirmed. New work is paused until this is resolved.")
     } else if client.has_current_approval() {
         Some(APPROVAL)
     } else if client.awaiting_final_event() {
@@ -130,7 +133,8 @@ impl Delivery {
                 None => answer::read(client, local, local.last_displayed()).await?,
             },
             Intent::Ask if text.is_empty() || text.starts_with('/') => {
-                "Nothing sent. Use the terminal for controls.".into()
+                let state = busy(client, local).unwrap_or("Voice cannot run controls.");
+                format!("Nothing sent. {state}")
             }
             Intent::Ask => {
                 if let Some(id) = controls::message(client, local, text).await? {
@@ -138,7 +142,7 @@ impl Delivery {
                     self.0 = Some((id, replies.clone()));
                     "Codex accepted the request. The answer is pending.".into()
                 } else {
-                    let state = busy(client, local).unwrap_or("Check the terminal.");
+                    let state = busy(client, local).unwrap_or("Check Orbe.");
                     format!("{state} No new request was sent.")
                 }
             }
@@ -170,7 +174,7 @@ impl Delivery {
             let message = if status == Status::Completed {
                 answer::read(client, local, Some(id)).await?
             } else {
-                "Codex did not complete the request. Check the terminal.".into()
+                "Codex did not complete the request.".into()
             };
             let _ = replies.try_send(message);
         }
@@ -200,11 +204,9 @@ pub(super) fn toggle(line: &str, allowed: bool, switch: &watch::Sender<bool>) ->
 
 // The text client owns the switch. Any change drops the current audio devices,
 // remaining playback and the current request, even if off/on were coalesced.
-pub(super) async fn run(
-    project: &Path,
-    mut switch: watch::Receiver<bool>,
-    port: &Port,
-) -> Result<()> {
+pub(super) async fn run(mut switch: watch::Receiver<bool>, port: &Port) -> Result<()> {
+    // Keep the capsule in Starting while the project connection is opening.
+    switch.changed().await?;
     loop {
         let enabled = *switch.borrow_and_update();
         if enabled {
@@ -214,28 +216,35 @@ pub(super) async fn run(
                     changed?;
                     continue;
                 }
-                result = listen(project, port) => if let Err(error) = result {
+                result = listen(port) => if let Err(error) = result {
+                    #[cfg(target_os = "macos")]
+                    port.capsule.failed(error.to_string());
                     writeln!(io::stderr(), "Voice off ({error}). Use /voice on to try again.")?;
                 },
             }
+        } else {
+            #[cfg(target_os = "macos")]
+            port.capsule.set_voice(crate::capsule::Voice::Off);
         }
         switch.changed().await?;
     }
 }
 
 #[cfg(target_os = "macos")]
-async fn listen(project: &Path, port: &Port) -> Result<()> {
-    let shortcut = match std::env::var("ORBE_VOICE_SHORTCUT") {
-        Ok(value) if !value.is_empty() && value.len() <= 128 => value,
-        Err(std::env::VarError::NotPresent) => "Control+Shift+Space".into(),
-        _ => return Err("invalid ORBE_VOICE_SHORTCUT".into()),
-    };
-    let label = project
-        .file_name()
-        .unwrap_or(project.as_os_str())
-        .to_string_lossy();
-    writeln!(io::stderr(), "{}", gemini::NOTICE)?;
-    let audio = mac::Mac::open(&label, &shortcut)?;
+pub(super) fn shortcut() -> Result<String> {
+    match std::env::var("ORBE_VOICE_SHORTCUT") {
+        Ok(value) if !value.is_empty() && value.len() <= 128 => Ok(value),
+        Err(std::env::VarError::NotPresent) => Ok("Control+Shift+Space".into()),
+        _ => Err("invalid ORBE_VOICE_SHORTCUT".into()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn listen(port: &Port) -> Result<()> {
+    port.capsule.set_voice(crate::capsule::Voice::Starting);
+    let shortcut = shortcut()?;
+    writeln!(io::stderr(), "{NOTICE}")?;
+    let audio = mac::Mac::open(&port.capsule, &shortcut)?;
     writeln!(
         io::stderr(),
         "Hold {shortcut:?} to speak. Use /voice off to stop."
@@ -244,6 +253,6 @@ async fn listen(project: &Path, port: &Port) -> Result<()> {
 }
 
 #[cfg(not(target_os = "macos"))]
-async fn listen(_: &Path, _: &Port) -> Result<()> {
+async fn listen(_: &Port) -> Result<()> {
     Err("voice mode requires macOS".into())
 }
