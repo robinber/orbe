@@ -27,14 +27,19 @@ impl Audio for Device {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Duplicate {
+    Waiting,
+    Replied,
+}
+
 #[derive(Default)]
 struct Script {
     events: VecDeque<Incoming>,
     reply: Vec<Incoming>,
-    update: Vec<Incoming>,
     sent: Vec<Outgoing>,
     stall: bool,
-    duplicate: bool,
+    duplicate: Option<Duplicate>,
 }
 
 impl Provider for &mut Script {
@@ -43,10 +48,8 @@ impl Provider for &mut Script {
     }
 
     async fn send(&mut self, message: Outgoing) -> Result<()> {
-        match message {
-            Outgoing::Reply { .. } => self.events.extend(self.reply.drain(..)),
-            Outgoing::Update(_) => self.events.extend(self.update.drain(..)),
-            _ => {}
+        if matches!(message, Outgoing::Reply { .. }) {
+            self.events.extend(self.reply.drain(..));
         }
         self.sent.push(message);
         if self.stall { pending().await } else { Ok(()) }
@@ -55,8 +58,11 @@ impl Provider for &mut Script {
     async fn next(&mut self) -> Result<Incoming> {
         match self.events.pop_front() {
             Some(event) => Ok(event),
-            None if self.duplicate && matches!(self.sent.last(), Some(Outgoing::Reply { .. })) => {
-                Err(DuplicateAfterReply.into())
+            None if self.duplicate == Some(Duplicate::Waiting) => Err(DuplicateCall.into()),
+            None if self.duplicate == Some(Duplicate::Replied)
+                && matches!(self.sent.last(), Some(Outgoing::Reply { .. })) =>
+            {
+                Err(DuplicateCall.into())
             }
             None => pending().await,
         }
@@ -88,18 +94,22 @@ fn microphone() -> Device {
 
 #[tokio::test(start_paused = true)]
 async fn preserves_early_syllables_and_accepts_either_event_order() -> Result<()> {
-    for pair in [[call(), transcript()], [transcript(), call()]] {
+    for pair in [
+        vec![call(), transcript()],
+        vec![transcript(), call()],
+        vec![call(), Incoming::Idle, transcript()],
+    ] {
         let mut audio = microphone();
         let mut script = Script::default();
         script.events.extend(pair);
-        // Speech can continue while we wait for the receipt and again for the answer.
-        script.events.push_back(Incoming::Samples(vec![3]));
-        script.reply = vec![
+        // The asynchronous call stays open through speech and intermediate idle events.
+        script.events.extend([
+            Incoming::Samples(vec![3]),
+            Incoming::Idle,
             Incoming::Samples(vec![4, -4]),
             Incoming::Idle,
-            Incoming::Samples(vec![-5]),
-        ];
-        script.update = vec![Incoming::Samples(vec![5]), Incoming::Idle];
+        ]);
+        script.reply = vec![Incoming::Samples(vec![-5, 5]), Incoming::Idle];
         let connect = async {
             time::sleep(Duration::from_secs(1)).await;
             Ok(&mut script)
@@ -110,9 +120,8 @@ async fn preserves_early_syllables_and_accepts_either_event_order() -> Result<()
             let request = request.await?;
             assert!(request.intent == Intent::Ask);
             assert_eq!(request.transcript, "Épelle Orbe");
-            request.replies.send("accepted".into()).await?;
             time::sleep(Duration::from_secs(40)).await;
-            request.replies.send("answer".into()).await?;
+            request.reply.send("answer".into())?;
             Result::Ok(())
         };
         let mut timer = time::interval(POLL);
@@ -121,21 +130,21 @@ async fn preserves_early_syllables_and_accepts_either_event_order() -> Result<()
         assert!(!restart);
         assert!(matches!(script.sent.as_slice(), [
             Outgoing::Start, Outgoing::Samples(first), Outgoing::Samples(last),
-            Outgoing::End, Outgoing::Reply {id, intent:Intent::Ask, result}, Outgoing::Update(text), Outgoing::Finish
-        ] if first == &[1] && last == &[2] && id == "c" && result == "accepted" && text == "answer"));
+            Outgoing::End, Outgoing::Reply {id, intent:Intent::Ask, result}, Outgoing::Finish
+        ] if first == &[1] && last == &[2] && id == "c" && result == "answer"));
         assert_eq!(audio.played, [3, 4, -4, -5, 5]);
     }
     Ok(())
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_duplicate_after_the_reply_ends_only_this_press() -> Result<()> {
+async fn a_duplicate_before_or_after_the_result_ends_only_this_press() -> Result<()> {
     let port = Port::default();
-    for duplicate in [true, false] {
+    for duplicate in [Some(Duplicate::Waiting), Some(Duplicate::Replied), None] {
         let request = port.ready();
         let mut script = Script {
             events: [call(), transcript()].into(),
-            reply: if duplicate {
+            reply: if duplicate.is_some() {
                 vec![]
             } else {
                 vec![Incoming::Idle]
@@ -144,7 +153,12 @@ async fn a_duplicate_after_the_reply_ends_only_this_press() -> Result<()> {
             ..Script::default()
         };
         let terminal = async {
-            request.await?.replies.send("accepted".into()).await?;
+            let reply = request.await?.reply;
+            if duplicate == Some(Duplicate::Waiting) {
+                assert!(reply.is_closed());
+            } else {
+                reply.send("answer".into())?;
+            }
             Result::Ok(())
         };
         let mut timer = time::interval(POLL);
@@ -159,13 +173,42 @@ async fn a_duplicate_after_the_reply_ends_only_this_press() -> Result<()> {
                 .iter()
                 .filter(|m| matches!(m, Outgoing::Reply { .. }))
                 .count(),
-            1
+            usize::from(duplicate != Some(Duplicate::Waiting))
         );
         assert_eq!(
             matches!(script.sent.last(), Some(Outgoing::Finish)),
-            !duplicate
+            duplicate.is_none()
         );
     }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_long_turn_yields_one_timeout_result_and_discards_late_speech() -> Result<()> {
+    let port = Port::default();
+    let request = port.ready();
+    let mut script = Script {
+        events: [call(), transcript(), Incoming::Idle].into(),
+        reply: vec![Incoming::Samples(vec![7]), Incoming::Idle],
+        ..Script::default()
+    };
+    let mut audio = microphone();
+    let started = time::Instant::now();
+    press(
+        &mut audio,
+        &mut time::interval(POLL),
+        ready(Ok(&mut script)),
+        &port,
+    )
+    .await?;
+    assert!((ANSWER_LIMIT..ANSWER_LIMIT + Duration::from_secs(1)).contains(&started.elapsed()));
+    assert!(request.await?.reply.send("late answer".into()).is_err());
+    assert!(matches!(script.sent.as_slice(), [
+        Outgoing::Start, Outgoing::Samples(_), Outgoing::Samples(_),
+        Outgoing::End, Outgoing::Reply {id, intent:Intent::Ask, result}, Outgoing::Finish
+    ] if id == "c" && result == "The two-minute voice wait expired. No final answer yet. \
+        No automatic follow-up. You can ask for progress."));
+    assert_eq!(audio.played, [7]);
     Ok(())
 }
 
@@ -176,13 +219,11 @@ async fn typed_work_supersedes_an_already_queued_answer() -> Result<()> {
     let mut script = Script {
         events: [call(), transcript()].into(),
         reply: vec![Incoming::Samples(vec![1]), Incoming::Idle],
-        update: vec![Incoming::Samples(vec![2]), Incoming::Idle],
         ..Script::default()
     };
     let terminal = async {
         let request = request.await?;
-        request.replies.send("accepted".into()).await?;
-        request.replies.send("old answer".into()).await?;
+        request.reply.send("old answer".into())?;
         crate::voice::Delivery::default().typed(&port, "Next question");
         Result::Ok(())
     };
@@ -192,25 +233,28 @@ async fn typed_work_supersedes_an_already_queued_answer() -> Result<()> {
         press(&mut audio, &mut timer, ready(Ok(&mut script)), &port),
         terminal
     )?;
-    assert_eq!(audio.played, [1]);
-    assert!(!script.sent.iter().any(|m| matches!(m, Outgoing::Update(_))));
+    assert_eq!(audio.played, Vec::<i16>::new());
+    assert!(
+        !script
+            .sent
+            .iter()
+            .any(|m| matches!(m, Outgoing::Reply { .. }))
+    );
     Ok(())
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_read_only_update_cannot_trigger_another_call() -> Result<()> {
+async fn a_result_cannot_trigger_another_call() -> Result<()> {
     let port = Port::default();
     let request = port.ready();
     let mut script = Script {
         events: [call(), transcript()].into(),
-        reply: vec![Incoming::Idle],
-        update: vec![call(), transcript()],
+        reply: vec![call(), transcript()],
         ..Script::default()
     };
     let terminal = async {
         let request = request.await?;
-        request.replies.send("accepted".into()).await?;
-        request.replies.send("answer".into()).await?;
+        request.reply.send("answer".into())?;
         Result::Ok(())
     };
     let mut timer = time::interval(POLL);
@@ -228,8 +272,7 @@ async fn a_read_only_update_cannot_trigger_another_call() -> Result<()> {
             Outgoing::Samples(_),
             Outgoing::Samples(_),
             Outgoing::End,
-            Outgoing::Reply { .. },
-            Outgoing::Update(_)
+            Outgoing::Reply { .. }
         ]
     ));
     Ok(())
@@ -253,7 +296,7 @@ async fn a_new_press_or_cancel_revokes_unconsumed_work() -> Result<()> {
             &port,
         )
         .await?;
-        assert!(request.await?.replies.is_closed());
+        assert!(request.await?.reply.is_closed());
         assert!(audio.playback_started && audio.played.is_empty());
     }
     Ok(())

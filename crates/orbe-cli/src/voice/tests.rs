@@ -9,12 +9,13 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Duration;
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
 
 pub(crate) struct Server(WebSocketStream<UnixStream>);
 
-pub(crate) fn ask(port: &Port, text: &str) -> mpsc::Receiver<String> {
+pub(crate) fn ask(port: &Port, text: &str) -> oneshot::Receiver<String> {
     port.submit(Intent::Ask, text.into())
 }
 
@@ -138,14 +139,12 @@ impl Server {
     }
 
     async fn result(&mut self, port: &Port, turn: &str, text: &str) -> Result<String> {
-        let mut replies = port.submit(
+        let reply = port.submit(
             Intent::Inspect(View::Result, None),
             "Quels résultats ?".into(),
         );
         self.answer(turn, text).await?;
-        let answer = replies.recv().await.ok_or("missing reply")?;
-        assert_eq!(replies.recv().await, None);
-        Ok(answer)
+        Ok(reply.await?)
     }
 }
 
@@ -203,7 +202,7 @@ async fn a_lost_assignment_receipt_survives_restart_without_hiding_a_later_answe
         server
             .send(json!({"id":start["id"],"result":{"turn":{"id":"second"}}}))
             .await?;
-        assert!(reply.recv().await.is_some());
+        assert_eq!(reply.try_recv(), Err(oneshot::error::TryRecvError::Empty));
         server
             .send(json!({"method":"item/agentMessage/delta",
             "params":{"threadId":"session","turnId":"second","itemId":"i","delta":"progress"}}))
@@ -216,11 +215,11 @@ async fn a_lost_assignment_receipt_survives_restart_without_hiding_a_later_answe
             .await?;
         let summary = "Le test vérifie les limites.";
         server.answer("second", summary).await?;
-        assert_eq!(reply.recv().await.as_deref(), Some(summary));
+        assert_eq!(reply.await?, summary);
         let current = Intent::Inspect(View::Result, Some("ATLAS".into()));
-        let mut answer = port.submit(current, "Result for Atlas?".into());
+        let answer = port.submit(current, "Result for Atlas?".into());
         server.answer("second", summary).await?;
-        assert_eq!(answer.recv().await.as_deref(), Some(summary));
+        assert_eq!(answer.await?, summary);
         input.send("/detach".into()).await?;
         assert!(!matches!(server.0.next().await, Some(Ok(Message::Text(_)))));
         Result::Ok(())
@@ -249,10 +248,7 @@ async fn a_lost_assignment_receipt_survives_restart_without_hiding_a_later_answe
 }
 
 async fn inspect(port: &Port, intent: Intent, text: &str) -> Result<String> {
-    port.submit(intent, text.into())
-        .recv()
-        .await
-        .ok_or_else(|| "missing reply".into())
+    Ok(port.submit(intent, text.into()).await?)
 }
 
 #[tokio::test]
@@ -301,11 +297,10 @@ async fn no_orca_call_can_treat_the_assistant_directory_as_a_project() -> Result
     let verify = async {
         let mut server = Server::connect(&listener, &cwd, false, "on-request").await?;
         enabled.changed().await?;
-        let mut replies = port.submit(Intent::Ask, "Review this".into());
+        let mut reply = port.submit(Intent::Ask, "Review this".into());
         server
             .reply("turn/start", json!({"turn":{"id":"first"}}))
             .await?;
-        assert!(replies.recv().await.is_some());
         for (id, arguments) in [
             (1, json!({"action":"start","assignment":"Review"})),
             (
@@ -324,6 +319,7 @@ async fn no_orca_call_can_treat_the_assistant_directory_as_a_project() -> Result
             assert_eq!(rejected["id"], id);
             assert_eq!(rejected["result"]["success"], false);
         }
+        assert_eq!(reply.try_recv(), Err(oneshot::error::TryRecvError::Empty));
         clicks.send("/detach".into()).await?;
         clicks.closed().await;
         Result::Ok(())
@@ -360,10 +356,9 @@ async fn durable_turn(home: &Path, cwd: &Path) -> Result<()> {
             let idle = inspect(&port, Intent::Inspect(View::Status, None), "Quel état ?").await?;
             assert!(idle.contains("idle"));
             if resume {
-                let mut reply = port.submit(Intent::Inspect(View::Result, None), "Répète".into());
+                let reply = port.submit(Intent::Inspect(View::Result, None), "Répète".into());
                 server.history().await?;
-                assert_eq!(reply.recv().await.as_deref(), Some("Le test passe."));
-                assert_eq!(reply.recv().await, None);
+                assert_eq!(reply.await?, "Le test passe.");
                 let mut follow = port.submit(Intent::Ask, "Quels projets ?".into());
                 let start = server.receive("turn/start").await?;
                 assert_eq!(start["params"]["input"][0]["text"], "Quels projets ?");
@@ -377,7 +372,7 @@ async fn durable_turn(home: &Path, cwd: &Path) -> Result<()> {
                 server
                     .send(json!({"id":start["id"],"result":{"turn":{"id":"second"}}}))
                     .await?;
-                assert!(follow.recv().await.is_some());
+                assert_eq!(follow.try_recv(), Err(oneshot::error::TryRecvError::Empty));
             } else {
                 // A disconnected press cannot dispatch, even if its function
                 // request already reached the client.
@@ -388,29 +383,31 @@ async fn durable_turn(home: &Path, cwd: &Path) -> Result<()> {
                 assert!(idle.contains("idle"));
                 // A competing terminal command wins this exact select. The
                 // request cannot be picked up on reactivation.
-                let mut stale = port.submit(Intent::Ask, "Stale request".into());
+                let stale = port.submit(Intent::Ask, "Stale request".into());
                 input.send("/voice off".into()).await?;
                 enabled.changed().await?;
                 assert!(!*enabled.borrow());
-                assert_eq!(stale.recv().await, None);
+                assert!(stale.await.is_err());
                 input.send("/voice on".into()).await?;
                 enabled.changed().await?;
                 let rejected = inspect(&port, Intent::Ask, "/approve fake").await?;
                 assert!(
                     rejected.contains("Voice cannot run controls") && !rejected.contains("capsule")
                 );
-                let mut replies = port.submit(Intent::Ask, "Le test passe ?".into());
+                let mut reply = port.submit(Intent::Ask, "Le test passe ?".into());
                 let start = server.receive("turn/start").await?;
                 assert_eq!(start["params"]["threadId"], "session");
                 assert_eq!(start["params"]["input"][0]["text"], "Le test passe ?");
-                assert!(replies.try_recv().is_err());
+                assert_eq!(reply.try_recv(), Err(oneshot::error::TryRecvError::Empty));
                 server
                     .send(json!({"id":start["id"],"result":{"turn":{"id":"first"}}}))
                     .await?;
-                assert_eq!(
-                    replies.recv().await.as_deref(),
-                    Some("Codex is thinking. No action or delivery confirmed yet.")
-                );
+                // The turn is durable before processing the next input, but still has no answer.
+                input.send("/history".into()).await?;
+                server
+                    .reply("thread/turns/list", json!({"data":[]}))
+                    .await?;
+                assert_eq!(reply.try_recv(), Err(oneshot::error::TryRecvError::Empty));
                 let store = SqliteStore::open(&directory).await?;
                 let saved = store
                     .load(cwd)
@@ -427,8 +424,7 @@ async fn durable_turn(home: &Path, cwd: &Path) -> Result<()> {
                     )
                     .await?;
                 server.history().await?;
-                assert_eq!(replies.recv().await.as_deref(), Some("Le test passe."));
-                assert_eq!(replies.recv().await, None);
+                assert_eq!(reply.await?, "Le test passe.");
             }
             input.send("/detach".into()).await?;
             assert!(!matches!(server.0.next().await, Some(Ok(Message::Text(_)))));
@@ -459,11 +455,10 @@ async fn voice_never_approves_steers_or_queues_another_task() -> Result<()> {
     let verify = async {
         let mut server = Server::open(&listener, &cwd, false).await?;
         enabled.changed().await?;
-        let mut replies = port.submit(Intent::Ask, "Vérifie".into());
+        let reply = port.submit(Intent::Ask, "Vérifie".into());
         server
             .reply("turn/start", json!({"turn":{"id":"first"}}))
             .await?;
-        assert!(replies.recv().await.is_some());
         server
             .send(
                 json!({"method":"item/commandExecution/requestApproval","id":9,
@@ -472,10 +467,9 @@ async fn voice_never_approves_steers_or_queues_another_task() -> Result<()> {
                 "availableDecisions":["accept","decline","cancel"]}}),
             )
             .await?;
-        let notice = replies.recv().await.ok_or("no approval notice")?;
+        let notice = reply.await?;
         assert_eq!(notice, APPROVAL);
         assert!(notice.contains("capsule") && !notice.contains("private command"));
-        assert_eq!(replies.recv().await, None);
         assert_eq!(
             inspect(&port, Intent::Inspect(View::Status, None), "Quel état ?").await?,
             APPROVAL

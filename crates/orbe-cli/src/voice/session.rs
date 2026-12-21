@@ -4,6 +4,7 @@ use std::io::{self, Write};
 use std::time::Duration;
 
 use tokio::sync::mpsc::{self, Receiver, Sender};
+use tokio::sync::oneshot;
 use tokio::time::{self, Interval, MissedTickBehavior, timeout};
 
 use super::{Intent, Port};
@@ -32,7 +33,7 @@ pub(super) enum Input {
 
 enum Playback {
     Samples(Vec<i16>),
-    Waiting,
+    Limit(Duration),
 }
 
 pub(super) trait Provider: Sized {
@@ -43,7 +44,7 @@ pub(super) trait Provider: Sized {
 
 #[derive(Debug, thiserror::Error)]
 #[error("unexpected second Gemini tool request")]
-pub(super) struct DuplicateAfterReply;
+pub(super) struct DuplicateCall;
 
 pub(super) enum Outgoing {
     Start,
@@ -54,7 +55,6 @@ pub(super) enum Outgoing {
         intent: Intent,
         result: String,
     },
-    Update(String),
     Finish,
 }
 
@@ -129,7 +129,7 @@ async fn press<P: Provider>(
             },
             Some(output) = playback.recv() => match output {
                 Playback::Samples(pcm) => audio.play(&pcm)?,
-                Playback::Waiting => limit.as_mut().reset(time::Instant::now() + ANSWER_LIMIT + RESPONSE_LIMIT),
+                Playback::Limit(duration) => limit.as_mut().reset(time::Instant::now() + duration),
             },
             result = &mut exchange => {
                 result?;
@@ -164,7 +164,7 @@ async fn exchange<P: Provider>(
     }
     provider.send(Outgoing::End).await?;
     if let Err(error) = respond(&mut provider, &speaker, port).await {
-        if error.is::<DuplicateAfterReply>() {
+        if error.is::<DuplicateCall>() {
             // Drop this socket without a second action. The next press starts fresh.
             writeln!(
                 io::stderr(),
@@ -195,41 +195,40 @@ async fn respond(
             }
             Incoming::Call { id, intent } if call.is_none() => call = Some((id, intent)),
             Incoming::Idle if call.is_none() => return Ok(()),
+            Incoming::Idle => {}
             Incoming::Interrupted => return Err("voice response interrupted".into()),
             _ => return Err(AMBIGUOUS.into()),
         }
     }
 
     let (id, intent) = call.ok_or(AMBIGUOUS)?;
-    let mut replies = port.submit(intent.clone(), transcript.ok_or(AMBIGUOUS)?);
-    let result = wait(provider, &mut replies, speaker)
-        .await?
-        .unwrap_or_else(|| "Orbe is busy. Nothing sent. Please repeat.".into());
+    let reply = port.submit(intent.clone(), transcript.ok_or(AMBIGUOUS)?);
+    speaker
+        .send(Playback::Limit(ANSWER_LIMIT + RESPONSE_LIMIT))
+        .await?;
+    let result = match timeout(ANSWER_LIMIT, wait(provider, reply, speaker)).await {
+        Ok(result) => {
+            result?.unwrap_or_else(|| "Orbe is busy. Nothing sent. Please repeat.".into())
+        }
+        Err(_) => "The two-minute voice wait expired. No final answer yet. \
+            No automatic follow-up. You can ask for progress."
+            .into(),
+    };
+    speaker.send(Playback::Limit(RESPONSE_LIMIT)).await?;
+    if port.superseded.get() {
+        return Ok(());
+    }
     provider
         .send(Outgoing::Reply { id, intent, result })
         .await?;
-    play(provider, speaker).await?;
-
-    // At most one read-only update after the tool result. The terminal keeps
-    // the turn if voice disconnects or the answer takes longer than this.
-    if !replies.is_closed() || !replies.is_empty() {
-        speaker.send(Playback::Waiting).await?;
-        if let Ok(update) = timeout(ANSWER_LIMIT, wait(provider, &mut replies, speaker)).await
-            && let Some(text) = update?
-            && port.wants_update.get()
-        {
-            provider.send(Outgoing::Update(text)).await?;
-            play(provider, speaker).await?;
-        }
-    }
-    Ok(())
+    play(provider, speaker).await
 }
 
 // Keep watching the socket while waiting. A closed connection or a second
 // call drops the receiver, invalidating a request the terminal hasn't taken.
 async fn wait(
     provider: &mut impl Provider,
-    replies: &mut Receiver<String>,
+    mut reply: oneshot::Receiver<String>,
     speaker: &Sender<Playback>,
 ) -> Result<Option<String>> {
     loop {
@@ -240,7 +239,7 @@ async fn wait(
                 Incoming::Idle => {}
                 _ => return Err(AMBIGUOUS.into()),
             },
-            text = replies.recv() => return Ok(text),
+            text = &mut reply => return Ok(text.ok()),
         }
     }
 }

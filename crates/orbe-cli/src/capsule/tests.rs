@@ -257,9 +257,8 @@ async fn finder_keeps_the_spoken_answer_after_a_project_write_decision() -> Resu
         let verify = async {
             let mut server = Server::connect(&listener, &cwd, resume, "on-request").await?;
             enabled.changed().await?;
-            let mut replies = crate::voice::tests::ask(&port, "Fix the Atlas test");
+            let mut reply = crate::voice::tests::ask(&port, "Fix the Atlas test");
             start_direct(&mut server, turn, resume).await?;
-            assert!(replies.recv().await.is_some());
             let permissions = json!({"fileSystem":{"write":[project],
                 "entries":[{"path":{"type":"path","path":project},"access":"write"}]}});
             let request = json!({"method":"item/permissions/requestApproval","id":9,
@@ -270,7 +269,10 @@ async fn finder_keeps_the_spoken_answer_after_a_project_write_decision() -> Resu
             assert!(card.details.contains(project.to_str().unwrap()));
             assert!(card.details.contains("this turn"));
             assert_eq!(card.accept, Some("Allow for this turn"));
-            assert!(replies.try_recv().is_err());
+            assert_eq!(
+                reply.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            );
             if replace {
                 std::fs::rename(&project, home.join("previous"))?;
                 std::fs::create_dir(&project)?;
@@ -308,7 +310,7 @@ async fn finder_keeps_the_spoken_answer_after_a_project_write_decision() -> Resu
                 "No edits."
             };
             server.answer(turn, summary).await?;
-            assert_eq!(replies.recv().await.as_deref(), Some(summary));
+            assert_eq!(reply.await?, summary);
             clicks.send("/detach".into()).await?;
             clicks.closed().await;
             Result::Ok(())

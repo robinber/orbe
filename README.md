@@ -70,7 +70,9 @@ security add-generic-password -s orbe -a gemini -w
 
 If macOS asks for microphone access, grant access and click **Retry voice** or type `/voice on`. Wait for **Ready · Orbe** in the menu bar. CLI voice shows the project name. Hold **Control + Shift + Space** to speak and release to end your turn. Pressing the shortcut during playback cuts off the spoken reply. To choose another shortcut, set `ORBE_VOICE_SHORTCUT` before launch, for example `Control+Shift+K`.
 
-Try asking in French for a short explanation, then ask a follow-up after reopening Orbe. The CLI shows the submitted transcript and the full reply. The app keeps the transcript and reply out of its standard streams. While the exchange is open, Orbe can read a short excerpt or let you know a decision is needed. After a decision or a long wait, ask for the last answer. Use text only for projects whose replies must stay out of Gemini.
+Try asking in French for a short explanation, then ask a follow-up after reopening Orbe. The CLI shows the submitted transcript and the full reply. The app keeps the transcript and reply out of its standard streams. Use text only for projects whose replies must stay out of Gemini.
+
+Orbe keeps one Gemini Live tool call open for up to two minutes while Codex works. For a folder permission, click in the capsule and keep the voice exchange open to hear the answer. For other decisions, Orbe asks you to review the request. If the exchange ends before the work finishes, ask for the last answer later.
 
 - Ask for progress while a turn is active. Orbe will not queue or redirect another request.
 - To hear a reply again, reopen voice and ask for the last answer. Orbe checks that the latest turn matches the saved result. It sends up to 280 characters from the first nonempty line without content filtering. That line can contain several sentences. Use the CLI to read full replies.

@@ -58,7 +58,7 @@ In a separate test, the local CLI accepted a message and its output was withheld
 ### Direct project work
 
 1. In a disposable project, add a small failing test and an `AGENTS.md` explaining how to run it. Ask the app to fix the failure and run the test. Check that Codex reads the instructions and the capsule displays the exact project directory, reason and **Allow for this turn**. Decline and verify the project stayed unchanged.
-2. Ask again and allow the change. Verify the diff and run the test independently. Confirm the final spoken answer matches the result. A new task needs a new grant. Repeat after reopening the app, including in an Orca-registered project. Confirm direct work never starts a coordinator chat.
+2. Ask again and wait more than 30 seconds before allowing the change. Verify the diff and run the test independently. Confirm the final spoken answer matches the result. A new task needs a new grant. Repeat after reopening the app, including in an Orca-registered project. Confirm direct work never starts a coordinator chat.
 3. In the app, request orchestration explicitly. Check that only the Orca assignment is offered. With Orca unavailable, confirm no work is sent and no direct write is proposed.
 
 The private server enables `request_permissions_tool`. The app requests and verifies `on-request` with user review and a read-only, network-disabled sandbox on start and resume. A grant requires one canonical directory, matching local callback and active turn started by this client. The app rejects conflicting permission formats, extra access, protected directories and repeated requests. It rechecks the directory’s device and inode at approval. Codex receives a path, so avoid moving or replacing the directory during the turn.
@@ -82,17 +82,19 @@ The local registry must fit in 1 MiB and contain at most 1,024 entries. Orbe giv
 Use a disposable project with the two commits from the conversation check. Read [what goes to Google](../README.md#try-voice-on-macos) before enabling voice. Keep a second terminal open for the local server. Run the following checks separately from the offline suite.
 
 1. With Orca absent, start Orbe with `--voice`. Check the project and **Ready** indicator. With Bloop running, hold the shortcut, ask in French which commit caused overbooking, then release it. Include a correction to the number of seats. Compare the transcript with what you said and the answer with Git. Check that the first syllable and project name survived.
-2. Start a follow-up during playback. The previous audio should stop immediately. During an active Codex turn, ask for progress. Expect one receipt for each new request and none for status checks. Speak an approval or an interruption and verify that no decision is made.
+2. Start a follow-up during playback. The previous audio should stop immediately. During an active Codex turn, ask for progress. Confirm it starts no new turn. Speak an approval or an interruption and verify that no decision is made.
 3. Disable voice during a turn. Let the terminal print the answer, then re-enable voice and ask for the last answer. Repeat after detaching and restarting the client. Verify the same thread, a matching answer and no new turn.
 4. Start a separate check with a local Orca workspace. Ask for the two reviews in [Optional delegation](#optional-delegation). Verify the destination and assignment. Approve once in the capsule or terminal. Close voice after acceptance. Reopen, ask for progress and check the same receipt. A coordinator reply alone cannot establish that the workers finished.
 5. Ask for the result. If only a coordinator report exists, explicitly ask Codex to analyze it. Compare the spoken answer with the terminal. Confirm one chat, one assignment and no automatic resend. A replaced chat must stay blocked for follow-ups.
 6. Deny microphone access, disconnect the input device, interrupt the network and put the Mac to sleep in separate runs. Check that unfinished audio is discarded and that waking does not resume a recording. With Gemini unavailable, submit a text request and review any decision from the terminal.
 
+For a new question, expect one asynchronous `function_result` matching the original tool name and call ID, with no separate text input. After two minutes without an answer, expect a timeout notice and no retry.
+
 Record timings and counts only. Measure key release to first useful audio separately from Codex time. Compare the first connection with subsequent presses and measure how quickly new speech cuts off playback. A duplicate dispatch, a voice approval or a false completion blocks release.
 
 **Verified scope.** On macOS, a disposable Git project connected to Codex CLI 0.177.4 and Orca 1.4.314 passed the conversation and delegation checks with simulated microphone input and Gemini events. The local adapter tests covered event ordering, interruption and duplicate calls. The real coordinator received one approved assignment and dispatched two tasks. A fresh client first observed a pending reply, then a shared coordinator turn. Only an explicit analysis request started another Codex turn. A later client recovered the same short answer with one delegation receipt still recorded. A separate local fixture confirmed that a replaced conversation blocks a pending follow-up even after an earlier reply.
 
-A real Gemini session refusal left the terminal usable. The local WebSocket and audio tests check that a second valid tool call after the reply ends only that press. Concurrent or malformed requests remain errors. These checks do not establish recognition quality, physical microphone behavior or end-to-end speech latency.
+A real Gemini session refusal left the terminal usable. The local WebSocket and audio tests cover intermediate speech and idle events while Codex works. A second valid tool call before or after the result ends only that press. Malformed requests remain errors. These checks do not establish recognition quality, physical microphone behavior or end-to-end speech latency.
 
 ## Limits
 
