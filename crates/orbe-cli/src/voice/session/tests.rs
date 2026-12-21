@@ -90,7 +90,13 @@ async fn preserves_early_syllables_and_accepts_either_event_order() -> Result<()
         let mut audio = microphone();
         let mut script = Script::default();
         script.events.extend(pair);
-        script.reply = vec![Incoming::Samples(vec![4, -4]), Incoming::Idle];
+        // Speech can continue while we wait for the receipt and again for the answer.
+        script.events.push_back(Incoming::Samples(vec![3]));
+        script.reply = vec![
+            Incoming::Samples(vec![4, -4]),
+            Incoming::Idle,
+            Incoming::Samples(vec![-5]),
+        ];
         script.update = vec![Incoming::Samples(vec![5]), Incoming::Idle];
         let connect = async {
             time::sleep(Duration::from_secs(1)).await;
@@ -115,7 +121,7 @@ async fn preserves_early_syllables_and_accepts_either_event_order() -> Result<()
             Outgoing::Start, Outgoing::Samples(first), Outgoing::Samples(last),
             Outgoing::End, Outgoing::Reply {id, intent:Intent::Ask, result}, Outgoing::Update(text), Outgoing::Finish
         ] if first == &[1] && last == &[2] && id == "c" && result == "accepted" && text == "answer"));
-        assert_eq!(audio.played, [4, -4, 5]);
+        assert_eq!(audio.played, [3, 4, -4, -5, 5]);
     }
     Ok(())
 }
@@ -192,7 +198,7 @@ async fn a_new_press_or_cancel_revokes_unconsumed_work() -> Result<()> {
         let port = Port::default();
         let request = port.ready();
         let mut script = Script {
-            events: [call(), transcript()].into(),
+            events: [call(), transcript(), Incoming::Samples(vec![1])].into(),
             ..Script::default()
         };
         let mut audio = microphone();
@@ -205,6 +211,7 @@ async fn a_new_press_or_cancel_revokes_unconsumed_work() -> Result<()> {
         )
         .await?;
         assert!(request.await?.replies.is_closed());
+        assert!(audio.playback_started && audio.played.is_empty());
     }
     Ok(())
 }
@@ -217,6 +224,8 @@ async fn refuses_unpaired_or_ambiguous_calls_and_never_responds_twice() -> Resul
         vec![transcript(), transcript(), call()],
         vec![call(), call(), transcript()],
         vec![call(), transcript(), call()],
+        vec![call(), transcript(), Incoming::Samples(vec![1]), call()],
+        vec![call(), transcript(), Incoming::Interrupted],
         vec![transcript(), Incoming::Interrupted, call()],
     ] {
         let mut script = Script {

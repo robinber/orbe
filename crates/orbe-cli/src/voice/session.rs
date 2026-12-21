@@ -187,7 +187,7 @@ async fn respond(
 
     let (id, intent) = call.ok_or(AMBIGUOUS)?;
     let mut replies = port.submit(intent, transcript.ok_or(AMBIGUOUS)?);
-    let result = wait(provider, &mut replies)
+    let result = wait(provider, &mut replies, speaker)
         .await?
         .unwrap_or_else(|| "The terminal is busy. Nothing sent. Please repeat.".into());
     provider
@@ -199,7 +199,7 @@ async fn respond(
     // the turn if voice disconnects or the answer takes longer than this.
     if !replies.is_closed() || !replies.is_empty() {
         speaker.send(Playback::Waiting).await?;
-        if let Ok(update) = timeout(ANSWER_LIMIT, wait(provider, &mut replies)).await
+        if let Ok(update) = timeout(ANSWER_LIMIT, wait(provider, &mut replies, speaker)).await
             && let Some(text) = update?
             && port.wants_update.get()
         {
@@ -215,12 +215,15 @@ async fn respond(
 async fn wait(
     provider: &mut impl Provider,
     replies: &mut Receiver<String>,
+    speaker: &Sender<Playback>,
 ) -> Result<Option<String>> {
     loop {
         tokio::select! {
             biased;
-            event = provider.next() => if !matches!(event?, Incoming::Idle) {
-                return Err(AMBIGUOUS.into());
+            event = provider.next() => match event? {
+                Incoming::Samples(pcm) => speaker.send(Playback::Samples(pcm)).await?,
+                Incoming::Idle => {}
+                _ => return Err(AMBIGUOUS.into()),
             },
             text = replies.recv() => return Ok(text),
         }
