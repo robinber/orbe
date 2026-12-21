@@ -281,18 +281,22 @@ async fn spoken_completion_cannot_authorize_another_task() -> Result<()> {
 }
 
 #[tokio::test]
-async fn rejected_setup_only_exposes_safe_permission_guidance() -> Result<()> {
+async fn rejected_setup_only_exposes_safe_guidance() -> Result<()> {
     for (code, expected) in [
         ("secret-code", "Gemini Live rejected the request"),
         (
             "permission_denied",
             "Gemini Live access denied. Check the API key and Generative Language API permissions",
         ),
+        (
+            "payment_required",
+            "Gemini Live requires payment. Check Gemini API billing in AI Studio",
+        ),
     ] {
         let (socket, mut server) = pair().await?;
         let failure = json!({
             "event_type": "error",
-            "error": {"code": code, "message": "secret API key redaction-fixture"}
+            "error": {"code": code, "message": "secret API key redaction-fixture https://secret.invalid/project/secret-id"}
         });
         server.send(Message::text(failure.to_string())).await?;
         let Err(error) = timeout(Duration::from_secs(1), Gemini::open(socket)).await? else {

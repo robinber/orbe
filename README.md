@@ -58,7 +58,7 @@ Try asking in French which commit introduced a regression. Orbe shows the final 
 - To hear a reply again, reopen voice and ask for the last answer. Orbe checks that the latest turn matches the saved result. If it cannot select a short excerpt, read the answer in the terminal.
 - Review commands and assignments in the terminal. Voice cannot approve, decline, steer, interrupt or abandon work.
 
-Use `/voice off` to stop voice while keeping the terminal open. Neither a new press nor closing voice cancels work already sent. After sleep, a device error or a connection failure, check the terminal and use `/voice on` to try again. Orbe discards unfinished audio. If access is denied, check the [API key settings](https://aistudio.google.com/docs/api-key) and your project's access to Gemini Live.
+Use `/voice off` to stop voice while keeping the terminal open. Neither a new press nor closing voice cancels work already sent. After sleep, a device error or a connection failure, check the terminal and use `/voice on` to try again. Orbe discards unfinished audio. If access is denied, check the [API key settings](https://aistudio.google.com/docs/api-key) and your project's access to Gemini Live. If Google reports that payment is required, check the project and balance in [AI Studio Billing](https://aistudio.google.com/billing).
 
 ## Controls
 
@@ -85,6 +85,8 @@ Use a running local Orca installation with this project already open as a worksp
 3. Reopen the project, type `/status` or ask Orbe for an update. A receipt confirms acceptance by the chat. The coordinator can reply before the workers finish. Its latest message may cover several requests. Orbe identifies it as untrusted and cannot independently verify individual worker outcomes.
 4. Ask “Have the coverage reviewer reproduce the missing case.” Check the existing chat ID before approving the follow-up. If Codex withdraws the request before Orbe starts the first Orca command, the last confirmed chat stays available. The same applies if the executable is missing or launch permission is denied.
 
+**Checking a review by voice.** Ask for progress to refresh the latest Orca receipt. Orbe distinguishes acceptance from a coordinator reply. Neither proves which workers finished. Ask for the last answer to hear a matching Codex reply. If only a coordinator report is available, explicitly ask Orbe to analyze it. This starts a Codex turn in the same conversation. Orbe keeps the raw Orca report out of the voice connection.
+
 Orbe blocks follow-ups when delivery is uncertain or the latest receipt is marked `fenced`. A fence means Orca replaced the conversation, even if the chat ID stayed the same. A new chat requires explicit approval and could duplicate earlier work.
 
 Orca agents use their own permissions. The Codex sandbox for the main thread does not govern them. Keep secrets out of assignments. The local Orca CLI receives approved text as a command-line argument.
@@ -99,12 +101,12 @@ If the thread or server is inaccessible, check the socket and Codex account and 
 
 ## Roadmap
 
-V0 and [voice for the current conversation](#try-voice-on-macos) are available. Voice access to delegation status is the remaining part of V1. V2 through V5 are planned.
+V0 and V1 are implemented for one project per client on macOS. See [verification](docs/verification.md#french-voice) for the scope of the tests. V2 through V5 are planned.
 
 | Milestone | Scope | How to verify it |
 | --- | --- | --- |
 | **V0 · Text** | Connect to a local Codex App Server. Store session and request references in SQLite through SQLx. Delegate to Orca when available. | Send a task, exit Orbe, reopen it, and follow up in the same chat without resending the task. |
-| **V1 · Voice** | Connect the macOS shortcut, microphone indicator and spoken replies through Gemini Live to the current project. | Ask for a review, close the voice session, and retrieve the result by voice later. |
+| **V1 · Voice** | Ask in French through Gemini Live, hear a short reply and check delegated work in the same conversation. | Request a review, approve in the terminal, close voice and ask about that same assignment later. |
 | **V2 · Projects** | Switch between projects in one client. | Switch between two active reviews. Ask for clarification when “continue” could refer to either. |
 | **V3 · Routing** | Evaluate Gemini Decision 2 for choosing between existing sessions, a new task, and a clarification. | Replay ambiguous requests against known targets and measure wrong-session routing before enabling automatic selection. |
 | **V4 · Context** | Add optional screen context and notifications for decisions that need attention. | Request help with the current window, revoke access, and continue by voice alone. |

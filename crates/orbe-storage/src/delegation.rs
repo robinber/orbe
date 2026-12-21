@@ -117,7 +117,8 @@ impl DelegationStore for SqliteStore {
         };
         let result = sqlx::query(
             "UPDATE delegations SET status = ?1, observed_at = unixepoch()
-             WHERE chat_id = ?2 AND receipt_id = ?3 AND status IN ('accepted', 'timed_out', ?1)
+             WHERE chat_id = ?2 AND receipt_id = ?3
+               AND (?1 = 'fenced' OR status IN ('accepted', 'timed_out', ?1))
                AND parent_id IN (SELECT id FROM requests WHERE session_id = ?4)",
         )
         .bind(status)
@@ -131,7 +132,7 @@ impl DelegationStore for SqliteStore {
 
     async fn latest_delegation(&self, session: &SessionId) -> Result<Option<Delegation>, Error> {
         let row = sqlx::query(
-            "SELECT d.parent_id, d.call_id, d.chat_id, d.receipt_id, d.status, d.observed_at
+            "SELECT d.parent_id, r.turn_id, d.call_id, d.chat_id, d.receipt_id, d.status, d.observed_at
              FROM delegations d JOIN requests r ON d.parent_id = r.id
              WHERE r.session_id = ? AND d.status != 'not_sent' ORDER BY d.id DESC LIMIT 1",
         )
@@ -153,6 +154,7 @@ impl DelegationStore for SqliteStore {
         };
         Ok(Some(Delegation {
             parent: RequestId::new(row.try_get::<String, _>("parent_id")?)?,
+            turn: TurnId::new(row.try_get::<String, _>("turn_id")?)?,
             call: CallId::new(row.try_get::<String, _>("call_id")?)?,
             chat: row
                 .try_get::<Option<String>, _>("chat_id")?

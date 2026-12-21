@@ -118,10 +118,16 @@ impl Delivery {
         }
         let text = transcript.trim();
         let result = match intent {
-            Intent::Status => busy(client, local).unwrap_or("Codex is idle.").into(),
+            Intent::Status => {
+                let turn = busy(client, local).unwrap_or("Codex is idle.");
+                match local.delegation_status(None).await {
+                    Some(state) => format!("{turn} {}", answer::delegation(state)),
+                    None => turn.into(),
+                }
+            }
             Intent::Result => match busy(client, local) {
                 Some(state) => format!("{state} No confirmed answer is available yet."),
-                None => answer::read(client, local.last_displayed()).await?,
+                None => answer::read(client, local, local.last_displayed()).await?,
             },
             Intent::Ask if text.is_empty() || text.starts_with('/') => {
                 "Nothing sent. Use the terminal for controls.".into()
@@ -154,6 +160,7 @@ impl Delivery {
     pub(super) async fn finished(
         &mut self,
         client: &mut Client,
+        local: &Local,
         id: &TurnId,
         status: Status,
     ) -> Result<()> {
@@ -161,7 +168,7 @@ impl Delivery {
             && !replies.is_closed()
         {
             let message = if status == Status::Completed {
-                answer::read(client, Some(id)).await?
+                answer::read(client, local, Some(id)).await?
             } else {
                 "Codex did not complete the request. Check the terminal.".into()
             };

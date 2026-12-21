@@ -52,6 +52,7 @@ async fn upgrades_v1_without_losing_an_open_request_and_recovers_the_chat() -> R
     let store = SqliteStore::open(&data).await?;
     let saved = store.latest_delegation(&session).await?.unwrap();
     assert_eq!(saved.parent, parent);
+    assert_eq!(saved.turn, turn);
     assert_eq!(saved.call, call);
     assert_eq!(saved.chat.as_ref(), Some(&chat));
     assert_eq!(saved.receipt.as_ref(), Some(&receipt));
@@ -210,6 +211,7 @@ async fn follow_up_needs_the_latest_confirmed_chat_in_this_session() -> Result<(
         .await?;
     let latest = store.latest_delegation(&id).await?.unwrap();
     assert_eq!(latest.call, follow);
+    assert_eq!(latest.turn, next_turn);
     assert_eq!(latest.chat.as_ref(), Some(&chat));
     assert_eq!(latest.status, ChatStatus::Unconfirmed);
     store.finish_displayed(&other, &second, &turn).await?;
@@ -269,6 +271,12 @@ async fn a_late_wait_never_downgrades_a_verified_chat_outcome() -> Result<(), Er
         store
             .observe_chat(&id, &chat, &receipt, ChatStatus::TimedOut)
             .await?;
+        if outcome == ChatStatus::Fenced {
+            // Replacement revokes the target even when it previously answered.
+            store
+                .observe_chat(&id, &chat, &receipt, ChatStatus::Replied)
+                .await?;
+        }
         store.observe_chat(&id, &chat, &receipt, outcome).await?;
         denied(
             store
@@ -276,6 +284,13 @@ async fn a_late_wait_never_downgrades_a_verified_chat_outcome() -> Result<(), Er
                 .await,
         );
         assert_eq!(store.latest_delegation(&id).await?.unwrap().status, outcome);
+        if outcome == ChatStatus::Fenced {
+            denied(
+                store
+                    .observe_chat(&id, &chat, &receipt, ChatStatus::Replied)
+                    .await,
+            );
+        }
     }
     // The latest receipt is fenced. Earlier receipts for the same chat cannot authorize reuse.
     let (id, parent) = store.record_intent(&project).await?;
