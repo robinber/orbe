@@ -334,6 +334,7 @@ mod tests {
         let session = store.load(project.workspace()).await?;
         Ok((
             Local {
+                assistant: false,
                 store,
                 session,
                 preview: None,

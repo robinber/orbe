@@ -48,10 +48,39 @@ impl Server {
             "sandbox":{"type":"readOnly","networkAccess":false}});
         if resume {
             server.reply("thread/read", read).await?;
-            server.reply("thread/resume", opened).await?;
+            let request = server.receive("thread/resume").await?;
+            let params = &request["params"];
+            assert_eq!(params["threadId"], "session");
+            assert!(params.get("dynamicTools").is_none());
+            if cwd.ends_with("Library/Application Support/Orbe/Assistant") {
+                assert!(
+                    params["developerInstructions"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("main assistant"))
+                );
+            }
+            server
+                .send(json!({"id":request["id"], "result":opened}))
+                .await?;
             server.history().await?;
         } else {
             let request = server.receive("thread/start").await?;
+            let params = &request["params"];
+            assert_eq!(params["cwd"], json!(cwd));
+            assert_eq!(params["sandbox"], "read-only");
+            assert_eq!(params["approvalPolicy"], "untrusted");
+            assert_eq!(params["approvalsReviewer"], "user");
+            let schema = &params["dynamicTools"][0]["inputSchema"];
+            if cwd.ends_with("Library/Application Support/Orbe/Assistant") {
+                assert_eq!(
+                    schema["required"],
+                    json!(["action", "assignment", "project"])
+                );
+                assert_eq!(schema["properties"]["project"]["type"], "string");
+            } else {
+                assert_eq!(schema["required"], json!(["action", "assignment"]));
+                assert!(schema["properties"].get("project").is_none());
+            }
             let guidance = request["params"]["developerInstructions"]
                 .as_str()
                 .ok_or("missing guidance")?;
@@ -200,9 +229,92 @@ async fn inspect(port: &Port, intent: Intent, text: &str) -> Result<String> {
 #[tokio::test]
 async fn one_durable_turn_and_read_only_replay_after_restart() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let cwd = dir.path().canonicalize()?;
-    let directory = cwd.join("data");
-    let socket = cwd.join("server");
+    let home = dir.path().canonicalize()?;
+    let cwd = home.join("project");
+    std::fs::create_dir(&cwd)?;
+    durable_turn(&home, &cwd).await
+}
+
+#[tokio::test]
+async fn the_main_conversation_resumes_without_replacing_a_project_thread() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().canonicalize()?;
+    let directory = home.join(".orbe");
+    let project = home.join("project");
+    std::fs::create_dir(&project)?;
+    let store = SqliteStore::open(&directory).await?;
+    let old = Conversation::new(ThreadId::new("other")?, project.clone());
+    store.record_intent(&old).await?;
+    let saved = store.load(&project).await?;
+    let cwd = crate::app::workspace(&home)?;
+    durable_turn(&home, &cwd).await?;
+    assert_eq!(store.load(&project).await?, saved);
+    assert_eq!(store.load(&cwd).await?.unwrap().thread.as_str(), "session");
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_orca_call_can_treat_the_assistant_directory_as_a_project() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().canonicalize()?;
+    let cwd = crate::app::workspace(&home)?;
+    let directory = home.join(".orbe");
+    let socket = home.join("server");
+    let listener = UnixListener::bind(&socket)?;
+    let options = Options {
+        socket,
+        resume: None,
+        voice: true,
+    };
+    let port = Port::default();
+    let (lines, clicks) = Lines::new(None);
+    let (switch, mut enabled) = watch::channel(false);
+    let verify = async {
+        let mut server = Server::open(&listener, &cwd, false).await?;
+        enabled.changed().await?;
+        let mut replies = port.submit(Intent::Ask, "Review this".into());
+        server
+            .reply("turn/start", json!({"turn":{"id":"first"}}))
+            .await?;
+        assert!(replies.recv().await.is_some());
+        for (id, arguments) in [
+            (1, json!({"action":"start","assignment":"Review"})),
+            (
+                2,
+                json!({"action":"start","assignment":"Review","project":cwd}),
+            ),
+            (3, json!({"action":"follow_up","assignment":"Review again"})),
+        ] {
+            server
+                .send(json!({"method":"item/tool/call","id":id,"params":{
+                    "threadId":"session","turnId":"first","namespace":null,"tool":"orbe_orca",
+                    "callId":format!("call-{id}"),"arguments":arguments
+                }}))
+                .await?;
+            let rejected = server.frame().await?;
+            assert_eq!(rejected["id"], id);
+            assert_eq!(rejected["result"]["success"], false);
+        }
+        clicks.send("/detach".into()).await?;
+        clicks.closed().await;
+        Result::Ok(())
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::try_join!(
+            interact(&options, &cwd, &directory, lines, switch, &port),
+            verify
+        )
+    })
+    .await??;
+    let store = SqliteStore::open(&directory).await?;
+    let session = store.load(&cwd).await?.unwrap();
+    assert!(store.latest_delegation(&session.id).await?.is_none());
+    Ok(())
+}
+
+async fn durable_turn(home: &Path, cwd: &Path) -> Result<()> {
+    let directory = home.join(".orbe");
+    let socket = home.join("server");
     let listener = UnixListener::bind(&socket)?;
     let options = Options {
         socket,
@@ -214,7 +326,7 @@ async fn one_durable_turn_and_read_only_replay_after_restart() -> Result<()> {
         let (input, lines) = mpsc::channel(2);
         let (switch, mut enabled) = watch::channel(false);
         let verify = async {
-            let mut server = Server::open(&listener, &cwd, resume).await?;
+            let mut server = Server::open(&listener, cwd, resume).await?;
             enabled.changed().await?;
             let idle = inspect(&port, Intent::Status, "Quel état ?").await?;
             assert!(idle.contains("idle"));
@@ -254,7 +366,7 @@ async fn one_durable_turn_and_read_only_replay_after_restart() -> Result<()> {
                 assert!(replies.recv().await.is_some_and(|s| s.contains("accepted")));
                 let store = SqliteStore::open(&directory).await?;
                 let saved = store
-                    .load(&cwd)
+                    .load(cwd)
                     .await?
                     .and_then(|s| s.pending)
                     .and_then(|p| p.turn);
@@ -276,7 +388,7 @@ async fn one_durable_turn_and_read_only_replay_after_restart() -> Result<()> {
             Result::Ok(())
         };
         timeout(Duration::from_secs(5), async {
-            tokio::try_join!(biased; interact(&options, &cwd, &directory, Lines::new(Some(lines)).0, switch, &port), verify)
+            tokio::try_join!(biased; interact(&options, cwd, &directory, Lines::new(Some(lines)).0, switch, &port), verify)
         }).await??;
     }
     Ok(())

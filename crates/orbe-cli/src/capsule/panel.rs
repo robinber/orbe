@@ -14,7 +14,7 @@ use objc2_app_kit::{
 use objc2_foundation::{NSDate, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, ns_string};
 
 use super::{Review, State, Voice};
-use crate::Result;
+use crate::{Result, voice};
 
 pub(crate) fn application(mtm: MainThreadMarker) -> Result<Retained<NSApplication>> {
     static LAUNCH: Once = Once::new();
@@ -98,6 +98,7 @@ pub(super) struct Panel {
     status: Retained<NSStatusBarButton>,
     window: Retained<NSPanel>,
     project: String,
+    welcome: Option<String>,
     content: Option<Content>,
 }
 
@@ -114,7 +115,7 @@ struct Content {
 }
 
 impl Panel {
-    pub(super) fn open(name: &str) -> Result<Self> {
+    pub(super) fn open(project: Option<&str>) -> Result<Self> {
         let mtm = MainThreadMarker::new().ok_or("the capsule needs the macOS main thread")?;
         let app = application(mtm)?;
         let window = NSPanel::initWithContentRect_styleMask_backing_defer(
@@ -143,17 +144,35 @@ impl Panel {
             bar.removeStatusItem(&item);
             return Err("menu bar indicator unavailable".into());
         };
+        let welcome = if project.is_none() {
+            let hint = match voice::shortcut() {
+                Ok(shortcut) => format!("Hold {} to speak.", shortcut.escape_debug()),
+                Err(error) => format!("Voice unavailable ({error})."),
+            };
+            let message = format!("{hint}\n{}", voice::NOTICE);
+            status.setToolTip(Some(&NSString::from_str(&message)));
+            Some(message)
+        } else {
+            None
+        };
         Ok(Self {
             app,
             item,
             status,
             window,
-            project: name.escape_debug().take(18).collect(),
+            project: project.unwrap_or("Orbe").escape_debug().take(18).collect(),
+            welcome,
             content: None,
         })
     }
 
     pub(super) fn pump(&mut self, state: &State) -> Result<Option<String>> {
+        if state.voice.get() == Voice::Listening
+            && self.welcome.take().is_some()
+            && self.content.as_ref().is_some_and(|c| c.review.is_none())
+        {
+            self.content = None;
+        }
         if self
             .content
             .as_ref()
@@ -163,6 +182,7 @@ impl Panel {
                 &self.window,
                 state.review.borrow().clone(),
                 state.error.borrow().clone(),
+                self.welcome.as_deref(),
             )?);
         }
         let content = self.content.as_mut().ok_or("capsule unavailable")?;
@@ -201,7 +221,12 @@ impl Drop for Panel {
 }
 
 impl Content {
-    fn show(window: &NSPanel, review: Option<Rc<Review>>, error: Option<String>) -> Result<Self> {
+    fn show(
+        window: &NSPanel,
+        review: Option<Rc<Review>>,
+        error: Option<String>,
+        welcome: Option<&str>,
+    ) -> Result<Self> {
         let mtm = window.mtm();
         let mouse = NSEvent::mouseLocation();
         let screen = NSScreen::screens(mtm)
@@ -217,6 +242,8 @@ impl Content {
             )
         } else if error.is_some() {
             (440.0, 190.0)
+        } else if welcome.is_some() {
+            (360.0, 124.0)
         } else {
             (228.0, 56.0)
         };
@@ -277,6 +304,12 @@ impl Content {
                 "Retry voice",
                 "/voice on".into(),
             );
+        } else if let Some(message) = welcome {
+            let notice = NSTextField::wrappingLabelWithString(&NSString::from_str(message), mtm);
+            notice.setFrame(rect(19.0, 10.0, w - 38.0, h - 63.0));
+            notice.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+            notice.setTextColor(Some(&NSColor::colorWithWhite_alpha(0.86, 1.0)));
+            view.addSubview(&notice);
         }
         window.setFrame_display(
             rect(visible.mid().x - w / 2.0, visible.min().y + 16.0, w, h),

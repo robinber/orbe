@@ -1,8 +1,8 @@
 # Orbe
 
-Orbe is a local agent for macOS. Ask a question in a project directory, leave while work continues and reopen the same conversation later. Codex App Server provides reasoning and local tools. Orbe remembers the thread, asks for your approval and tracks assignments sent to Orca.
+Orbe is a local agent for macOS. Open [Orbe.app](#open-orbe-from-finder) and speak French using Gemini Live. Each launch returns to your main conversation. Codex App Server provides reasoning and local tools, and Orbe shows requests for approval in the capsule.
 
-Open [Orbe.app](#open-a-project-from-finder) and speak French using Gemini Live, or type in the terminal. Both use the same Codex thread. Text works without Orca or a Google account.
+For project work, [start the CLI](#start-a-conversation) in a project directory. Each directory keeps its own Codex thread, shared by text and optional voice. The CLI can delegate work to Orca. Text works without Orca or a Google account.
 
 ```text
 Terminal ─────────┐
@@ -12,7 +12,7 @@ Gemini Live ──────┴─ Orbe → Codex App Server → Terminal and 
                       └── Orca CLI → Coordinator chat (optional)
 ```
 
-## Open a project from Finder
+## Open Orbe from Finder
 
 Use Rust 1.100 or newer to build Orbe. You need an authenticated Codex CLI and, for voice, a [Gemini API key in Keychain](#try-voice-on-macos). Read the voice data notice before enabling it.
 
@@ -22,12 +22,12 @@ Build the locally signed app once from the repository root.
 scripts/build-app.sh
 ```
 
-1. Double-click `target/release/Orbe.app` in Finder. You can also move the app to Applications. Select a project folder and click **Open Orbe**. Orbe starts its own Codex App Server and opens the saved conversation for that folder. The app looks for command-line tools in `/opt/homebrew/bin`, `/usr/local/bin` and the standard macOS system directories.
+1. Double-click `target/release/Orbe.app` in Finder. You can also move the app to Applications. The capsule opens immediately with the voice shortcut and Google data notice. Orbe starts its own Codex App Server and opens the main conversation. The app looks for command-line tools in `/opt/homebrew/bin`, `/usr/local/bin` and the standard macOS system directories.
 2. Allow microphone access if prompted, then click **Retry voice**. When the capsule shows **Ready**, hold **Control + Shift + Space** to speak, then release. The bars follow your microphone. The capsule shows when Orbe is thinking, Codex is working or speech is playing.
-3. When the capsule expands, check the directory and scroll through the entire command or Orca assignment. For Orca, check the target chat and replacement warning. Click **Allow once** or **Decline** when offered. **Stop turn** interrupts the entire Codex turn when a simple refusal is unavailable. Each click applies only to the displayed request. If another decision is pending, review it separately.
-4. Click **×** to quit. An unanswered request gets no decision. Quitting stops the app’s private server and can interrupt unfinished Codex work. A task already sent to Orca can keep running.
+3. When the capsule expands for approval, check the directory and scroll through the entire command. Click **Allow once** or **Decline** when offered. **Stop turn** interrupts the entire Codex turn when a simple refusal is unavailable. Each click applies only to the displayed request. If another decision is pending, review it separately.
+4. Click **×** to quit. An unanswered request gets no decision. Quitting stops the app’s private server and can interrupt unfinished Codex work. After your first request, reopen the app and ask for the last answer.
 
-Use the app without a terminal for voice and approvals. The CLI also offers text input, full replies, history, steering and manual recovery of uncertain sends.
+The main conversation uses `~/Library/Application Support/Orbe/Assistant` as its private working directory. Orbe creates it automatically, rejects symbolic links under your home along that path and keeps the read-only Codex sandbox. Opening the app leaves existing project conversations intact and does not start Orca.
 
 ## Start a conversation
 
@@ -59,7 +59,7 @@ Replies go to stdout. Status, diagnostics and permission prompts go to stderr. E
 
 ## Try voice on macOS
 
-**Voice shares data with Google.** Orbe sends the audio captured during each press, brief status messages and short excerpts of Codex replies. Orbe does not filter the contents of these excerpts. They can include sensitive text. Each press starts a separate Gemini Live exchange and can consume API quota. Orbe requests `store: false` and keeps no separate recording or transcript. See [Google’s retention guidance](https://aistudio.google.com/docs/zdr). Codex receives submitted requests in the project conversation. On new threads, Orbe asks Codex to start replies with a short plain sentence when the requested format allows it.
+**Voice shares data with Google.** Orbe sends the audio captured during each press, brief status messages and short excerpts of Codex replies. Orbe does not filter the contents of these excerpts. They can include sensitive text. Each press starts a separate Gemini Live exchange and can consume API quota. Orbe requests `store: false` and keeps no separate recording or transcript. See [Google’s retention guidance](https://aistudio.google.com/docs/zdr). Codex receives submitted requests in the active conversation. On new threads, Orbe asks Codex to start replies with a short plain sentence when the requested format allows it.
 
 Use a personal [Gemini API key](https://aistudio.google.com/apikey) with access to the Generative Language API. Store it once as a generic password in the macOS login Keychain, with service `orbe` and account `gemini`. The app and CLI read the same entry. For CLI setup, leave `-w` last so the command prompts for the value without putting it in your shell history.
 
@@ -68,9 +68,9 @@ security add-generic-password -s orbe -a gemini -w
 "$orbe_bin" --socket "$HOME/.orbe/codex.sock" --voice
 ```
 
-If macOS asks for microphone access, grant access and click **Retry voice** or type `/voice on`. Wait for **Ready** and the project name in the menu bar. Hold **Control + Shift + Space** to speak and release to end your turn. Pressing the shortcut during playback cuts off the spoken reply. To choose another shortcut, set `ORBE_VOICE_SHORTCUT` before launch, for example `Control+Shift+K`.
+If macOS asks for microphone access, grant access and click **Retry voice** or type `/voice on`. Wait for **Ready · Orbe** in the menu bar. CLI voice shows the project name. Hold **Control + Shift + Space** to speak and release to end your turn. Pressing the shortcut during playback cuts off the spoken reply. To choose another shortcut, set `ORBE_VOICE_SHORTCUT` before launch, for example `Control+Shift+K`.
 
-Try asking in French which commit introduced a regression. The CLI shows the submitted transcript and the full reply. The app keeps the transcript and reply out of its standard streams. While the exchange is open, Orbe can read a short excerpt or let you know a decision is needed. After a decision or a long wait, ask for the last answer. Use text only for projects whose replies must stay out of Gemini.
+Try asking in French for a short explanation, then ask a follow-up after reopening Orbe. The CLI shows the submitted transcript and the full reply. The app keeps the transcript and reply out of its standard streams. While the exchange is open, Orbe can read a short excerpt or let you know a decision is needed. After a decision or a long wait, ask for the last answer. Use text only for projects whose replies must stay out of Gemini.
 
 - Ask for progress while a turn is active. Orbe will not queue or redirect another request.
 - To hear a reply again, reopen voice and ask for the last answer. Orbe checks that the latest turn matches the saved result. It sends up to 280 characters from the first nonempty line without content filtering. That line can contain several sentences. Use the CLI to read full replies.
@@ -96,7 +96,7 @@ Orbe requests a read-only sandbox with network access disabled and user review o
 
 ## Delegate a review to Orca
 
-Use a running local Orca installation with this project already open as a workspace and `orca` on the client’s PATH. Orbe registers `orbe_orca` on new Codex threads using experimental dynamic tools. Opening a conversation never launches an Orca chat. Older or externally created threads may lack this tool.
+Use the CLI from a project already open in a running local Orca installation, with `orca` on the client’s PATH. The main conversation cannot send Orca assignments. Orbe registers `orbe_orca` on new Codex threads using experimental dynamic tools. Opening a conversation never launches an Orca chat. Older or externally created threads may lack this tool.
 
 1. Ask “Have Orca run two independent read-only reviews, one on the fix and one on test coverage.” Orbe shows the proposed assignment, workspace and destination. Check them before clicking **Allow once** or using `/approve ID`. A single coordinator handles the combined assignment.
 2. After Codex finishes that turn, ask “While they work, explain the original failure.” This stays in the original conversation. Closing the client leaves the delegation running.
@@ -113,13 +113,13 @@ Orca agents use their own permissions. The Codex sandbox for the main thread doe
 
 Orbe uses SQLx with SQLite at `$HOME/.orbe/orbe.sqlite3`. Keep that directory private and outside your workspace and any Git repository. Orbe stores workspace paths, session and request IDs, the last displayed turn, delegation references, states and timestamps. It keeps prompts, replies, terminal output and credentials out of this database. Codex and Orca keep their own histories.
 
-Orbe records an intent before sending and saves the receipt afterwards. A disconnect between these steps leaves the result uncertain. Reopen the same directory and socket. Orbe looks for the exact turn or a unique matching client message ID. If the ID appears late, Orbe checks again at the end of the turn. It never automatically resends uncertain work.
+Orbe records an intent before sending and saves the receipt afterwards. A disconnect between these steps leaves the result uncertain. Reopen the app or reconnect the CLI from the same directory. Orbe looks for the exact turn or a unique matching client message ID. If the ID appears late, Orbe checks again at the end of the turn. It never automatically resends uncertain work.
 
 If the thread or server is inaccessible, check the socket and Codex account and try reconnecting. Orbe preserves the binding. If history has no matching receipt, new messages stay blocked. Check the original thread before using the exact `/abandon` command shown by Orbe. Sending the same request again could duplicate work.
 
 ## Roadmap
 
-V0 and V1 are implemented for one project per client on macOS. See [verification](docs/verification.md#french-voice) for the scope of the tests. V2 through V5 are planned.
+V0 and V1 are implemented on macOS. The app opens the main conversation, and each CLI client works in one project. See [verification](docs/verification.md#french-voice) for the scope of the tests. V2 through V5 are planned.
 
 | Milestone | Scope | How to verify it |
 | --- | --- | --- |

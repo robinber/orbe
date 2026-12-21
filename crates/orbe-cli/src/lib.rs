@@ -112,7 +112,9 @@ async fn interact(
         cwd.to_string_lossy().escape_debug(),
         client.conversation().thread_id().as_str().escape_debug()
     )?;
-    local.refresh_delegation().await?;
+    if !local.assistant {
+        local.refresh_delegation().await?;
+    }
     let mut fallback = restore(history, &mut local).await?;
     if options.voice {
         voice.send_replace(true);
@@ -206,18 +208,27 @@ async fn run_session(
     let (switch, enabled) = watch::channel(false);
     let port = voice::Port::default();
     #[cfg(target_os = "macos")]
-    let show = options.voice && (terminal.is_none() || voice::shortcut().is_ok());
+    let finder = terminal.is_none();
+    #[cfg(target_os = "macos")]
+    let show = options.voice && (finder || voice::shortcut().is_ok());
     let (lines, clicks) = input::Lines::new(terminal);
+    let session = async {
+        #[cfg(target_os = "macos")]
+        if finder {
+            app::wait_for_socket(&options.socket).await?;
+        }
+        interact(options, cwd, directory, lines, switch, &port).await
+    };
     let ui = async {
         #[cfg(target_os = "macos")]
         if show {
-            return capsule::run(cwd, &port.capsule, clicks).await;
+            return capsule::run((!finder).then_some(cwd), &port.capsule, clicks).await;
         }
         drop(clicks);
         std::future::pending().await
     };
     tokio::select! {
-        result = interact(options, cwd, directory, lines, switch, &port) => result,
+        result = session => result,
         result = voice::run(enabled, &port) => result,
         result = ui => result,
         signal = tokio::signal::ctrl_c() => Ok(signal?),
@@ -238,7 +249,7 @@ pub fn run() -> Result<()> {
         return Ok(writeln!(io::stdout(), "{USAGE}\n{}", controls::HELP)?);
     };
     let cwd = env::current_dir()?.canonicalize()?;
-    let directory = session::data_directory(&cwd)?;
+    let directory = session::data_directory(&session::home()?, &cwd)?;
     with_runtime(|runtime| {
         input::with_lines(|lines| {
             runtime.block_on(run_session(&options, &cwd, &directory, Some(lines)))

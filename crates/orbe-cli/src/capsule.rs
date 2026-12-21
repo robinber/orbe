@@ -179,12 +179,17 @@ impl Review {
     }
 }
 
-pub(super) async fn run(project: &Path, state: &State, actions: Sender<String>) -> Result<()> {
-    let name = project
-        .file_name()
-        .unwrap_or(project.as_os_str())
-        .to_string_lossy();
-    let mut panel = autoreleasepool(|_| panel::Panel::open(&name))?;
+pub(super) async fn run(
+    project: Option<&Path>,
+    state: &State,
+    actions: Sender<String>,
+) -> Result<()> {
+    let name = project.map(|path| {
+        path.file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+    });
+    let mut panel = autoreleasepool(|_| panel::Panel::open(name.as_deref()))?;
     let mut timer = time::interval(Duration::from_millis(16));
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {

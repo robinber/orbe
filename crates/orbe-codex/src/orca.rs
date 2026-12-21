@@ -21,8 +21,8 @@ const DESCRIPTION: &str = concat!(
     "A receipt acknowledges a message only. Use status only on request."
 );
 
-pub(super) fn spec() -> Value {
-    json!({
+pub(super) fn spec(assistant: bool) -> Value {
+    let mut spec = json!({
         "type":"function", "name":NAME, "description":DESCRIPTION, "deferLoading":false,
         "inputSchema":{
             "type":"object", "required":["action","assignment"], "additionalProperties":false,
@@ -31,7 +31,18 @@ pub(super) fn spec() -> Value {
                 "assignment":{"type":"string","description":"The requested work, or an empty string for status."}
             }
         }
-    })
+    });
+    // Codex persists this schema at thread creation. The main conversation
+    // never has an implicit project and resume cannot replace dynamic tools.
+    if assistant {
+        let schema = &mut spec["inputSchema"];
+        schema["required"] = json!(["action", "assignment", "project"]);
+        schema["properties"]["project"] = json!({
+            "type":"string",
+            "description":"The requested local project name or absolute path. Never the assistant directory. Use an empty string only for the latest status."
+        });
+    }
+    spec
 }
 
 /// The runtime can propose work but cannot choose a chat or authorize a send.

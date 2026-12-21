@@ -86,7 +86,9 @@ impl Local {
             Ok(call) => call,
             Err(error) => return controls::control_error(error),
         };
-        let report = if call.action == OrcaAction::Status {
+        let report = if self.assistant {
+            Report::failed("Orca is unavailable in the main conversation. No assignment sent.")
+        } else if call.action == OrcaAction::Status {
             self.delegation_report()
                 .await
                 .unwrap_or_else(|| Report::failed("No Orca delegation recorded."))
