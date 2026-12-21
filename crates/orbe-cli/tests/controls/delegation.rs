@@ -144,16 +144,53 @@ async fn next_turn(f: &mut Fixture, turn: &str) -> Result<()> {
         .await
 }
 
+fn assistant_home(dir: &TempDir) -> Result<std::path::PathBuf> {
+    let home = dir.path().canonicalize()?;
+    let assistant = home.join("Library/Application Support/Orbe/Assistant");
+    fs::create_dir_all(&assistant)?;
+    std::os::unix::fs::symlink(&assistant, home.join("project"))?;
+    fs::create_dir(home.join("Atlas"))?;
+    fs::write(home.join("instance"), "original\n")?;
+    Ok(home)
+}
+
+#[tokio::test]
+async fn local_discovery_can_continue_without_authorizing_an_orca_target() -> Result<()> {
+    let dir = with_orca()?;
+    let home = assistant_home(&dir)?;
+    fs::create_dir(home.join("Unlisted"))?;
+    let mut f = Fixture::in_home(Some(&home), &[]).await?;
+    begin(&mut f).await?;
+    for (id, online) in [(70, true), (72, false)] {
+        if !online {
+            fs::remove_file(home.join("bin/orca"))?;
+        }
+        let mut list = tool(id, "t", "status", "");
+        list["params"]["arguments"]["project"] = json!("");
+        f.send(list).await?;
+        let result = answer(&mut f, id, online).await?;
+        assert!(result.contains("read-only shell"), "{result}");
+        assert_eq!(result.contains("Atlas"), online);
+        assert!(!result.contains("Unlisted"));
+
+        let mut proposal = tool(id + 1, "t", "start", "Review tests");
+        proposal["params"]["arguments"]["project"] = json!("Unlisted");
+        f.send(proposal).await?;
+        let refusal = answer(&mut f, id + 1, false).await?;
+        assert!(refusal.contains("No assignment sent"));
+        assert!(!refusal.contains("shell"));
+    }
+    f.input(b"/detach\n").await?;
+    assert!(f.finish().await?.status.success());
+    assert_eq!(fs::read_to_string(home.join("calls"))?, "list\nlist\n");
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_registered_project_is_rechecked_after_approval_and_launch() -> Result<()> {
     for swap in ["before", "during", "never"] {
         let dir = with_orca()?;
-        let home = dir.path().canonicalize()?;
-        let assistant = home.join("Library/Application Support/Orbe/Assistant");
-        fs::create_dir_all(&assistant)?;
-        std::os::unix::fs::symlink(&assistant, home.join("project"))?;
-        fs::create_dir(home.join("Atlas"))?;
-        fs::write(home.join("instance"), "original\n")?;
+        let home = assistant_home(&dir)?;
         let mut f = Fixture::in_home(Some(&home), &[]).await?;
         let mut lines = diagnostics(&mut f)?;
         begin(&mut f).await?;

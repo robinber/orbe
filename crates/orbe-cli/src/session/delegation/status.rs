@@ -146,10 +146,18 @@ pub(super) struct Report {
 }
 
 impl Report {
-    pub(super) fn listed(text: String) -> Self {
+    pub(super) fn listed(registry: std::result::Result<Vec<Project>, impl fmt::Display>) -> Self {
+        let success = registry.is_ok();
+        let detail = match registry {
+            Ok(list) => projects::candidates(&list),
+            Err(error) => format!("Orca project list unavailable ({error})."),
+        };
         Self {
-            success: true,
-            text,
+            success,
+            text: format!(
+                "For local projects missing from Orca, continue with a targeted read-only shell search. \
+                 Only registered projects can receive Orca assignments. {detail}"
+            ),
         }
     }
 

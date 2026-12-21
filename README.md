@@ -2,7 +2,7 @@
 
 Orbe is a local agent for macOS. Open [Orbe.app](#open-orbe-from-finder) and speak French using Gemini Live. Each launch returns to your main conversation. Codex App Server provides reasoning and local tools, and Orbe shows requests for approval in the capsule.
 
-With a local Orca installation, you can [delegate work to a named project](#delegate-a-review-to-orca) from the main conversation. You can also [start the CLI](#start-a-conversation) in a project directory. Each directory keeps its own Codex thread, shared by text and optional voice. Text works without Orca or a Google account.
+You can [find a local project](#find-a-local-project) from the main conversation without installing Orca. With a local Orca installation, you can also [delegate a review](#delegate-a-review-to-orca). To work in a particular directory, [start the CLI](#start-a-conversation) there. Each directory keeps its own Codex thread, shared by text and optional voice. Text works without Orca or a Google account.
 
 ```text
 Terminal ─────────┐
@@ -94,11 +94,17 @@ Use `/voice off` to stop voice while keeping the terminal open. Neither a new pr
 
 Orbe requests a read-only sandbox with network access disabled and user review of untrusted commands. Read each command and directory before approving it. One-time command approval can allow execution outside the sandbox. Orbe never grants a persistent policy exception. After reconnecting, use the new approval ID shown for a pending decision. If a request has no supported decision, interrupt the turn or leave it pending.
 
+## Find a local project
+
+Ask “Where is the Atlas project?” or give a full path to check directly. For names and lists, Codex can consult Orca’s local projects. If Orca is unavailable or the project is missing, Codex can search local directories with read-only shell commands. A focused search may miss a project. Give its parent directory if Orbe asks for clarification.
+
+Searches keep the main conversation in its private working directory. Review any command shown in the capsule. Finding a folder never registers it with Orca or starts a review. To delegate to an unregistered project, open it in Orca first.
+
 ## Delegate a review to Orca
 
 Open your projects in a running local Orca installation and make `orca` available on Orbe’s PATH. Orbe registers `orbe_orca` on new Codex threads using experimental dynamic tools. Older or externally created threads may lack this tool. Opening a conversation never launches an Orca chat.
 
-1. In the app, ask “Which local projects are available?” Give the exact directory name, ignoring case, or the absolute path. If two projects share a name, specify which one you mean when Orbe asks. The CLI always uses its current project.
+1. In the app, ask “Which projects are registered in Orca?” Give the exact directory name, ignoring case, or the absolute path. If two projects share a name, specify which one you mean when Orbe asks. The CLI always uses its current project.
 2. Ask “Have Orca run two independent read-only reviews in Atlas, one on the fix and one on test coverage.” Substitute your project's name. Check the assignment, local host, path and destination chat before clicking **Allow once** or using `/approve ID`. A single coordinator handles the combined assignment.
 3. Once Codex returns, ask a general question or start another review in a different project. Each project keeps its own chat reference across app restarts.
 4. Ask “How is the review in Atlas going?” or type `/status` in the project CLI. A receipt confirms acceptance by the chat. The coordinator can reply before workers finish. Its latest message may cover several requests. Orbe cannot independently verify individual worker outcomes.

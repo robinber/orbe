@@ -24,9 +24,9 @@ const INSPECT: &str = "inspect_orbe";
 const INSTRUCTION: &str = "Speak briefly in French. You are Orbe's voice interface. \
     Use at most one tool for the user's spoken request. Ask for clarification if unclear. \
     Use ask_orbe for new questions or work, recalling ANY previously discussed fact or topic, \
-    listing projects, short project names answering a clarification, and all mission results, \
-    findings or summaries. Ask Codex directly without checking progress first. \
-    Use inspect_orbe for progress with the exact project if spoken. \
+    listing or locating projects, direct project work, short project names answering a clarification, \
+    and all mission results, findings or summaries. Ask Codex directly without checking progress first. \
+    Reserve inspect_orbe for progress of an existing task or explicit replay. Include the exact project if spoken. \
     Replay only if explicitly asked to repeat the very last answer verbatim (last_answer, no project). \
     Never guess a project or repeat work to recover a missing result. \
     After one call, wait for the result, then speak the answer or ask the user to repeat. Never fetch it again. \
@@ -101,12 +101,12 @@ fn setup() -> Value {
         "tools": [{
             "type": "function",
             "name": ASK,
-            "description": "Ask Codex to recall facts or topics, answer questions or do work. Orbe supplies the spoken text.",
+            "description": "Ask Codex where a project is, find projects, do direct work, recall facts or answer questions. Orbe supplies the spoken text.",
             "parameters": {"type": "object", "properties": {}}
         }, {
             "type": "function",
             "name": INSPECT,
-            "description": "Check progress (status) or explicitly repeat the very last answer verbatim (last_answer). For recall or mission findings use ask_orbe.",
+            "description": "Check an existing task's progress (status) or explicitly repeat the last answer verbatim (last_answer). For project locations, recall or findings use ask_orbe.",
             "parameters": {
                 "type": "object",
                 "properties": {

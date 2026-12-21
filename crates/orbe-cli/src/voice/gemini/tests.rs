@@ -60,6 +60,8 @@ async fn scripted_turn(mut server: Server) -> Result<()> {
     assert_eq!(start["store"], false);
     let instruction = start["system_instruction"].as_str().unwrap();
     assert!(instruction.contains("ask_orbe for new questions or work"));
+    assert!(instruction.contains("locating projects"));
+    assert!(instruction.contains("progress of an existing task"));
     assert!(instruction.contains("capsule only when Orbe reports a pending decision"));
     assert!(!instruction.contains("require the terminal"));
     let tools = start["tools"].as_array().unwrap();
