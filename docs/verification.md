@@ -55,6 +55,18 @@ In a separate test, the local CLI accepted a message and its output was withheld
 4. When a command only offers acceptance and cancellation, use **Stop turn** and check for interruption of the correct turn. Complete a separate question, then click **×**. Check that the private server exits, its socket is cleaned up and any separately launched CLI server remains alive.
 5. Reopen the app and ask for the last answer. Confirm the main thread ID is unchanged and the CLI project still has its own saved conversation. In that project, use CLI voice with Orca available. Compare the entire assignment, host, directory and target with the CLI preview. Check **Decline** and verify no assignment was sent.
 
+### Project selection
+
+Use the main conversation with an isolated Orca profile. The local adapter expects the complete `orca worktree list --environment local --json` response, including host scope, truncation status and each local worktree’s top-level `instanceId`.
+
+1. Register two distinct projects and two directories with the same name under different parents. Include a stale entry. Ask for the available projects on both a fresh thread and a resumed main thread. Check that the names refer to existing local directories and no shell approval appears.
+2. Ask for a review by the shared name. Expect a clarification and no launch or send. Identify one parent and compare the exact directory and assignment in the capsule. Decline and check that no new chat exists.
+3. Approve separate assignments in the two distinct projects. Ask an unrelated question while the workers run. Reopen the app and ask for progress and findings in the first project. Check the original chat and receipt. Confirm that a follow-up targets that same chat. Ask about a missing project and check that Orbe gives no result from another project.
+4. Change a worktree registration while its approval is pending. Check that accepting the old proposal sends nothing. The offline fixture also replaces the instance during chat launch and during a follow-up database commit. A follow-up stopped before dispatch must leave the previous receipt available once the original registration returns.
+5. Check that an earlier CLI conversation, including any unconfirmed delivery, survives the database upgrade. Verify that restarting the app alone never launches Orca.
+
+The local registry must fit in 1 MiB and contain at most 1,024 entries. Orbe gives Codex up to 16 candidate paths, shortening long paths to their last 200 bytes on a character boundary. A named lookup checks all eligible entries. Voice inspection asks for clarification if a conversation has more than 256 recorded project paths.
+
 ### French voice
 
 Use a disposable project with the two commits from the conversation check. Read [what goes to Google](../README.md#try-voice-on-macos) before enabling voice. Keep a second terminal open for the local server. Run the following checks separately from the offline suite.
@@ -70,7 +82,7 @@ Record timings and counts only. Measure key release to first useful audio separa
 
 **Verified scope.** On macOS, a disposable Git project connected to Codex CLI 0.177.4 and Orca 1.4.314 passed the conversation and delegation checks with simulated microphone input and Gemini events. The local adapter tests covered event ordering, interruption and duplicate calls. The real coordinator received one approved assignment and dispatched two tasks. A fresh client first observed a pending reply, then a shared coordinator turn. Only an explicit analysis request started another Codex turn. A later client recovered the same short answer with one delegation receipt still recorded. A separate local fixture confirmed that a replaced conversation blocks a pending follow-up even after an earlier reply.
 
-A real Gemini session refusal left the terminal usable. These checks do not establish recognition quality, physical microphone behavior or end-to-end speech latency.
+A real Gemini session refusal left the terminal usable. The local WebSocket and audio tests check that a second valid tool call after the reply ends only that press. Concurrent or malformed requests remain errors. These checks do not establish recognition quality, physical microphone behavior or end-to-end speech latency.
 
 ## Limits
 

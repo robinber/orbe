@@ -1,4 +1,5 @@
 mod delegation;
+mod projects;
 
 use std::env;
 use std::io::{self, Write};
@@ -11,6 +12,7 @@ use orbe_storage::SqliteStore;
 
 use crate::{Options, Result};
 pub(crate) use delegation::status::{DelegationStatus, Observation, ReceiptObserver};
+pub(crate) use projects::Worktrees;
 
 pub(super) const ASSISTANT: &str = "Library/Application Support/Orbe/Assistant";
 
@@ -35,7 +37,7 @@ pub(super) fn data_directory(home: &Path, workspace: &Path) -> Result<PathBuf> {
 }
 
 pub(super) struct Local {
-    pub(super) assistant: bool,
+    pub(super) assistant_home: Option<PathBuf>,
     store: SqliteStore,
     session: Option<Session>,
     preview: Option<delegation::Preview>,
@@ -56,10 +58,10 @@ impl Local {
             return Err("requested thread differs from this workspace's saved thread".into());
         }
         let resume = saved.or(options.resume.as_ref());
-        let assistant = directory
+        let assistant_home = directory
             .parent()
-            .is_some_and(|home| workspace == home.join(ASSISTANT));
-        let opened = if assistant {
+            .filter(|home| workspace == home.join(ASSISTANT));
+        let opened = if assistant_home.is_some() {
             Client::open_assistant(&options.socket, workspace, resume).await
         } else {
             Client::open(&options.socket, workspace, resume).await
@@ -76,7 +78,7 @@ impl Local {
             Err(error) => return Err(error.into()),
         };
         let mut local = Self {
-            assistant,
+            assistant_home: assistant_home.map(Path::to_owned),
             store,
             session,
             preview: None,

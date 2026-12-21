@@ -1,4 +1,5 @@
 use std::fmt;
+use std::path::Path;
 
 use crate::storage::{RequestId, SessionId, Storage};
 use crate::{ConversationError, TurnId};
@@ -6,6 +7,60 @@ use crate::{ConversationError, TurnId};
 identifier!(CallId, "A runtime tool call, stable across reconnects.");
 identifier!(ChatId, "An Orca chat on the local host.", orca_id);
 identifier!(ReceiptId, "An Orca request receipt.", orca_id);
+identifier!(
+    InstanceId,
+    "A registered local Orca worktree instance.",
+    orca_id
+);
+
+/// A project selected independently of the conversation's working directory.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Project {
+    path: String,
+    instance: InstanceId,
+}
+
+impl Project {
+    /// Validate a local worktree reference. The adapter verifies its registration on disk.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid identifiers, relative paths, traversal and unsafe display characters.
+    pub fn new(path: &str, instance: &str) -> Result<Self, ConversationError> {
+        if !Path::new(path).is_absolute()
+            || path.len() > 4096
+            || path.split('/').skip(1).any(|s| matches!(s, "" | "." | ".."))
+            || path.chars().any(|c| c.is_control()
+                || matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        {
+            return Err(ConversationError::InvalidId);
+        }
+        Ok(Self {
+            path: path.to_owned(),
+            instance: InstanceId::new(instance)?,
+        })
+    }
+
+    /// Absolute registered directory as passed to Orca.
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Directory name used for short spoken requests.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        self.path
+            .rsplit_once('/')
+            .map_or(&self.path, |(_, name)| name)
+    }
+
+    /// Stable registration identity, distinct from a possibly reused path.
+    #[must_use]
+    pub fn instance(&self) -> &InstanceId {
+        &self.instance
+    }
+}
 
 // These identifiers also cross a command-line boundary, including on recovery.
 fn orca_id(id: &str) -> bool {
@@ -50,6 +105,8 @@ pub enum ChatStatus {
 /// References to one assignment or follow-up. Never replay a missing receipt.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Delegation {
+    /// Explicit local worktree when the parent conversation has no default project.
+    pub project: Option<Project>,
     /// The local user request that authorized a single assignment.
     pub parent: RequestId,
     /// The acknowledged conversation turn that requested this assignment.
@@ -76,6 +133,19 @@ pub trait DelegationStore: Storage {
         turn: &TurnId,
         call: &CallId,
         target: Target<'_>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        self.begin_for_project(session, parent, turn, call, target, None)
+    }
+
+    /// Atomically bind an approved target to its project, or to the CLI workspace.
+    fn begin_for_project(
+        &self,
+        session: &SessionId,
+        parent: &RequestId,
+        turn: &TurnId,
+        call: &CallId,
+        target: Target<'_>,
+        project: Option<&Project>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Preserve the claim when the first external command provably could not start.
@@ -117,7 +187,22 @@ pub trait DelegationStore: Storage {
     fn latest_delegation(
         &self,
         session: &SessionId,
+    ) -> impl Future<Output = Result<Option<Delegation>, Self::Error>> + Send {
+        self.latest_for_project(session, None)
+    }
+
+    /// Restrict the latest delivery to a directory. Always check its instance before reuse.
+    fn latest_for_project(
+        &self,
+        session: &SessionId,
+        path: Option<&str>,
     ) -> impl Future<Output = Result<Option<Delegation>, Self::Error>> + Send;
+
+    /// Directories with an accepted or possibly delivered assignment in this conversation.
+    fn project_paths(
+        &self,
+        session: &SessionId,
+    ) -> impl Future<Output = Result<Vec<String>, Self::Error>> + Send;
 }
 
 #[cfg(test)]

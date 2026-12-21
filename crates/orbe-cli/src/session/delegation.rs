@@ -3,10 +3,12 @@ use std::path::Path;
 
 use orbe_codex::{Approval, Client, Decision, Error, OrcaAction, OrcaCall};
 use orbe_core::Runtime;
-use orbe_core::delegation::{CallId, ChatId, ChatStatus, Delegation, DelegationStore, Target};
+use orbe_core::delegation::{
+    CallId, ChatId, ChatStatus, Delegation, DelegationStore, Project, Target,
+};
 use orbe_core::storage::{Session, SessionId};
 
-use super::Local;
+use super::{Local, projects};
 use crate::{Result, controls, orca};
 
 pub(super) mod status;
@@ -19,9 +21,31 @@ const FENCED: &str =
 pub(super) struct Preview {
     id: String,
     previous: Option<Delegation>,
+    project: Option<Project>,
 }
 
 impl Preview {
+    async fn still_registered(
+        &self,
+        home: Option<&Path>,
+        call: &OrcaCall,
+        source: &impl super::Worktrees,
+    ) -> bool {
+        match (&self.project, home, call.project.as_deref()) {
+            (None, None, None) => true,
+            (Some(expected), Some(home), Some(name)) => {
+                projects::resolve(source, home, name).await.as_ref() == Ok(expected)
+            }
+            _ => false,
+        }
+    }
+
+    fn directory<'a>(&'a self, workspace: &'a Path) -> &'a Path {
+        self.project
+            .as_ref()
+            .map_or(workspace, |p| Path::new(p.path()))
+    }
+
     fn follow_up(&self) -> Option<&ChatId> {
         self.previous
             .as_ref()
@@ -33,7 +57,12 @@ impl Preview {
 
 impl Local {
     // Both interfaces show the same verified destination and replacement warning.
-    pub(crate) fn destination(&self, request: &Approval, call: &OrcaCall) -> Option<String> {
+    pub(crate) fn destination(
+        &self,
+        request: &Approval,
+        call: &OrcaCall,
+        workspace: &Path,
+    ) -> Option<String> {
         let preview = self.preview.as_ref().filter(|p| p.id == request.id)?;
         let target = match call.action {
             OrcaAction::Status => return None,
@@ -50,7 +79,16 @@ impl Local {
                 format!("New Orca chat{warning}")
             }
         };
-        Some(format!("Orca host {}\n{target}", orca::HOST))
+        let project = preview
+            .project
+            .as_ref()
+            .map_or_else(String::new, |p| format!("Project {:?}\n", p.name()));
+        let directory = preview.directory(workspace).to_string_lossy();
+        Some(format!(
+            "Orca host {}\n{target}\n{project}Directory \"{}\"",
+            orca::HOST,
+            directory.escape_debug()
+        ))
     }
 
     pub(crate) fn show_preview(
@@ -59,7 +97,7 @@ impl Local {
         call: &OrcaCall,
         workspace: &Path,
     ) -> io::Result<()> {
-        let Some(destination) = self.destination(request, call) else {
+        let Some(destination) = self.destination(request, call, workspace) else {
             return Ok(());
         };
         let mut out = io::stderr().lock();
@@ -70,11 +108,6 @@ impl Local {
             request.turn.as_str().escape_debug()
         )?;
         writeln!(out, "{destination}")?;
-        writeln!(
-            out,
-            "Directory \"{}\"",
-            workspace.to_string_lossy().escape_debug()
-        )?;
         writeln!(out, "Assignment {:?}", call.assignment)?;
         writeln!(out, "Allow once with /approve {}", request.id)?;
         writeln!(out, "Refuse with /decline {}", request.id)?;
@@ -86,17 +119,39 @@ impl Local {
             Ok(call) => call,
             Err(error) => return controls::control_error(error),
         };
-        let report = if self.assistant {
-            Report::failed("Orca is unavailable in the main conversation. No assignment sent.")
-        } else if call.action == OrcaAction::Status {
-            self.delegation_report()
+        let call_id = call.call.clone();
+        let project = match (self.assistant_home.as_deref(), call.project.as_deref()) {
+            (None, None) => None,
+            (Some(home), Some("")) if call.action == OrcaAction::Status => {
+                let report = match projects::registered(&orca::Client::local(), home).await {
+                    Ok(list) => Report::listed(projects::candidates(&list)),
+                    Err(reason) => Report::failed(reason),
+                };
+                return report.reply(client, id, &call_id).await;
+            }
+            (Some(home), Some(name)) => {
+                match projects::resolve(&orca::Client::local(), home, name).await {
+                    Ok(project) => Some(project),
+                    Err(reason) => return Report::failed(reason).reply(client, id, &call_id).await,
+                }
+            }
+            _ => {
+                return Report::failed(
+                    "Invalid project selection. Ask which project to use. No assignment sent.",
+                )
+                .reply(client, id, &call_id)
+                .await;
+            }
+        };
+        let report = if call.action == OrcaAction::Status {
+            self.delegation_report(project.as_ref())
                 .await
                 .unwrap_or_else(|| Report::failed("No Orca delegation recorded."))
         } else {
             let Some(request) = client.approvals().iter().find(|r| r.id == id) else {
                 return Ok(());
             };
-            match self.preview(client, request, call).await {
+            match self.preview(client, request, call, project).await {
                 Ok(preview) => {
                     self.preview = Some(preview);
                     self.show_preview(request, call, client.conversation().workspace())?;
@@ -105,7 +160,6 @@ impl Local {
                 Err(reason) => Report::failed(reason),
             }
         };
-        let call_id = call.call.clone();
         report.reply(client, id, &call_id).await
     }
 
@@ -114,6 +168,7 @@ impl Local {
         client: &Client,
         request: &Approval,
         call: &OrcaCall,
+        project: Option<Project>,
     ) -> std::result::Result<Preview, &'static str> {
         if self
             .preview
@@ -128,16 +183,29 @@ impl Local {
             .as_ref()
             .filter(|p| p.turn.as_ref() == Some(&request.turn))
             .ok_or("No confirmed parent turn. No assignment sent.")?;
-        let previous = self
+        let latest = self
             .store
             .latest_delegation(&session.id)
             .await
             .map_err(|_| "Cannot verify the latest Orca target.")?;
-        if previous
+        if latest
             .as_ref()
             .is_some_and(|d| d.parent == parent.id || d.call == call.call)
         {
             return Err("Orca delegation already recorded. Do not retry.");
+        }
+        let previous = match &project {
+            Some(project) => self
+                .store
+                .latest_for_project(&session.id, Some(project.path()))
+                .await
+                .map_err(|_| "Cannot verify the latest project chat.")?,
+            None => latest,
+        };
+        if call.action == OrcaAction::FollowUp
+            && previous.as_ref().is_some_and(|p| p.project != project)
+        {
+            return Err("The registered project changed. Do not reuse the previous chat.");
         }
         if call.action == OrcaAction::FollowUp
             && previous
@@ -149,6 +217,7 @@ impl Local {
         let preview = Preview {
             id: request.id.clone(),
             previous,
+            project,
         };
         if call.action == OrcaAction::FollowUp && preview.follow_up().is_none() {
             return Err(
@@ -232,7 +301,14 @@ impl Local {
         };
         if self
             .store
-            .begin_delegation(id, &parent.id, turn, &call.call, target)
+            .begin_for_project(
+                id,
+                &parent.id,
+                turn,
+                &call.call,
+                target,
+                preview.project.as_ref(),
+            )
             .await
             .is_err()
         {
@@ -241,6 +317,15 @@ impl Local {
             ));
         }
         let orca = orca::Client::local();
+        let home = self.assistant_home.as_deref();
+        if !preview.still_registered(home, call, &orca).await {
+            if self.store.record_not_sent(id, &call.call).await.is_err() {
+                return Ok(Report::unconfirmed("could not record the changed project"));
+            }
+            return Ok(Report::failed(
+                "Project changed or unavailable. No assignment sent. Ask before retrying.",
+            ));
+        }
         if let Err(error) = client.check_orca(&preview.id, &call.call).await {
             if let Err(reason) = self.store.record_not_sent(id, &call.call).await {
                 writeln!(
@@ -253,7 +338,10 @@ impl Local {
         let chat = match target {
             Target::FollowUp(chat) => chat.clone(),
             Target::New => {
-                let chat = match orca.launch(client.conversation().workspace()).await {
+                let chat = match orca
+                    .launch(preview.directory(client.conversation().workspace()))
+                    .await
+                {
                     Ok(chat) => chat,
                     Err(error) => {
                         return Ok(self.first_command_failed(id, &call.call, error).await);
@@ -264,7 +352,12 @@ impl Local {
                         "could not save the new chat, no assignment sent",
                     ));
                 }
-                // A terminal event or request resolution can arrive while Orca starts.
+                // A worktree can be replaced at the same path while the chat starts.
+                if !preview.still_registered(home, call, &orca).await {
+                    return Ok(Report::failed(
+                        "The chat exists but the project changed or became unavailable. No assignment sent. Do not retry.",
+                    ));
+                }
                 client.check_orca(&preview.id, &call.call).await?;
                 chat
             }

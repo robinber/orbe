@@ -12,7 +12,7 @@ use tokio_tungstenite::tungstenite::{
 };
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 
-use super::{Incoming, Intent, Outgoing, Provider};
+use super::{Incoming, Intent, Outgoing, Provider, View, session::DuplicateAfterReply};
 use crate::Result;
 
 pub(crate) const NOTICE: &str = "Voice sends your held-key audio, task status and short Codex \
@@ -23,9 +23,14 @@ const ASK: &str = "ask_orbe";
 const INSPECT: &str = "inspect_orbe";
 const INSTRUCTION: &str = "Speak briefly in French. You are Orbe's voice interface. \
     Use at most one tool for the user's spoken request. Ask for clarification if unclear. \
-    Use ask_orbe for new questions or work. For progress or previous results, \
-    including review results, use inspect_orbe. Never repeat work to recover a missing result. \
-    Wait for the tool result before answering. \
+    Use ask_orbe for new questions or work, recalling ANY previously discussed fact or topic, \
+    listing projects, short project names answering a clarification, and all mission results, \
+    findings or summaries. Ask Codex directly without checking progress first. \
+    Use inspect_orbe for progress with the exact project if spoken. \
+    Replay only if explicitly asked to repeat the very last answer verbatim (last_answer, no project). \
+    Never guess a project or repeat work to recover a missing result. \
+    After one call, wait for the result, then speak the answer or ask the user to repeat. Never fetch it again. \
+    While Codex is thinking, say only that and never claim anything was sent or completed. \
     A request receipt only confirms acceptance. Never infer success or retry. \
     Mention the Orbe capsule only when Orbe reports a pending decision. \
     Never approve, decline, or stop work by voice. \
@@ -44,7 +49,13 @@ pub(super) struct Gemini {
     pending: std::vec::IntoIter<Value>,
     user: Option<Transcript>,
     responded: bool,
-    can_call: bool,
+    tool: Tool,
+}
+
+enum Tool {
+    Ready,
+    Waiting,
+    Replied,
 }
 
 struct Transcript {
@@ -90,15 +101,18 @@ fn setup() -> Value {
         "tools": [{
             "type": "function",
             "name": ASK,
-            "description": "Submit a new request, question or explicit analysis to Codex. Orbe supplies the spoken text.",
+            "description": "Ask Codex to recall facts or topics, answer questions or do work. Orbe supplies the spoken text.",
             "parameters": {"type": "object", "properties": {}}
         }, {
             "type": "function",
             "name": INSPECT,
-            "description": "Check progress (status) or retrieve the last answer (result) without starting work.",
+            "description": "Check progress (status) or explicitly repeat the very last answer verbatim (last_answer). For recall or mission findings use ask_orbe.",
             "parameters": {
                 "type": "object",
-                "properties": {"view": {"type": "string", "enum": ["status", "result"]}},
+                "properties": {
+                    "view": {"type": "string", "enum": ["status", "result", "last_answer"]},
+                    "project": {"type":"string","description":"Exact project name or path if spoken. Omit for a question about the current conversation."}
+                },
                 "required": ["view"]
             }
         }],
@@ -114,10 +128,24 @@ fn call(event: &Value) -> Result<Incoming> {
     let intent = match (event["name"].as_str(), event.get("arguments")) {
         (Some(ASK), None) => Intent::Ask,
         (Some(ASK), Some(Value::Object(args))) if args.is_empty() => Intent::Ask,
-        (Some(INSPECT), Some(Value::Object(args))) if args.len() == 1 => {
-            match args.get("view").and_then(Value::as_str) {
-                Some("status") => Intent::Status,
-                Some("result") => Intent::Result,
+        (Some(INSPECT), Some(Value::Object(args))) => {
+            let view = match args.get("view").and_then(Value::as_str) {
+                Some("status") => View::Status,
+                Some("result") => View::Result,
+                Some("last_answer") => View::LastAnswer,
+                _ => return Err(INVALID.into()),
+            };
+            match args.get("project") {
+                None if args.len() == 1 => Intent::Inspect(view, None),
+                Some(Value::String(name))
+                    if args.len() == 2
+                        && view != View::LastAnswer
+                        && !name.trim().is_empty()
+                        && name.len() <= 4096
+                        && !name.contains(char::is_control) =>
+                {
+                    Intent::Inspect(view, Some(name.clone()))
+                }
                 _ => return Err(INVALID.into()),
             }
         }
@@ -150,9 +178,10 @@ impl Provider for Gemini {
             }
             Outgoing::End => json!({"event_type": "input.audio.activity_end"}),
             Outgoing::Reply { id, intent, result } => {
+                self.tool = Tool::Replied;
                 let name = match intent {
                     Intent::Ask => ASK,
-                    Intent::Status | Intent::Result => INSPECT,
+                    Intent::Inspect(..) => INSPECT,
                 };
                 json!({
                     "event_type": "function_result", "name": name, "call_id": id,
@@ -162,7 +191,7 @@ impl Provider for Gemini {
             Outgoing::Update(text) => {
                 // Ignore any trailing idle from the receipt until new speech arrives.
                 self.responded = false;
-                self.can_call = false;
+                self.tool = Tool::Replied;
                 json!({
                     "event_type": "input",
                     "mode": "immediate",
@@ -201,12 +230,14 @@ impl Provider for Gemini {
                 Some("function_call") => {
                     // This connection serves one press. Replies and read-only
                     // updates never grant another tool call.
-                    if !self.can_call {
-                        return Err("unexpected second Gemini tool request".into());
+                    let request = call(&event)?;
+                    match self.tool {
+                        Tool::Ready => self.tool = Tool::Waiting,
+                        Tool::Waiting => return Err("concurrent Gemini tool request".into()),
+                        Tool::Replied => return Err(DuplicateAfterReply.into()),
                     }
-                    self.can_call = false;
                     self.responded = true;
-                    return call(&event);
+                    return Ok(request);
                 }
                 Some(
                     "output.transcript.start"
@@ -237,7 +268,7 @@ impl Gemini {
             pending: Vec::new().into_iter(),
             user: None,
             responded: false,
-            can_call: true,
+            tool: Tool::Ready,
         };
         session.write(setup()).await?;
         if session.read().await?["event_type"] != "interaction.created" {

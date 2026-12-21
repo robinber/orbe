@@ -6,13 +6,13 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use orbe_core::delegation::{ChatId, ReceiptId};
+use orbe_core::delegation::{ChatId, Project, ReceiptId};
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::time::timeout;
 
-use crate::session::{Observation, ReceiptObserver};
+use crate::session::{Observation, ReceiptObserver, Worktrees};
 
 pub(crate) const HOST: &str = "local";
 const MAX_OUTPUT: u64 = 1024 * 1024;
@@ -58,6 +58,7 @@ impl Client {
             .ok_or(Error::Workspace)?;
         let (exit, result) = self
             .run(&[
+                "agent",
                 "launch",
                 "--agent",
                 "codex",
@@ -95,7 +96,7 @@ impl Client {
         let target = format!("orca_session_id:{}", chat.as_str());
         // Orca treats a separate value starting with '-' as another option.
         let (exit, result) = self
-            .run(&["send", &target, &format!("--text={text}")])
+            .run(&["agent", "send", &target, &format!("--text={text}")])
             .await?;
         let receipt = &result["receipt"];
         if exit != 0
@@ -117,6 +118,52 @@ impl Client {
     }
 }
 
+impl Worktrees for Client {
+    type Error = Error;
+
+    async fn worktrees(&self) -> Result<Vec<Project>, Error> {
+        let (exit, result) = self.run(&["worktree", "list"]).await?;
+        if exit != 0 {
+            return Err(Error::Unproven);
+        }
+        worktrees(&result)
+    }
+}
+
+fn worktrees(result: &Value) -> Result<Vec<Project>, Error> {
+    let rows = result["worktrees"].as_array().ok_or(Error::Unproven)?;
+    let scope = &result["hostScope"];
+    if rows.len() > 1024
+        || result["truncated"] != false
+        || result["totalCount"] != rows.len()
+        || !scope["hostIds"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|id| id == HOST))
+        || !scope["omittedHostIds"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+    {
+        return Err(Error::Unproven);
+    }
+    let mut projects = Vec::new();
+    for row in rows {
+        if row["hostId"].as_str().ok_or(Error::Unproven)? != HOST
+            || row["isArchived"].as_bool().ok_or(Error::Unproven)?
+            || row["isBare"].as_bool().ok_or(Error::Unproven)?
+        {
+            continue;
+        }
+        projects.push(
+            Project::new(
+                row["path"].as_str().ok_or(Error::Unproven)?,
+                row["instanceId"].as_str().ok_or(Error::Unproven)?,
+            )
+            .map_err(Error::InvalidId)?,
+        );
+    }
+    Ok(projects)
+}
+
 impl ReceiptObserver for Client {
     type Error = Error;
 
@@ -126,7 +173,7 @@ impl ReceiptObserver for Client {
         request: &ReceiptId,
     ) -> Result<Observation<Error>, Error> {
         let (exit, result) = self
-            .run(&["wait", request.as_str(), "--timeout", "1"])
+            .run(&["agent", "wait", request.as_str(), "--timeout", "1"])
             .await?;
         if result["requestId"] != request.as_str() || result["orcaSessionId"] != chat.as_str() {
             return Err(Error::Unproven);
@@ -154,7 +201,9 @@ impl ReceiptObserver for Client {
 impl Client {
     async fn read(&self, chat: &ChatId) -> Result<Option<String>, Error> {
         let target = format!("orca_session_id:{}", chat.as_str());
-        let (exit, result) = self.run(&["read", &target, "--limit", "20"]).await?;
+        let (exit, result) = self
+            .run(&["agent", "read", &target, "--limit", "20"])
+            .await?;
         if exit != 0 || result["kind"] != "chat" || result["orcaSessionId"] != chat.as_str() {
             return Err(Error::Unproven);
         }
@@ -174,7 +223,6 @@ impl Client {
 
     async fn run(&self, args: &[&str]) -> Result<(i32, Value), Error> {
         let mut child = Command::new(&self.program)
-            .arg("agent")
             .args(args)
             .args(["--environment", HOST, "--json"])
             .stdin(Stdio::null())

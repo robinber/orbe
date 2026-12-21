@@ -174,6 +174,7 @@ mod tests {
                 buffered_bytes: 0,
             },
             conversation,
+            resumed_assistant: false,
             approvals: Approvals::default(),
             terminal_seen: false,
             rejoined: false,

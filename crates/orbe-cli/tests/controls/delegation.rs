@@ -23,13 +23,22 @@ fn with_orca() -> Result<TempDir> {
 set -eu
 printf '%s\n' "$2" >> "$HOME/calls"
 case "$2" in
+  list)
+    [ "$*" = "worktree list --environment local --json" ]
+    read -r instance < "$HOME/instance"
+    printf '{"ok":true,"result":{"truncated":false,"totalCount":1,"hostScope":{"hostIds":["local"],"omittedHostIds":[]},"worktrees":[{"path":"%s/Atlas","hostId":"local","isArchived":false,"isBare":false,"instanceId":"%s"}]}}' "$HOME" "$instance" ;;
   launch)
-    [ "$8" = "path:$PWD" ]
+    target=$PWD
+    if [ -f "$HOME/instance" ]; then
+        target=$HOME/Atlas
+        if [ -f "$HOME/swap" ]; then echo replaced > "$HOME/instance"; fi
+    fi
+    [ "$8" = "path:$target" ]
     if [ -p "$HOME/ready" ]; then
         printf x > "$HOME/ready"
         read -r signal < "$HOME/release"
     fi
-    printf '{"ok":true,"result":{"outcome":{"kind":"structured","sessionId":"chat-A"},"worktreeId":"repo::%s"}}' "$PWD" ;;
+    printf '{"ok":true,"result":{"outcome":{"kind":"structured","sessionId":"chat-A"},"worktreeId":"repo::%s"}}' "$target" ;;
   send)
     [ "$3" = orca_session_id:chat-A ]
     case "$4" in
@@ -133,6 +142,48 @@ async fn next_turn(f: &mut Fixture, turn: &str) -> Result<()> {
     assert_eq!(request["params"]["input"][0]["text"], "continue");
     f.reply(&request, json!({"turn":{"id":turn,"status":"inProgress"}}))
         .await
+}
+
+#[tokio::test]
+async fn a_registered_project_is_rechecked_after_approval_and_launch() -> Result<()> {
+    for swap in ["before", "during", "never"] {
+        let dir = with_orca()?;
+        let home = dir.path().canonicalize()?;
+        let assistant = home.join("Library/Application Support/Orbe/Assistant");
+        fs::create_dir_all(&assistant)?;
+        std::os::unix::fs::symlink(&assistant, home.join("project"))?;
+        fs::create_dir(home.join("Atlas"))?;
+        fs::write(home.join("instance"), "original\n")?;
+        let mut f = Fixture::in_home(Some(&home), &[]).await?;
+        let mut lines = diagnostics(&mut f)?;
+        begin(&mut f).await?;
+        let mut proposal = tool(81, "t", "start", "Review tests");
+        proposal["params"]["arguments"]["project"] = json!("aTLAS");
+        f.send(proposal).await?;
+        let preview = until(&mut lines, "leave it unanswered").await?;
+        assert!(preview.contains("Project \"Atlas\""));
+        assert!(preview.contains(&format!("Directory {:?}", home.join("Atlas"))));
+        assert!(preview.contains("Assignment \"Review tests\""));
+        assert_eq!(fs::read_to_string(home.join("calls"))?, "list\n");
+        match swap {
+            "before" => fs::write(home.join("instance"), "replaced\n")?,
+            "during" => fs::write(home.join("swap"), [])?,
+            _ => {}
+        }
+        f.input(format!("/approve {}\n", token(&preview)?).as_bytes())
+            .await?;
+        let result = answer(&mut f, 81, swap == "never").await?;
+        let calls = fs::read_to_string(home.join("calls"))?;
+        assert_eq!(calls.contains("launch"), swap != "before");
+        assert_eq!(calls.contains("send"), swap == "never");
+        assert_eq!(result.contains("receipt first"), swap == "never");
+        if swap == "never" {
+            failures::replace_before_follow_up(&dir, &mut f, &mut lines).await?;
+        }
+        f.input(b"/detach\n").await?;
+        assert!(f.finish().await?.status.success());
+    }
+    Ok(())
 }
 
 #[tokio::test]

@@ -69,9 +69,10 @@ async fn scripted_turn(mut server: Server) -> Result<()> {
     assert_eq!(tools[1]["name"], "inspect_orbe");
     let view = &tools[1]["parameters"];
     assert_eq!(view["required"], json!(["view"]));
+    assert_eq!(view["properties"]["project"]["type"], "string");
     assert_eq!(
         view["properties"]["view"]["enum"],
-        json!(["status", "result"])
+        json!(["status", "result", "last_answer"])
     );
     let config = &start["generation_config"];
     assert_eq!(config["speech_config"][0]["language"], "fr");
@@ -204,8 +205,27 @@ async fn a_second_user_transcript_invalidates_the_first_before_a_tool_call() -> 
 }
 
 #[tokio::test]
+async fn named_progress_and_results_stay_read_only() -> Result<()> {
+    for (view, expected) in [("status", View::Status), ("result", View::Result)] {
+        let (mut client, _server) = with_event(json!({
+            "event_type": "function_call", "name": "inspect_orbe", "call_id": "read",
+            "arguments": {"view": view, "project": "Atlas"}
+        }))
+        .await?;
+        assert!(
+            matches!(receive(&mut client).await?, Incoming::Call { intent: Intent::Inspect(actual, Some(name)), .. } if name == "Atlas" && actual == expected)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn inspection_replies_preserve_the_call_id_and_tool_name() -> Result<()> {
-    for (view, expected) in [("status", Intent::Status), ("result", Intent::Result)] {
+    for (view, expected) in [
+        ("status", View::Status),
+        ("result", View::Result),
+        ("last_answer", View::LastAnswer),
+    ] {
         let (mut client, mut server) = with_event(json!({
             "event_type": "function_call", "name": "inspect_orbe", "call_id": "inspect",
             "arguments": {"view": view}
@@ -214,7 +234,7 @@ async fn inspection_replies_preserve_the_call_id_and_tool_name() -> Result<()> {
         let Incoming::Call { id, intent } = receive(&mut client).await? else {
             panic!("expected an inspection")
         };
-        assert!(intent == expected);
+        assert!(intent == Intent::Inspect(expected, None));
         client
             .send(Outgoing::Reply {
                 id,
@@ -281,6 +301,39 @@ async fn spoken_completion_cannot_authorize_another_task() -> Result<()> {
         panic!("accepted an action during a read-only update")
     };
     assert_eq!(error.to_string(), "unexpected second Gemini tool request");
+    assert!(error.is::<DuplicateAfterReply>());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_concurrent_or_malformed_second_call_remains_a_protocol_error() -> Result<()> {
+    for concurrent in [true, false] {
+        let (mut client, mut server) = with_event(json!({
+            "event_type": "function_call", "name": "ask_orbe", "call_id": "first"
+        }))
+        .await?;
+        let Incoming::Call { id, intent } = receive(&mut client).await? else {
+            panic!("expected a new question")
+        };
+        if !concurrent {
+            client
+                .send(Outgoing::Reply {
+                    id,
+                    intent,
+                    result: "ok".into(),
+                })
+                .await?;
+        }
+        let second = json!({
+            "event_type":"function_call", "name":"ask_orbe",
+            "call_id":if concurrent { "second" } else { "" }
+        });
+        server.send(Message::text(second.to_string())).await?;
+        let Err(error) = receive(&mut client).await else {
+            panic!("accepted a second call")
+        };
+        assert!(!error.is::<DuplicateAfterReply>());
+    }
     Ok(())
 }
 

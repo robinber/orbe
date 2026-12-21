@@ -1,6 +1,6 @@
 use orbe_core::TurnId;
 use orbe_core::delegation::{
-    CallId, ChatId, ChatStatus, Delegation, DelegationStore, ReceiptId, Target,
+    CallId, ChatId, ChatStatus, Delegation, DelegationStore, Project, ReceiptId, Target,
 };
 use orbe_core::storage::{RequestId, SessionId};
 use sqlx::Row;
@@ -8,13 +8,28 @@ use sqlx::Row;
 use crate::{Error, SqliteStore, require_one};
 
 impl DelegationStore for SqliteStore {
-    async fn begin_delegation(
+    async fn project_paths(&self, session: &SessionId) -> Result<Vec<String>, Error> {
+        let paths = sqlx::query_scalar(
+            "SELECT DISTINCT d.project FROM delegations d JOIN requests r ON d.parent_id = r.id
+             WHERE r.session_id = ? AND d.project IS NOT NULL AND d.status != 'not_sent' LIMIT 257",
+        )
+        .bind(session.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+        if paths.len() > 256 {
+            return Err(Error::DelegationConflict);
+        }
+        Ok(paths)
+    }
+
+    async fn begin_for_project(
         &self,
         session: &SessionId,
         parent: &RequestId,
         turn: &TurnId,
         call: &CallId,
         target: Target<'_>,
+        project: Option<&Project>,
     ) -> Result<(), Error> {
         let chat = match target {
             Target::New => None,
@@ -22,13 +37,15 @@ impl DelegationStore for SqliteStore {
         };
         // One atomic claim. A newer uncertain send must not expose an older chat as a fallback.
         let result = sqlx::query(
-            "INSERT INTO delegations (parent_id, call_id, chat_id)
-             SELECT id, ?4, ?5 FROM requests
+            "INSERT INTO delegations (parent_id, call_id, chat_id, project, instance_id)
+             SELECT id, ?4, ?5, ?6, ?7 FROM requests
              WHERE session_id = ?1 AND id = ?2 AND turn_id = ?3 AND state = 'pending'
                AND (?5 IS NULL OR ?5 = (
-                    SELECT CASE WHEN d.receipt_id IS NOT NULL AND d.status != 'fenced' THEN d.chat_id END
+                    SELECT CASE WHEN d.receipt_id IS NOT NULL AND d.status != 'fenced'
+                                AND d.instance_id IS ?7 THEN d.chat_id END
                     FROM delegations d JOIN requests r ON d.parent_id = r.id
-                    WHERE r.session_id = ?1 AND d.status != 'not_sent' ORDER BY d.id DESC LIMIT 1
+                    WHERE r.session_id = ?1 AND d.project IS ?6 AND d.status != 'not_sent'
+                    ORDER BY d.id DESC LIMIT 1
                ))
              ON CONFLICT DO NOTHING",
         )
@@ -37,6 +54,8 @@ impl DelegationStore for SqliteStore {
         .bind(turn.as_str())
         .bind(call.as_str())
         .bind(chat)
+        .bind(project.map(Project::path))
+        .bind(project.map(|p| p.instance().as_str()))
         .execute(&self.pool)
         .await?;
         require_one(&result, Error::DelegationConflict)
@@ -130,13 +149,20 @@ impl DelegationStore for SqliteStore {
         require_one(&result, Error::DelegationConflict)
     }
 
-    async fn latest_delegation(&self, session: &SessionId) -> Result<Option<Delegation>, Error> {
+    async fn latest_for_project(
+        &self,
+        session: &SessionId,
+        path: Option<&str>,
+    ) -> Result<Option<Delegation>, Error> {
         let row = sqlx::query(
-            "SELECT d.parent_id, r.turn_id, d.call_id, d.chat_id, d.receipt_id, d.status, d.observed_at
+            "SELECT d.parent_id, r.turn_id, d.call_id, d.chat_id, d.receipt_id, d.status, d.observed_at,
+                    d.project, d.instance_id
              FROM delegations d JOIN requests r ON d.parent_id = r.id
-             WHERE r.session_id = ? AND d.status != 'not_sent' ORDER BY d.id DESC LIMIT 1",
+             WHERE r.session_id = ?1 AND d.status != 'not_sent' AND (?2 IS NULL OR d.project = ?2)
+             ORDER BY d.id DESC LIMIT 1",
         )
         .bind(session.as_str())
+        .bind(path)
         .fetch_optional(&self.pool)
         .await?;
         let Some(row) = row else { return Ok(None) };
@@ -153,6 +179,11 @@ impl DelegationStore for SqliteStore {
             _ => return Err(Error::DelegationConflict),
         };
         Ok(Some(Delegation {
+            project: match (row.try_get("project")?, row.try_get("instance_id")?) {
+                (Some(path), Some(instance)) => Some(Project::new(path, instance)?),
+                (None, None) => None,
+                _ => return Err(Error::DelegationConflict),
+            },
             parent: RequestId::new(row.try_get::<String, _>("parent_id")?)?,
             turn: TurnId::new(row.try_get::<String, _>("turn_id")?)?,
             call: CallId::new(row.try_get::<String, _>("call_id")?)?,

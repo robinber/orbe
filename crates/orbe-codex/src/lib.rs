@@ -174,6 +174,7 @@ fn verify(thread: &Value, cwd: &str, expected: Option<&ThreadId>) -> Result<Thre
 pub struct Client {
     rpc: Rpc,
     conversation: Conversation,
+    resumed_assistant: bool,
     approvals: Approvals,
     // History can report completion before the live terminal event arrives.
     terminal_seen: bool,
@@ -228,8 +229,7 @@ impl Client {
         let cwd = workspace.to_str().ok_or(Error::Mismatch)?;
         let mut rpc = Rpc::connect(socket).await?;
         let guidance = if assistant {
-            "You are Orbe, the user's main assistant. Your working directory is private to Orbe, \
-             never a project. Delegation is unavailable. Do not invoke orbe_orca or run Orca."
+            orca::ASSISTANT
         } else {
             orca::INSTRUCTIONS
         };
@@ -289,6 +289,7 @@ impl Client {
         let mut client = Self {
             rpc,
             conversation: Conversation::new(id, workspace.to_owned()),
+            resumed_assistant: assistant && resume.is_some(),
             approvals: Approvals::default(),
             terminal_seen: false,
             rejoined: false,
@@ -434,16 +435,18 @@ impl Runtime for Client {
             return Err(ConversationError::TurnInProgress.into());
         }
         let thread = self.conversation.thread_id().clone();
-        let response = self
-            .rpc
-            .request(
-                "turn/start",
-                json!({
-                    "threadId": thread.as_str(), "clientUserMessageId": request.as_str(),
-                    "input": [{"type": "text", "text": text, "text_elements": []}]
-                }),
-            )
-            .await?;
+        let mut params = json!({
+            "threadId": thread.as_str(), "clientUserMessageId": request.as_str(),
+            "input": [{"type": "text", "text": text, "text_elements": []}]
+        });
+        if self.resumed_assistant {
+            // Resume can retain an earlier developer message in model history.
+            // Use one stable application context key, separate from the user's text.
+            params["additionalContext"] = json!({"orbe": {
+                "kind":"application", "value":orca::ASSISTANT
+            }});
+        }
+        let response = self.rpc.request("turn/start", params).await?;
         let id = TurnId::new(string(&response["turn"]["id"])?)?;
         self.conversation.begin(&thread, id.clone())?;
         Ok(id)

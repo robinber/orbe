@@ -34,6 +34,7 @@ struct Script {
     update: Vec<Incoming>,
     sent: Vec<Outgoing>,
     stall: bool,
+    duplicate: bool,
 }
 
 impl Provider for &mut Script {
@@ -54,6 +55,9 @@ impl Provider for &mut Script {
     async fn next(&mut self) -> Result<Incoming> {
         match self.events.pop_front() {
             Some(event) => Ok(event),
+            None if self.duplicate && matches!(self.sent.last(), Some(Outgoing::Reply { .. })) => {
+                Err(DuplicateAfterReply.into())
+            }
             None => pending().await,
         }
     }
@@ -120,6 +124,47 @@ async fn preserves_early_syllables_and_accepts_either_event_order() -> Result<()
             Outgoing::End, Outgoing::Reply {id, intent:Intent::Ask, result}, Outgoing::Update(text), Outgoing::Finish
         ] if first == &[1] && last == &[2] && id == "c" && result == "accepted" && text == "answer"));
         assert_eq!(audio.played, [3, 4, -4, -5, 5]);
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_duplicate_after_the_reply_ends_only_this_press() -> Result<()> {
+    let port = Port::default();
+    for duplicate in [true, false] {
+        let request = port.ready();
+        let mut script = Script {
+            events: [call(), transcript()].into(),
+            reply: if duplicate {
+                vec![]
+            } else {
+                vec![Incoming::Idle]
+            },
+            duplicate,
+            ..Script::default()
+        };
+        let terminal = async {
+            request.await?.replies.send("accepted".into()).await?;
+            Result::Ok(())
+        };
+        let mut timer = time::interval(POLL);
+        let mut audio = microphone();
+        tokio::try_join!(
+            press(&mut audio, &mut timer, ready(Ok(&mut script)), &port),
+            terminal
+        )?;
+        assert_eq!(
+            script
+                .sent
+                .iter()
+                .filter(|m| matches!(m, Outgoing::Reply { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            matches!(script.sent.last(), Some(Outgoing::Finish)),
+            !duplicate
+        );
     }
     Ok(())
 }

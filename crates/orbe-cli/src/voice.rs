@@ -24,11 +24,17 @@ use session::{Audio, Incoming, Input, Outgoing, Provider};
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) mod tests;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Intent {
     Ask,
+    Inspect(View, Option<String>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
     Status,
     Result,
+    LastAnswer,
 }
 
 pub(super) struct Request {
@@ -121,17 +127,9 @@ impl Delivery {
         }
         let text = transcript.trim();
         let result = match intent {
-            Intent::Status => {
-                let turn = busy(client, local).unwrap_or("Codex is idle.");
-                match local.delegation_status(None).await {
-                    Some(state) => format!("{turn} {}", answer::delegation(state)),
-                    None => turn.into(),
-                }
+            Intent::Inspect(view, project) => {
+                answer::inspect(client, local, view, project.as_deref(), text).await?
             }
-            Intent::Result => match busy(client, local) {
-                Some(state) => format!("{state} No confirmed answer is available yet."),
-                None => answer::read(client, local, local.last_displayed()).await?,
-            },
             Intent::Ask if text.is_empty() || text.starts_with('/') => {
                 let state = busy(client, local).unwrap_or("Voice cannot run controls.");
                 format!("Nothing sent. {state}")
@@ -140,7 +138,7 @@ impl Delivery {
                 if let Some(id) = controls::message(client, local, text).await? {
                     writeln!(io::stderr(), "Voice submitted {text:?}")?;
                     self.0 = Some((id, replies.clone()));
-                    "Codex accepted the request. The answer is pending.".into()
+                    "Codex is thinking. No action or delivery confirmed yet.".into()
                 } else {
                     let state = busy(client, local).unwrap_or("Check Orbe.");
                     format!("{state} No new request was sent.")

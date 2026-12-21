@@ -113,10 +113,8 @@ struct Review {
 
 impl Review {
     fn new(request: &Approval, workspace: &Path, local: &Local) -> Option<Self> {
-        let workspace = workspace.to_string_lossy();
-        let workspace = workspace.escape_debug();
         let (title, details, accept, decline) = if let Some(call) = &request.orca {
-            let destination = local.destination(request, call)?;
+            let destination = local.destination(request, call, workspace)?;
             // Distinguish invisible characters from their literal escape sequences.
             // Only the preview is escaped. Orca receives the original assignment.
             let mut assignment = String::new();
@@ -129,7 +127,7 @@ impl Review {
             (
                 "Orca assignment",
                 format!(
-                    "{destination}\nDirectory \"{workspace}\"\nOrca agents use their own permissions.\n\nAssignment\n{assignment}"
+                    "{destination}\nOrca agents use their own permissions.\n\nAssignment\n{assignment}"
                 ),
                 true,
                 true,
@@ -140,7 +138,12 @@ impl Review {
                 |text| format!("{text:?}"),
             );
             let directory = request.cwd.as_ref().map_or_else(
-                || format!("Not provided. Project \"{workspace}\""),
+                || {
+                    format!(
+                        "Not provided. Project \"{}\"",
+                        workspace.to_string_lossy().escape_debug()
+                    )
+                },
                 |path| format!("\"{}\"", path.to_string_lossy().escape_debug()),
             );
             let warning = if request.can_accept {

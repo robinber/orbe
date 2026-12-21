@@ -35,6 +35,35 @@ async fn writing(home: &TempDir) -> Result<()> {
     Ok(())
 }
 
+pub(super) async fn replace_before_follow_up(
+    home: &TempDir,
+    f: &mut Fixture,
+    lines: &mut Diagnostics,
+) -> Result<()> {
+    finish_turn(f, lines, "t").await?;
+    next_turn(f, "t2").await?;
+    until(lines, "turn t2 InProgress").await?;
+    let (_, reader) = hold_commit(home).await?;
+    let mut follow = tool(82, "t2", "follow_up", "Explain coverage");
+    follow["params"]["arguments"]["project"] = json!("Atlas");
+    f.send(follow).await?;
+    let preview = until(lines, "leave it unanswered").await?;
+    f.input(format!("/approve {}\n", token(&preview)?).as_bytes())
+        .await?;
+    writing(home).await?;
+    fs::write(home.path().join("instance"), "replaced\n")?;
+    reader.rollback().await?;
+    assert!(answer(f, 82, false).await?.contains("No assignment sent"));
+    let calls = fs::read_to_string(home.path().join("calls"))?;
+    assert_eq!(calls.lines().filter(|&c| c == "send").count(), 1);
+    fs::write(home.path().join("instance"), "original\n")?;
+    let mut status = tool(83, "t2", "status", "");
+    status["params"]["arguments"]["project"] = json!("Atlas");
+    f.send(status).await?;
+    assert!(answer(f, 83, true).await?.contains("receipt first"));
+    Ok(())
+}
+
 #[tokio::test]
 async fn eof_during_an_invalidated_status_still_delivers_the_failed_turn() -> Result<()> {
     let (home, mut f, _lines) = approved_chat().await?;
