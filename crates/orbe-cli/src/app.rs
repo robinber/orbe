@@ -68,7 +68,12 @@ fn launch(mtm: MainThreadMarker) -> Result<()> {
         runtime.block_on(async {
             let mut server = tokio::process::Command::new("codex")
                 .current_dir(&cwd)
-                .args(["app-server", "--listen"])
+                .args([
+                    "app-server",
+                    "--enable",
+                    "request_permissions_tool",
+                    "--listen",
+                ])
                 .arg(format!("unix://{}", options.socket.display()))
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())

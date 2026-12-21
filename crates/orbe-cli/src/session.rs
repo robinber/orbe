@@ -48,6 +48,7 @@ impl Local {
         options: &Options,
         workspace: &Path,
         directory: &Path,
+        finder: bool,
     ) -> Result<(Self, Client, Option<History>)> {
         let store = SqliteStore::open(directory).await?;
         let session = store.load(workspace).await?;
@@ -61,7 +62,10 @@ impl Local {
         let assistant_home = directory
             .parent()
             .filter(|home| workspace == home.join(ASSISTANT));
-        let opened = if assistant_home.is_some() {
+        let opened = if finder {
+            let home = assistant_home.ok_or("Finder requires the private assistant directory")?;
+            Client::open_finder(&options.socket, workspace, resume, home).await
+        } else if assistant_home.is_some() {
             Client::open_assistant(&options.socket, workspace, resume).await
         } else {
             Client::open(&options.socket, workspace, resume).await

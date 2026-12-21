@@ -49,7 +49,7 @@ pub enum Error {
     #[error("Codex thread or workspace mismatch")]
     Mismatch,
     /// The session permissions differ from Orbe's requested policy.
-    #[error("expected a read-only Codex sandbox with user approval for untrusted commands")]
+    #[error("expected a read-only Codex sandbox with the requested user approval policy")]
     Permissions,
     /// More than one history item could be the uncertain send.
     #[error("ambiguous request in Codex history, no request was resent")]
@@ -133,7 +133,7 @@ pub enum Event {
     Text(String),
     /// A server request needs a decision. Detaching leaves it unanswered.
     ApprovalPending,
-    /// Invalid dynamic tool request. Only a fixed failure reply is available.
+    /// Unsupported tool or permission request. Only a fixed refusal is available.
     UnsupportedTool(String),
     /// A pending request was resolved outside this client.
     ApprovalResolved,
@@ -174,7 +174,7 @@ fn verify(thread: &Value, cwd: &str, expected: Option<&ThreadId>) -> Result<Thre
 pub struct Client {
     rpc: Rpc,
     conversation: Conversation,
-    resumed_assistant: bool,
+    resumed_assistant: Option<String>,
     approvals: Approvals,
     // History can report completion before the live terminal event arrives.
     terminal_seen: bool,
@@ -193,6 +193,12 @@ impl fmt::Debug for Client {
     }
 }
 
+enum Mode<'a> {
+    Project,
+    Assistant,
+    Finder(&'a Path),
+}
+
 impl Client {
     /// Open a fresh persistent thread or reattach to an exact ID in a canonical workspace.
     ///
@@ -204,7 +210,7 @@ impl Client {
         workspace: &Path,
         resume: Option<&ThreadId>,
     ) -> Result<(Self, Option<History>), Error> {
-        Self::connect(socket, workspace, resume, false).await
+        Self::connect(socket, workspace, resume, Mode::Project).await
     }
 
     /// Open the main conversation in Orbe's private, project-independent directory.
@@ -217,21 +223,45 @@ impl Client {
         workspace: &Path,
         resume: Option<&ThreadId>,
     ) -> Result<(Self, Option<History>), Error> {
-        Self::connect(socket, workspace, resume, true).await
+        Self::connect(socket, workspace, resume, Mode::Assistant).await
+    }
+
+    /// Open Finder's private server with user-reviewed, turn-scoped project writes.
+    ///
+    /// # Errors
+    ///
+    /// Rejects inconsistent threads, workspaces, effective permissions and malformed replies.
+    pub async fn open_finder(
+        socket: &Path,
+        workspace: &Path,
+        resume: Option<&ThreadId>,
+        home: &Path,
+    ) -> Result<(Self, Option<History>), Error> {
+        Self::connect(socket, workspace, resume, Mode::Finder(home)).await
     }
 
     async fn connect(
         socket: &Path,
         workspace: &Path,
         resume: Option<&ThreadId>,
-        assistant: bool,
+        mode: Mode<'_>,
     ) -> Result<(Self, Option<History>), Error> {
         let cwd = workspace.to_str().ok_or(Error::Mismatch)?;
         let mut rpc = Rpc::connect(socket).await?;
-        let guidance = if assistant {
-            orca::ASSISTANT
+        let assistant = !matches!(mode, Mode::Project);
+        let (policy, guidance, approvals) = if let Mode::Finder(home) = mode {
+            (
+                "on-request",
+                format!("{} {}", orca::ASSISTANT, orca::DIRECT),
+                Approvals::finder(home, workspace, socket)?,
+            )
         } else {
-            orca::INSTRUCTIONS
+            let text = if assistant {
+                orca::ASSISTANT
+            } else {
+                orca::INSTRUCTIONS
+            };
+            ("untrusted", text.to_owned(), Approvals::default())
         };
         let instructions = format!("{guidance}\n{ANSWER_GUIDANCE}");
         let opened = if let Some(id) = resume {
@@ -243,13 +273,18 @@ impl Client {
             if assistant {
                 params["developerInstructions"] = instructions.into();
             }
+            if matches!(mode, Mode::Finder(_)) {
+                params["approvalPolicy"] = policy.into();
+                params["approvalsReviewer"] = "user".into();
+                params["sandbox"] = "read-only".into();
+            }
             rpc.request("thread/resume", params).await?
         } else {
             rpc.request(
                 "thread/start",
                 json!({
                     "cwd": cwd, "ephemeral": false, "sandbox": "read-only",
-                    "approvalPolicy": "untrusted", "approvalsReviewer": "user",
+                    "approvalPolicy": policy, "approvalsReviewer": "user",
                     "developerInstructions": instructions,
                     "dynamicTools": [orca::spec(assistant)]
                 }),
@@ -262,7 +297,7 @@ impl Client {
         }
         if opened["sandbox"]["type"] != "readOnly"
             || opened["sandbox"]["networkAccess"] != false
-            || opened["approvalPolicy"] != "untrusted"
+            || opened["approvalPolicy"] != policy
             || opened["approvalsReviewer"] != "user"
         {
             return Err(Error::Permissions);
@@ -289,8 +324,8 @@ impl Client {
         let mut client = Self {
             rpc,
             conversation: Conversation::new(id, workspace.to_owned()),
-            resumed_assistant: assistant && resume.is_some(),
-            approvals: Approvals::default(),
+            resumed_assistant: (assistant && resume.is_some()).then_some(guidance),
+            approvals,
             terminal_seen: false,
             rejoined: false,
             streamed_items: HashSet::new(),
@@ -439,16 +474,18 @@ impl Runtime for Client {
             "threadId": thread.as_str(), "clientUserMessageId": request.as_str(),
             "input": [{"type": "text", "text": text, "text_elements": []}]
         });
-        if self.resumed_assistant {
+        if let Some(guidance) = &self.resumed_assistant {
             // Resume can retain an earlier developer message in model history.
             // Use one stable application context key, separate from the user's text.
             params["additionalContext"] = json!({"orbe": {
-                "kind":"application", "value":orca::ASSISTANT
+                "kind":"application", "value":guidance
             }});
         }
         let response = self.rpc.request("turn/start", params).await?;
         let id = TurnId::new(string(&response["turn"]["id"])?)?;
         self.conversation.begin(&thread, id.clone())?;
+        // A rejoined turn may already hold a grant issued on another connection.
+        self.approvals.started(&id);
         Ok(id)
     }
 }

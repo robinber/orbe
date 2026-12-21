@@ -174,7 +174,7 @@ mod tests {
                 buffered_bytes: 0,
             },
             conversation,
-            resumed_assistant: false,
+            resumed_assistant: None,
             approvals: Approvals::default(),
             terminal_seen: false,
             rejoined: false,
@@ -182,6 +182,28 @@ mod tests {
             line_item: None,
         };
         Ok((client, peer))
+    }
+
+    #[tokio::test]
+    async fn a_recovered_turn_cannot_obtain_another_project_grant() -> Result<(), Error> {
+        let (mut client, _peer) = fixture().await?;
+        let project = std::env::current_dir()?.canonicalize()?;
+        let home = project.parent().unwrap();
+        let workspace = home.join("Library/Application Support/Orbe/Assistant");
+        let thread = ThreadId::new("thread")?;
+        client.conversation = Conversation::new(thread.clone(), workspace.clone());
+        client.conversation.begin(&thread, TurnId::new("turn")?)?;
+        client.approvals = Approvals::finder(home, &workspace, &home.join("orbe-cli/socket"))?;
+        client.rpc.pending.push_back(json!({
+            "id":7, "method":"item/permissions/requestApproval",
+            "params":{"threadId":"thread","turnId":"turn","itemId":"permission","environmentId":"local",
+                "cwd":workspace,"reason":"Fix a second project","permissions":{"fileSystem":{"write":[project]}}}
+        }));
+        assert!(matches!(
+            client.next_event().await?,
+            Event::UnsupportedTool(_)
+        ));
+        Ok(())
     }
 
     #[tokio::test]

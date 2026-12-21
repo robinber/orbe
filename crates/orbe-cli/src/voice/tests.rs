@@ -14,6 +14,10 @@ use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
 
 pub(crate) struct Server(WebSocketStream<UnixStream>);
 
+pub(crate) fn ask(port: &Port, text: &str) -> mpsc::Receiver<String> {
+    port.submit(Intent::Ask, text.into())
+}
+
 fn check_discovery(guidance: &Value) {
     let text = guidance.as_str().unwrap_or_default();
     assert!(text.contains("main assistant") && text.contains("orbe_orca"));
@@ -46,12 +50,21 @@ impl Server {
     }
 
     pub(crate) async fn open(listener: &UnixListener, cwd: &Path, resume: bool) -> Result<Self> {
+        Self::connect(listener, cwd, resume, "untrusted").await
+    }
+
+    pub(crate) async fn connect(
+        listener: &UnixListener,
+        cwd: &Path,
+        resume: bool,
+        policy: &str,
+    ) -> Result<Self> {
         let mut server = Self(accept_async(listener.accept().await?.0).await?);
         server.reply("initialize", json!({})).await?;
         server.receive("initialized").await?;
         let read = json!({"thread":{"id":"session","ephemeral":false,"cwd":cwd,"turns":[]}});
         let opened = json!({"thread":read["thread"], "cwd":cwd,
-            "approvalPolicy":"untrusted","approvalsReviewer":"user",
+            "approvalPolicy":policy,"approvalsReviewer":"user",
             "sandbox":{"type":"readOnly","networkAccess":false}});
         if resume {
             server.reply("thread/read", read).await?;
@@ -59,6 +72,11 @@ impl Server {
             let params = &request["params"];
             assert_eq!(params["threadId"], "session");
             assert!(params.get("dynamicTools").is_none());
+            if policy == "on-request" {
+                assert_eq!(params["approvalPolicy"], policy);
+                assert_eq!(params["approvalsReviewer"], "user");
+                assert_eq!(params["sandbox"], "read-only");
+            }
             if cwd.ends_with("Library/Application Support/Orbe/Assistant") {
                 check_discovery(&params["developerInstructions"]);
             }
@@ -71,7 +89,7 @@ impl Server {
             let params = &request["params"];
             assert_eq!(params["cwd"], json!(cwd));
             assert_eq!(params["sandbox"], "read-only");
-            assert_eq!(params["approvalPolicy"], "untrusted");
+            assert_eq!(params["approvalPolicy"], policy);
             assert_eq!(params["approvalsReviewer"], "user");
             let schema = &params["dynamicTools"][0]["inputSchema"];
             if cwd.ends_with("Library/Application Support/Orbe/Assistant") {
@@ -89,6 +107,10 @@ impl Server {
                 .as_str()
                 .ok_or("missing guidance")?;
             assert!(guidance.contains("orbe_orca") && guidance.contains("plain sentence"));
+            assert_eq!(
+                guidance.contains("request_permissions"),
+                policy == "on-request"
+            );
             server
                 .send(json!({"id":request["id"], "result":opened}))
                 .await?;
@@ -102,7 +124,7 @@ impl Server {
             .await
     }
 
-    async fn answer(&mut self, turn: &str, text: &str) -> Result<()> {
+    pub(crate) async fn answer(&mut self, turn: &str, text: &str) -> Result<()> {
         self.reply(
             "thread/turns/list",
             json!({"data":[
@@ -277,7 +299,7 @@ async fn no_orca_call_can_treat_the_assistant_directory_as_a_project() -> Result
     let (lines, clicks) = Lines::new(None);
     let (switch, mut enabled) = watch::channel(false);
     let verify = async {
-        let mut server = Server::open(&listener, &cwd, false).await?;
+        let mut server = Server::connect(&listener, &cwd, false, "on-request").await?;
         enabled.changed().await?;
         let mut replies = port.submit(Intent::Ask, "Review this".into());
         server

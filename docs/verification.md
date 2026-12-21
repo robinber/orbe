@@ -51,9 +51,17 @@ In a separate test, the local CLI accepted a message and its output was withheld
 
 1. Save a CLI conversation in a disposable project. Build with `scripts/build-app.sh` and open `target/release/Orbe.app` from Finder with Orca unavailable. Check that the capsule appears without a folder picker and shows **Orbe**, the shortcut and the full Google notice. Verify the private server starts in `~/Library/Application Support/Orbe/Assistant`.
 2. Deny microphone access. Check that the capsule shows a recovery action. Grant access in System Settings, click **Retry voice** and wait for **Ready**. Hold the shortcut over another application and verify that the microphone bars react and focus stays in that application.
-3. Request an approval. Check the command and directory, including the end of a long command after scrolling. Release a click outside **Allow once**. No decision should be sent. Resolve the request elsewhere or finish the turn. Its approval must disappear. With two simultaneous requests, double-click one button and check that only its own request receives a decision.
-4. When a command only offers acceptance and cancellation, use **Stop turn** and check for interruption of the correct turn. Complete a separate question, then click **×**. Check that the private server exits, its socket is cleaned up and any separately launched CLI server remains alive.
+3. In a separate CLI voice session, request a command approval. Check the directory and the end of a long command after scrolling. Release a click outside **Allow once**. No decision should be sent. Resolve the request elsewhere or finish the turn. Its approval must disappear. With two simultaneous requests, double-click one button and check that only its own request receives a decision.
+4. When a CLI command only offers acceptance and cancellation, use **Stop turn** and check for interruption of the correct turn. Return to the app, complete a separate question, then click **×**. Check that the private server exits, its socket is cleaned up and any separately launched CLI server remains alive.
 5. Reopen the app and ask for the last answer. Confirm the main thread ID is unchanged and the CLI project still has its own saved conversation. In that project, use CLI voice with Orca available. Compare the entire assignment, host, directory and target with the CLI preview. Check **Decline** and verify no assignment was sent.
+
+### Direct project work
+
+1. In a disposable project, add a small failing test and an `AGENTS.md` explaining how to run it. Ask the app to fix the failure and run the test. Check that Codex reads the instructions and the capsule displays the exact project directory, reason and **Allow for this turn**. Decline and verify the project stayed unchanged.
+2. Ask again and allow the change. Verify the diff and run the test independently. Confirm the final spoken answer matches the result. A new task needs a new grant. Repeat after reopening the app, including in an Orca-registered project. Confirm direct work never starts a coordinator chat.
+3. In the app, request orchestration explicitly. Check that only the Orca assignment is offered. With Orca unavailable, confirm no work is sent and no direct write is proposed.
+
+The private server enables `request_permissions_tool`. The app requests and verifies `on-request` with user review and a read-only, network-disabled sandbox on start and resume. A grant requires one canonical directory, matching local callback and active turn started by this client. The app rejects conflicting permission formats, extra access, protected directories and repeated requests. It rechecks the directory’s device and inode at approval. Codex receives a path, so avoid moving or replacing the directory during the turn.
 
 ### Project selection
 

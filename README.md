@@ -2,7 +2,7 @@
 
 Orbe is a local agent for macOS. Open [Orbe.app](#open-orbe-from-finder) and speak French using Gemini Live. Each launch returns to your main conversation. Codex App Server provides reasoning and local tools, and Orbe shows requests for approval in the capsule.
 
-You can [find a local project](#find-a-local-project) from the main conversation without installing Orca. With a local Orca installation, you can also [delegate a review](#delegate-a-review-to-orca). To work in a particular directory, [start the CLI](#start-a-conversation) there. Each directory keeps its own Codex thread, shared by text and optional voice. Text works without Orca or a Google account.
+You can [find a local project](#find-a-local-project), ask Orbe to fix a problem and run tests from the main conversation. Orbe works directly by default. To [delegate a review](#delegate-a-review-to-orca), ask explicitly for Orca, delegation or orchestration. You can also [start the CLI](#start-a-conversation) in a project directory. Each directory keeps its own Codex thread, shared by text and optional voice. Text works without Orca or a Google account.
 
 ```text
 Terminal ─────────┐
@@ -24,10 +24,10 @@ scripts/build-app.sh
 
 1. Double-click `target/release/Orbe.app` in Finder. You can also move the app to Applications. The capsule opens immediately with the voice shortcut and Google data notice. Orbe starts its own Codex App Server and opens the main conversation. The app looks for command-line tools in `/opt/homebrew/bin`, `/usr/local/bin` and the standard macOS system directories.
 2. Allow microphone access if prompted, then click **Retry voice**. When the capsule shows **Ready**, hold **Control + Shift + Space** to speak, then release. The bars follow your microphone. The capsule shows when Orbe is thinking, Codex is working or speech is playing.
-3. When the capsule expands for approval, check the directory and scroll through the entire command or assignment. Click **Allow once** or **Decline** when offered. **Stop turn** interrupts the entire Codex turn when a simple refusal is unavailable. Each click applies only to the displayed request. If another decision is pending, review it separately.
+3. When the capsule expands, check the directory and reason for a change. **Allow for this turn** grants write access to that folder until the current turn ends. An Orca assignment instead offers **Allow once** for the displayed message. Use **Decline** to refuse. Each click applies only to the displayed request.
 4. Click **×** to quit. An unanswered request gets no decision. Quitting stops the app’s private server and can interrupt unfinished Codex work. After your first request, reopen the app and ask for the last answer.
 
-The main conversation uses `~/Library/Application Support/Orbe/Assistant` as its private working directory. Orbe creates it automatically, rejects symbolic links under your home along that path and keeps the read-only Codex sandbox. Opening the app leaves existing project conversations intact and does not start Orca.
+The main conversation uses `~/Library/Application Support/Orbe/Assistant` as its private working directory. Orbe creates it automatically and rejects symbolic links under your home along that path. Codex starts in a read-only sandbox with network access disabled. Opening the app leaves existing project conversations intact and does not start Orca.
 
 ## Start a conversation
 
@@ -74,7 +74,7 @@ Try asking in French for a short explanation, then ask a follow-up after reopeni
 
 - Ask for progress while a turn is active. Orbe will not queue or redirect another request.
 - To hear a reply again, reopen voice and ask for the last answer. Orbe checks that the latest turn matches the saved result. It sends up to 280 characters from the first nonempty line without content filtering. That line can contain several sentences. Use the CLI to read full replies.
-- Review commands and assignments in the capsule or use the CLI controls. Voice cannot approve, decline, steer, interrupt or abandon work.
+- Review folder permissions and assignments in the capsule. The CLI also offers controls for commands. Voice cannot approve, decline, steer, interrupt or abandon work.
 
 Use `/voice off` to stop voice while keeping the terminal open. Neither a new press nor closing voice cancels work already sent. After sleep, a device error or a voice connection failure, check the capsule and click **Retry voice** or use `/voice on`. Orbe discards unfinished audio. If access is denied, check the [API key settings](https://aistudio.google.com/docs/api-key) and your project's access to Gemini Live. If Google reports that payment is required, check the project and balance in [AI Studio Billing](https://aistudio.google.com/billing).
 
@@ -92,13 +92,21 @@ Use `/voice off` to stop voice while keeping the terminal open. Neither a new pr
 | `/approve ID` or `/decline ID` | Answer the specific request shown by Orbe, when that choice is available. |
 | `/abandon REQUEST_ID` | Release an unresolved local send after a second history check and exit. It cannot cancel remote work. |
 
-Orbe requests a read-only sandbox with network access disabled and user review of untrusted commands. Read each command and directory before approving it. One-time command approval can allow execution outside the sandbox. Orbe never grants a persistent policy exception. After reconnecting, use the new approval ID shown for a pending decision. If a request has no supported decision, interrupt the turn or leave it pending.
+The CLI requests a read-only sandbox with network access disabled and user review of untrusted commands. Read each command and directory before approving it. One-time command approval can allow execution outside the sandbox. Orbe never grants a persistent policy exception. After reconnecting, use the new approval ID shown for a pending decision. If a request has no supported decision, interrupt the turn or leave it pending.
 
 ## Find a local project
 
 Ask “Where is the Atlas project?” or give a full path to check directly. For names and lists, Codex can consult Orca’s local projects. If Orca is unavailable or the project is missing, Codex can search local directories with read-only shell commands. A focused search may miss a project. Give its parent directory if Orbe asks for clarification.
 
-Searches keep the main conversation in its private working directory. Review any command shown in the capsule. Finding a folder never registers it with Orca or starts a review. To delegate to an unregistered project, open it in Orca first.
+Searches keep the main conversation in its private working directory. Finding a folder never registers it with Orca or starts a review. To delegate to an unregistered project, open it in Orca first.
+
+## Work directly in a project
+
+Ask “Fix the calculation in Atlas and run its tests.” Orbe asks Codex to check the project path and applicable `AGENTS.md` instructions. Even if Orca knows the project, Codex does the work directly. No terminal or Orca installation is needed for this request.
+
+Before granting write access, read the full path and reason in the capsule. The grant covers the folder and its contents, including changes made by tests during that turn. It adds no network access. The app declines requests to bypass the sandbox with a command or a separate file approval. A later turn needs fresh consent.
+
+Keep the voice exchange open to hear the final answer after your click. If you interrupt playback or the answer takes more than two minutes, ask for the last answer when the work finishes.
 
 ## Delegate a review to Orca
 

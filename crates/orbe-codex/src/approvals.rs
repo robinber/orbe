@@ -1,3 +1,5 @@
+mod permissions;
+
 use std::collections::HashSet;
 use std::fmt;
 use std::hash::{BuildHasher, RandomState};
@@ -9,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::{Client, Error, Event, OrcaCall, orca};
 
-/// An explicit response to one command. No persistent grants are supported.
+/// An explicit response to one request. No persistent grants are supported.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Decision {
     /// Allow this invocation only.
@@ -34,7 +36,8 @@ pub struct Approval {
     pub can_decline: bool,
     /// A valid Orca proposal must go through the separate delegation flow.
     pub orca: Option<OrcaCall>,
-    unsupported_tool: bool,
+    write: Option<permissions::Write>,
+    refusal: Option<Value>,
     server_id: Value,
 }
 
@@ -53,6 +56,12 @@ pub(super) fn unsafe_character(c: char) -> bool {
 }
 
 impl Approval {
+    /// Exact project and reason for a write grant lasting only through this turn.
+    #[must_use]
+    pub fn project_write(&self) -> Option<(&Path, &str)> {
+        self.write.as_ref().map(permissions::Write::preview)
+    }
+
     fn parse(message: &Value, id: String, turn: &TurnId, workspace: &Path) -> Self {
         let params = &message["params"];
         let tool = message["method"] == "item/tool/call";
@@ -83,13 +92,22 @@ impl Approval {
             cwd: cwd.map(PathBuf::from),
             can_accept: supported && offered("accept"),
             can_decline: supported && offered("decline"),
-            unsupported_tool: tool && orca.is_none(),
+            write: None,
+            refusal: (tool && orca.is_none()).then(|| {
+                orca::result(
+                    false,
+                    "Unsupported tool or invalid arguments. No action was taken.",
+                )
+            }),
             orca,
             server_id: message["id"].clone(),
         }
     }
 
     fn result(&self, decision: Decision) -> Result<Value, Error> {
+        if let Some(write) = &self.write {
+            return Ok(write.reply(decision));
+        }
         match decision {
             Decision::AcceptOnce if self.can_accept => Ok(json!({"decision":"accept"})),
             Decision::Decline if self.can_decline => Ok(json!({"decision":"decline"})),
@@ -100,6 +118,7 @@ impl Approval {
 
 #[derive(Default)]
 pub(super) struct Approvals {
+    finder: Option<permissions::Finder>,
     tokens: RandomState,
     seen: HashSet<Value>,
     calls: HashSet<CallId>,
@@ -107,6 +126,13 @@ pub(super) struct Approvals {
 }
 
 impl Approvals {
+    pub(super) fn finder(home: &Path, workspace: &Path, socket: &Path) -> Result<Self, Error> {
+        Ok(Self {
+            finder: Some(permissions::Finder::new(home, workspace, socket)?),
+            ..Self::default()
+        })
+    }
+
     fn remember(&mut self, id: &Value) -> Result<bool, Error> {
         if !id.is_i64()
             && !id.as_str().is_some_and(|id| {
@@ -157,7 +183,10 @@ impl Approvals {
         if self.pending.iter().any(|a| a.id == token) {
             return Err(Error::Protocol);
         }
-        let approval = Approval::parse(message, token, turn, workspace);
+        let mut approval = Approval::parse(message, token, turn, workspace);
+        if let Some(finder) = &mut self.finder {
+            finder.review(message, workspace, &mut approval);
+        }
         if let Some(proposal) = &approval.orca
             && !self.calls.insert(proposal.call.clone())
         {
@@ -165,13 +194,19 @@ impl Approvals {
                 .retain(|a| a.orca.as_ref().is_none_or(|p| p.call != proposal.call));
             return Err(Error::Protocol);
         }
-        let event = if approval.unsupported_tool {
+        let event = if approval.refusal.is_some() {
             Event::UnsupportedTool(approval.id.clone())
         } else {
             Event::ApprovalPending
         };
         self.pending.push(approval);
         Ok(Some(event))
+    }
+
+    pub(super) fn started(&mut self, turn: &TurnId) {
+        if let Some(finder) = &mut self.finder {
+            finder.started(turn);
+        }
     }
 
     pub(super) fn clear_pending(&mut self) {
@@ -309,24 +344,15 @@ impl Client {
         self.answer(server_id, orca::result(success, text)).await
     }
 
-    /// Decline an unsupported tool call without executing anything.
+    /// Decline an unsupported tool or permission request without executing anything.
     ///
     /// # Errors
     ///
     /// Refuses stale IDs and callbacks that are not unsupported tools.
     pub async fn reject_tool(&mut self, id: &str) -> Result<(), Error> {
         let approval = self.checked_approval(id)?;
-        if !approval.unsupported_tool {
-            return Err(Error::UnsupportedDecision);
-        }
-        self.answer(
-            approval.server_id.clone(),
-            orca::result(
-                false,
-                "Unsupported tool or invalid arguments. No action was taken.",
-            ),
-        )
-        .await
+        let refusal = approval.refusal.clone().ok_or(Error::UnsupportedDecision)?;
+        self.answer(approval.server_id.clone(), refusal).await
     }
 }
 
