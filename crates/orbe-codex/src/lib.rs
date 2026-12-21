@@ -203,26 +203,55 @@ impl Client {
         workspace: &Path,
         resume: Option<&ThreadId>,
     ) -> Result<(Self, Option<History>), Error> {
+        Self::connect(socket, workspace, resume, false).await
+    }
+
+    /// Open the main conversation in Orbe's private, project-independent directory.
+    ///
+    /// # Errors
+    ///
+    /// Applies the same thread, directory and sandbox checks as [`Self::open`].
+    pub async fn open_assistant(
+        socket: &Path,
+        workspace: &Path,
+        resume: Option<&ThreadId>,
+    ) -> Result<(Self, Option<History>), Error> {
+        Self::connect(socket, workspace, resume, true).await
+    }
+
+    async fn connect(
+        socket: &Path,
+        workspace: &Path,
+        resume: Option<&ThreadId>,
+        assistant: bool,
+    ) -> Result<(Self, Option<History>), Error> {
         let cwd = workspace.to_str().ok_or(Error::Mismatch)?;
         let mut rpc = Rpc::connect(socket).await?;
+        let guidance = if assistant {
+            "You are Orbe, the user's main assistant. Your working directory is private to Orbe, \
+             never a project. Delegation is unavailable. Do not invoke orbe_orca or run Orca."
+        } else {
+            orca::INSTRUCTIONS
+        };
+        let instructions = format!("{guidance}\n{ANSWER_GUIDANCE}");
         let opened = if let Some(id) = resume {
             let read = rpc
                 .request("thread/read", json!({"threadId": id.as_str()}))
                 .await?;
             verify(&read["thread"], cwd, resume)?;
-            rpc.request(
-                "thread/resume",
-                json!({"threadId": id.as_str(), "excludeTurns": true}),
-            )
-            .await?
+            let mut params = json!({"threadId": id.as_str(), "excludeTurns": true});
+            if assistant {
+                params["developerInstructions"] = instructions.into();
+            }
+            rpc.request("thread/resume", params).await?
         } else {
             rpc.request(
                 "thread/start",
                 json!({
                     "cwd": cwd, "ephemeral": false, "sandbox": "read-only",
                     "approvalPolicy": "untrusted", "approvalsReviewer": "user",
-                    "developerInstructions": format!("{}\n{ANSWER_GUIDANCE}", orca::INSTRUCTIONS),
-                    "dynamicTools": [orca::spec()]
+                    "developerInstructions": instructions,
+                    "dynamicTools": [orca::spec(assistant)]
                 }),
             )
             .await?

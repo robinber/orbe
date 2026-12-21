@@ -1,4 +1,4 @@
-//! Finder launch. One selected project, one private Codex child, no terminal.
+//! Finder launch. One main conversation, one private Codex child, no terminal.
 
 use std::env;
 use std::fs::Permissions;
@@ -10,13 +10,14 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use objc2::{MainThreadMarker, rc::autoreleasepool};
-use objc2_app_kit::{NSAlert, NSModalResponseOK, NSOpenPanel};
+use objc2_app_kit::NSAlert;
 use objc2_foundation::{NSString, ns_string};
-use rustix::process::{Pid, Signal, kill_process};
+use rustix::fs::{Mode, OFlags, fstat, mkdirat, open, openat};
+use rustix::process::{Pid, Signal, geteuid, kill_process};
 use tokio::process::Child;
 use tokio::time::{sleep, timeout};
 
-use crate::{Options, Result, capsule, run_session, session, voice, with_runtime};
+use crate::{Options, Result, capsule, run_session, session, with_runtime};
 
 const FINDER: &str = "--finder";
 const BINARIES: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
@@ -48,11 +49,12 @@ fn launch(mtm: MainThreadMarker) -> Result<()> {
             .exec()
             .into());
     }
-    let Some(cwd) = autoreleasepool(|_| choose(mtm))? else {
-        return Ok(());
-    };
-    let cwd = cwd.canonicalize()?;
-    let directory = session::data_directory(&cwd)?;
+    autoreleasepool(|_| capsule::application(mtm))?;
+    let home = session::home()?;
+    let cwd = workspace(&home).map_err(|error| {
+        format!("Cannot open Orbe’s private assistant folder. Check permissions and symbolic links. {error}")
+    })?;
+    let directory = session::data_directory(&home, &cwd)?;
     let private = tempfile::Builder::new()
         .prefix("orbe-")
         .permissions(Permissions::from_mode(0o700))
@@ -76,7 +78,8 @@ fn launch(mtm: MainThreadMarker) -> Result<()> {
                 .map_err(|error| {
                     format!("Cannot start the Codex CLI. Check its installation. {error}")
                 })?;
-            supervise(&mut server, &options, &cwd, &directory).await
+            let session = std::pin::pin!(run_session(&options, &cwd, &directory, None));
+            supervise(&mut server, session).await
         })
     });
     let cleanup = private.close();
@@ -84,46 +87,33 @@ fn launch(mtm: MainThreadMarker) -> Result<()> {
     Ok(cleanup?)
 }
 
-fn choose(mtm: MainThreadMarker) -> Result<Option<PathBuf>> {
-    capsule::application(mtm)?.activate();
-    let panel = NSOpenPanel::openPanel(mtm);
-    panel.setCanChooseDirectories(true);
-    panel.setCanChooseFiles(false);
-    panel.setAllowsMultipleSelection(false);
-    panel.setPrompt(Some(ns_string!("Open Orbe")));
-    let hint = match voice::shortcut() {
-        Ok(shortcut) => format!("Hold {} to speak.", shortcut.escape_debug()),
-        Err(error) => format!("Voice unavailable ({error})."),
-    };
-    panel.setMessage(Some(&NSString::from_str(&format!(
-        "Choose a project. {hint} {}",
-        voice::NOTICE,
-    ))));
-    if panel.runModal() != NSModalResponseOK {
-        return Ok(None);
+pub(super) fn workspace(home: &Path) -> Result<PathBuf> {
+    // Create each component relative to its verified parent. Even an existing
+    // link in Application Support must never redirect creation or the child.
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut parent = open(home, flags, Mode::empty())?;
+    for name in Path::new(session::ASSISTANT) {
+        match mkdirat(&parent, name, Mode::RWXU) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+            Err(error) => return Err(error.into()),
+        }
+        parent = openat(&parent, name, flags, Mode::empty())?;
     }
-    let project = panel
-        .URL()
-        .and_then(|url| url.to_file_path())
-        .ok_or("select a local folder")?;
-    Ok(Some(project))
+    let meta = fstat(&parent)?;
+    let cwd = home.join(session::ASSISTANT);
+    if meta.st_uid != geteuid().as_raw() || meta.st_mode & 0o077 != 0 || cwd.canonicalize()? != cwd
+    {
+        return Err("Orbe needs a private assistant directory without symlinks".into());
+    }
+    Ok(cwd)
 }
 
-async fn supervise(
-    server: &mut Child,
-    options: &Options,
-    cwd: &Path,
-    directory: &Path,
-) -> Result<()> {
+async fn supervise(server: &mut Child, session: impl Future<Output = Result<()>>) -> Result<()> {
     let result = tokio::select! {
         status = server.wait() => {
             return Err(format!("Codex App Server stopped ({}). Check your Codex installation and account.", status?).into());
         }
-        result = async {
-            timeout(Duration::from_secs(10), ready(&options.socket)).await
-                .map_err(|_| "Codex App Server did not start in time")??;
-            run_session(options, cwd, directory, None).await
-        } => result,
+        result = session => result,
     };
     // Closing Orbe never stops a server supplied to the CLI.
     let stopped = stop(server).await;
@@ -150,6 +140,12 @@ async fn stop(server: &mut Child) -> Result<()> {
     Ok(server.kill().await?)
 }
 
+pub(super) async fn wait_for_socket(socket: &Path) -> Result<()> {
+    timeout(Duration::from_secs(10), ready(socket))
+        .await
+        .map_err(|_| "Codex App Server did not start in time")?
+}
+
 async fn ready(socket: &Path) -> Result<()> {
     loop {
         // Codex can put a symlink in the freshly created private directory.
@@ -168,6 +164,37 @@ async fn ready(socket: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::{fs::symlink, net::UnixListener};
+
+    #[test]
+    fn the_assistant_workspace_is_private_and_reused() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().canonicalize()?;
+        let cwd = workspace(&home)?;
+        assert_eq!(cwd, home.join("Library/Application Support/Orbe/Assistant"));
+        assert_eq!(cwd.metadata()?.permissions().mode() & 0o777, 0o700);
+        std::fs::write(cwd.join("keep"), [])?;
+        assert_eq!(workspace(&home)?, cwd);
+        assert!(cwd.join("keep").is_file());
+        std::fs::set_permissions(&cwd, Permissions::from_mode(0o755))?;
+        assert!(workspace(&home).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn assistant_creation_never_follows_a_link_to_another_project() -> Result<()> {
+        for component in Path::new(session::ASSISTANT).ancestors().take(4) {
+            let dir = tempfile::tempdir()?;
+            let home = dir.path().canonicalize()?;
+            let other = home.join("other");
+            let link = home.join(component);
+            std::fs::create_dir(&other)?;
+            std::fs::create_dir_all(link.parent().unwrap())?;
+            symlink(&other, link)?;
+            assert!(workspace(&home).is_err());
+            assert!(other.read_dir()?.next().is_none());
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn accepts_codex_socket_links_but_not_ordinary_files() -> Result<()> {
@@ -191,17 +218,13 @@ mod tests {
     async fn a_broken_startup_reaps_the_private_server() -> Result<()> {
         use std::os::unix::process::ExitStatusExt;
         let dir = tempfile::tempdir()?;
-        let options = Options {
-            socket: dir.path().join("bad"),
-            resume: None,
-            voice: true,
-        };
-        std::fs::write(&options.socket, [])?;
+        let socket = dir.path().join("bad");
+        std::fs::write(&socket, [])?;
         let mut child = tokio::process::Command::new("/bin/sleep")
             .arg("30")
             .kill_on_drop(true)
             .spawn()?;
-        let error = supervise(&mut child, &options, dir.path(), dir.path())
+        let error = supervise(&mut child, wait_for_socket(&socket))
             .await
             .unwrap_err();
         assert!(error.to_string().contains("unexpected file"));

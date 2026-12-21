@@ -12,14 +12,20 @@ use orbe_storage::SqliteStore;
 use crate::{Options, Result};
 pub(crate) use delegation::status::{DelegationStatus, Observation, ReceiptObserver};
 
-pub(super) fn data_directory(workspace: &Path) -> Result<PathBuf> {
+pub(super) const ASSISTANT: &str = "Library/Application Support/Orbe/Assistant";
+
+pub(super) fn home() -> Result<PathBuf> {
     let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is unset")?);
     if !home.is_absolute() {
         return Err("HOME must be an absolute path".into());
     }
     // Resolve parent aliases before creating anything. The store rejects a symlink
     // at the final directory or file and requires both to be private.
-    let directory = home.canonicalize()?.join(".orbe");
+    Ok(home.canonicalize()?)
+}
+
+pub(super) fn data_directory(home: &Path, workspace: &Path) -> Result<PathBuf> {
+    let directory = home.join(".orbe");
     for parent in directory.ancestors() {
         if parent == workspace || parent.join(".git").try_exists()? {
             return Err("Orbe data must live outside the workspace and Git repositories".into());
@@ -29,6 +35,7 @@ pub(super) fn data_directory(workspace: &Path) -> Result<PathBuf> {
 }
 
 pub(super) struct Local {
+    pub(super) assistant: bool,
     store: SqliteStore,
     session: Option<Session>,
     preview: Option<delegation::Preview>,
@@ -49,8 +56,15 @@ impl Local {
             return Err("requested thread differs from this workspace's saved thread".into());
         }
         let resume = saved.or(options.resume.as_ref());
-        let (mut client, mut history) = match Client::open(&options.socket, workspace, resume).await
-        {
+        let assistant = directory
+            .parent()
+            .is_some_and(|home| workspace == home.join(ASSISTANT));
+        let opened = if assistant {
+            Client::open_assistant(&options.socket, workspace, resume).await
+        } else {
+            Client::open(&options.socket, workspace, resume).await
+        };
+        let (mut client, mut history) = match opened {
             Ok(opened) => opened,
             Err(error) if saved.is_some() => {
                 writeln!(
@@ -62,6 +76,7 @@ impl Local {
             Err(error) => return Err(error.into()),
         };
         let mut local = Self {
+            assistant,
             store,
             session,
             preview: None,

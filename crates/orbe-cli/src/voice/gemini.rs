@@ -23,9 +23,9 @@ const ASK: &str = "ask_orbe";
 const INSPECT: &str = "inspect_orbe";
 const INSTRUCTION: &str = "Speak briefly in French. You are Orbe's voice interface. \
     Use at most one tool for the user's spoken request. Ask for clarification if unclear. \
-    Use ask_orbe for new project questions or work. For progress or previous results, \
+    Use ask_orbe for new questions or work. For progress or previous results, \
     including review results, use inspect_orbe. Never repeat work to recover a missing result. \
-    Wait for the tool result before making claims about the project. \
+    Wait for the tool result before answering. \
     A request receipt only confirms acceptance. Never infer success or retry. \
     Mention the Orbe capsule only when Orbe reports a pending decision. \
     Never approve, decline, or stop work by voice. \
@@ -90,7 +90,7 @@ fn setup() -> Value {
         "tools": [{
             "type": "function",
             "name": ASK,
-            "description": "Submit a new project request, question or explicit analysis to Codex. Orbe supplies the spoken text.",
+            "description": "Submit a new request, question or explicit analysis to Codex. Orbe supplies the spoken text.",
             "parameters": {"type": "object", "properties": {}}
         }, {
             "type": "function",
