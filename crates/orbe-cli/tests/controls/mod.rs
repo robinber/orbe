@@ -52,6 +52,40 @@ fn token(output: &str) -> Result<&str> {
 }
 
 #[tokio::test]
+async fn unavailable_voice_keeps_text_and_approvals_live() -> Result<()> {
+    let mut f = Fixture::launch(&["--voice"]).await?;
+    let mut lines = diagnostics(&mut f)?;
+    f.start().await?;
+    until(&mut lines, "Voice off (").await?;
+    f.input(b"work\n").await?;
+    let request = f.receive("turn/start").await?;
+    assert_eq!(request["params"]["input"][0]["text"], "work");
+    f.reply(&request, json!({"turn":{"id":"t","status":"inProgress"}}))
+        .await?;
+    f.send(command(&f, 20, "cat first.txt")).await?;
+    until(&mut lines, "leave it unanswered").await?;
+    f.input(b"/voice on\n").await?;
+    until(&mut lines, "Voice off (").await?;
+    f.input(b"/voice off\n/detach\n").await?;
+    // Fixture::finish rejects any unexpected approval or interruption.
+    let result = f.finish().await?;
+    assert!(result.status.success());
+    assert_eq!(result.stdout, b"");
+    Ok(())
+}
+
+#[tokio::test]
+async fn voice_requires_explicit_opt_in_at_launch() -> Result<()> {
+    let mut f = Fixture::launch(&[]).await?;
+    f.start().await?;
+    f.input(b"/voice on\n/detach\n").await?;
+    let result = f.finish().await?;
+    assert!(result.status.success());
+    assert!(String::from_utf8(result.stderr)?.contains("Start Orbe with --voice"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn explicit_decisions_reply_once_to_the_named_command() -> Result<()> {
     let mut f = Fixture::launch(&[]).await?;
     let mut lines = diagnostics(&mut f)?;

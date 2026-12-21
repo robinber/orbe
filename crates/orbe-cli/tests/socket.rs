@@ -52,6 +52,8 @@ impl Fixture {
             .args(args)
             .current_dir(&cwd)
             .env("HOME", home)
+            // Invalid before any Mac or Keychain setup, including on a developer's machine.
+            .env("ORBE_VOICE_SHORTCUT", "")
             // Tests see only a deliberately installed fake, never the developer's Orca.
             .env("PATH", home.join("bin"))
             .env_remove("ORCA_CLI_COMMAND")
