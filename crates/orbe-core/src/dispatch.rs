@@ -9,6 +9,9 @@ pub trait Runtime {
     /// The verified workspace and thread for this connection.
     fn conversation(&self) -> &Conversation;
 
+    /// Whether a failed send proves that no turn started. When in doubt, return false.
+    fn refused(error: &Self::Error) -> bool;
+
     /// Send once, tagging the user message for later history lookup.
     fn start_turn(
         &mut self,
@@ -23,6 +26,12 @@ pub enum DispatchError<S, R> {
     /// The runtime was never called.
     #[error("request not sent: {0}")]
     Intent(#[source] S),
+    /// The runtime declined the request before starting a turn. The intent is closed.
+    #[error("request refused, no turn started: {0}")]
+    Refused(#[source] R),
+    /// The runtime declined the request, but the open intent could not be closed.
+    #[error("request refused, but it is still pending locally: {0}")]
+    Release(#[source] S),
     /// The send may have reached the runtime.
     #[error("send unconfirmed, reconnect to check history: {0}")]
     Send(#[source] R),
@@ -35,8 +44,9 @@ pub enum DispatchError<S, R> {
 ///
 /// # Errors
 ///
-/// Failures after the intent is committed leave it open for recovery. Never retry
-/// a send automatically, even if the caller was cancelled during the dispatch.
+/// Failures after the intent is committed leave it open for recovery, except for an
+/// explicit refusal. Never retry a send automatically, even if the caller was
+/// cancelled during the dispatch.
 pub async fn dispatch<S: Storage, R: Runtime>(
     store: &S,
     runtime: &mut R,
@@ -46,10 +56,17 @@ pub async fn dispatch<S: Storage, R: Runtime>(
         .record_intent(runtime.conversation())
         .await
         .map_err(DispatchError::Intent)?;
-    let turn = runtime
-        .start_turn(text, &request)
-        .await
-        .map_err(DispatchError::Send)?;
+    let turn = match runtime.start_turn(text, &request).await {
+        Ok(turn) => turn,
+        Err(error) if R::refused(&error) => {
+            store
+                .abandon(&session, &request)
+                .await
+                .map_err(DispatchError::Release)?;
+            return Err(DispatchError::Refused(error));
+        }
+        Err(error) => return Err(DispatchError::Send(error)),
+    };
     store
         .acknowledge(&session, &request, &turn)
         .await

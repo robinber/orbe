@@ -34,6 +34,8 @@ These checks passed on macOS with Codex CLI 0.177.4. The live approval offered o
 
 In a separate live check, a local proxy closed the socket just before delivery and just after Codex accepted the request. Before delivery, new input stayed blocked until explicit release. After acceptance, Orbe recovered the exact turn and displayed the answer once. A follow-up produced the second user message in the same thread. Neither the prompt nor the answer appeared in the SQLite database.
 
+An error reply to `turn/start` closes the request only for JSON-RPC codes -32001, -32600 and -32602. In the Codex 0.177.4 source, these errors are raised before a turn starts. Any other error, including -32603, leaves delivery uncertain. The offline suite covers both cases.
+
 ### Optional delegation
 
 The live checks used Orca 1.4.314 with a local workspace in a separate profile. A Codex thread launched outside Orca could use its CLI but had no native coordinator mailbox. Orbe therefore opens a dedicated Orca chat only after approval. Each request stays attached to the original Codex conversation.
@@ -54,6 +56,8 @@ In a separate test, the local CLI accepted a message and its output was withheld
 3. In a separate CLI voice session, request a command approval. Check the directory and the end of a long command after scrolling. Release a click outside **Allow once**. No decision should be sent. Resolve the request elsewhere or finish the turn. Its approval must disappear. With two simultaneous requests, double-click one button and check that only its own request receives a decision.
 4. When a CLI command only offers acceptance and cancellation, use **Stop turn** and check for interruption of the correct turn. Return to the app, complete a separate question, then click **×**. Check that the private server exits, its socket is cleaned up and any separately launched CLI server remains alive.
 5. Reopen the app and ask for the last answer. Confirm the main thread ID is unchanged and the CLI project still has its own saved conversation. In that project, use CLI voice with Orca available. Compare the entire assignment, host, directory and target with the CLI preview. Check **Decline** and verify no assignment was sent.
+6. Make a turn fail in the app, for example by disconnecting the network. Check that the app stays open, shows **Turn failed** and answers the next request once the network is back.
+7. Stop the private server while a request is being sent, then reopen the app. If the request is missing from history, check that the capsule shows **Delivery unconfirmed** and that speaking sends nothing. Click **Release request** and verify that the next request starts one turn in the same thread.
 
 ### Direct project work
 
@@ -94,7 +98,7 @@ Record timings and counts only. Measure key release to first useful audio separa
 
 **Verified scope.** On macOS, a disposable Git project connected to Codex CLI 0.177.4 and Orca 1.4.314 passed the conversation and delegation checks with simulated microphone input and Gemini events. The local adapter tests covered event ordering, interruption and duplicate calls. The real coordinator received one approved assignment and dispatched two tasks. A fresh client first observed a pending reply, then a shared coordinator turn. Only an explicit analysis request started another Codex turn. A later client recovered the same short answer with one delegation receipt still recorded. A separate local fixture confirmed that a replaced conversation blocks a pending follow-up even after an earlier reply.
 
-A real Gemini session refusal left the terminal usable. The local WebSocket and audio tests cover intermediate speech and idle events while Codex works. A second valid tool call before or after the result ends only that press. Malformed requests remain errors. These checks do not establish recognition quality, physical microphone behavior or end-to-end speech latency.
+A real Gemini session refusal left the terminal usable. The local WebSocket and audio tests cover intermediate speech and idle events while Codex works. A lost or late close after the reply leaves playback and voice running. A second valid tool call before or after the result ends only that press. Malformed requests remain errors. These checks do not establish recognition quality, physical microphone behavior or end-to-end speech latency.
 
 ## Limits
 

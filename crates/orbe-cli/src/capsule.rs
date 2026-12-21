@@ -11,6 +11,7 @@ use std::time::Duration;
 use objc2::rc::autoreleasepool;
 use orbe_codex::{Approval, Client};
 use orbe_core::Runtime;
+use orbe_core::storage::RequestId;
 use tokio::sync::mpsc::Sender;
 use tokio::time::{self, MissedTickBehavior};
 
@@ -32,6 +33,7 @@ pub(crate) struct State {
     voice: Cell<Voice>,
     level: Cell<f64>,
     working: Cell<bool>,
+    turn_failed: Cell<bool>,
     review: RefCell<Option<Rc<Review>>>,
     error: RefCell<Option<String>>,
 }
@@ -60,14 +62,28 @@ impl State {
         self.level.set(level.max(self.level.get() * 0.83));
     }
 
-    pub(crate) fn sync(&self, client: &Client, local: &Local) {
+    pub(crate) fn turn_failed(&self) {
+        self.turn_failed.set(true);
+    }
+
+    pub(crate) fn sync(&self, client: &Client, local: &Local, finder: bool) {
         let conversation = client.conversation();
-        self.working.set(conversation.active_turn().is_some());
+        let working = conversation.active_turn().is_some();
+        self.working.set(working);
+        if working {
+            self.turn_failed.set(false);
+        }
         let next = client.current_approval();
+        // The CLI prints the release command instead.
+        let unconfirmed = local
+            .unconfirmed_request()
+            .filter(|_| finder && !working)
+            .map(RequestId::as_str);
         let mut current = self.review.borrow_mut();
-        if current.as_ref().map(|r| &r.id) != next.map(|r| &r.id) {
+        if current.as_ref().map(|r| r.id.as_str()) != next.map(|r| r.id.as_str()).or(unconfirmed) {
             *current = next
                 .and_then(|r| Review::new(r, conversation.workspace(), local))
+                .or_else(|| unconfirmed.map(Review::unconfirmed))
                 .map(Rc::new);
         }
     }
@@ -95,11 +111,22 @@ impl State {
             _ if self.review.borrow().is_some() => "Review",
             _ if self.working.get() => "Working",
             Voice::Starting => "Starting",
+            Voice::Ready if self.turn_failed.get() => "Turn failed",
             Voice::Ready => "Ready",
             Voice::Thinking => "Thinking",
             Voice::Off => "Voice off",
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Codex accepts an explicit refusal.
+    Decision,
+    /// The only refusal is to stop the turn.
+    StopOnly,
+    /// A send without a receipt. There is nothing to refuse.
+    Unconfirmed,
 }
 
 #[derive(Clone)]
@@ -108,7 +135,7 @@ struct Review {
     title: &'static str,
     details: String,
     accept: Option<&'static str>,
-    decline: bool,
+    kind: Kind,
 }
 
 impl Review {
@@ -173,18 +200,38 @@ impl Review {
             title,
             details,
             accept,
-            decline,
+            kind: if decline {
+                Kind::Decision
+            } else {
+                Kind::StopOnly
+            },
         })
     }
 
+    fn unconfirmed(id: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            title: "Delivery unconfirmed",
+            details: "Orbe could not confirm that Codex received your last request. \
+                It does not appear in the conversation history.\n\n\
+                New requests are paused. Release this one to continue. Orbe will not send it \
+                again. Releasing it does not cancel work that may have started."
+                .into(),
+            accept: Some("Release request"),
+            kind: Kind::Unconfirmed,
+        }
+    }
+
     fn action(&self, allow: bool) -> Option<String> {
-        let verb = if allow {
+        if allow {
             self.accept?;
-            "/approve"
-        } else if self.decline {
-            "/decline"
-        } else {
-            "/interrupt"
+        }
+        let verb = match (self.kind, allow) {
+            (Kind::Unconfirmed, true) => "/abandon",
+            (Kind::Unconfirmed, false) => return None,
+            (_, true) => "/approve",
+            (Kind::Decision, false) => "/decline",
+            (Kind::StopOnly, false) => "/interrupt",
         };
         Some(format!("{verb} {}", self.id))
     }

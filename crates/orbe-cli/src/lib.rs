@@ -71,7 +71,22 @@ fn display(text: &str) -> io::Result<()> {
     output.flush()
 }
 
-async fn restore(history: Option<History>, local: &mut Local) -> Result<Option<String>> {
+// The CLI reports a failed turn through its exit status. Finder has no terminal
+// to restart from, so the capsule shows the failure and the conversation stays open.
+fn turn_failed(finder: bool, port: &voice::Port) -> Result<()> {
+    if !finder {
+        return Err("Codex turn failed".into());
+    }
+    port.turn_failed();
+    Ok(())
+}
+
+async fn restore(
+    history: Option<History>,
+    local: &mut Local,
+    finder: bool,
+    port: &voice::Port,
+) -> Result<Option<String>> {
     // The final message may already be in history while the turn is still active.
     let mut fallback = None;
     if let Some(history) = history {
@@ -90,7 +105,7 @@ async fn restore(history: Option<History>, local: &mut Local) -> Result<Option<S
             }
             let recovered = local.displayed(&history.id).await?;
             if recovered && history.status == Status::Failed {
-                return Err("Codex turn failed".into());
+                turn_failed(finder, port)?;
             }
         }
     }
@@ -105,8 +120,8 @@ async fn interact(
     voice: watch::Sender<bool>,
     port: &voice::Port,
 ) -> Result<()> {
-    let (mut local, mut client, history) =
-        Local::connect(options, cwd, directory, lines.finder()).await?;
+    let finder = lines.finder();
+    let (mut local, mut client, history) = Local::connect(options, cwd, directory, finder).await?;
     writeln!(
         io::stderr(),
         "Codex in {}\nthread {}",
@@ -116,7 +131,7 @@ async fn interact(
     if local.assistant_home.is_none() {
         local.refresh_delegation().await?;
     }
-    let mut fallback = restore(history, &mut local).await?;
+    let mut fallback = restore(history, &mut local, finder, port).await?;
     if options.voice {
         voice.send_replace(true);
     }
@@ -127,7 +142,7 @@ async fn interact(
     {
         #[cfg(target_os = "macos")]
         if options.voice {
-            port.capsule.sync(&client, &local);
+            port.capsule.sync(&client, &local, finder);
         }
         tokio::select! {
             // Apply queued resolutions and terminal events before a typed decision.
@@ -172,13 +187,13 @@ async fn interact(
                     local.displayed(&id).await?;
                     delivery.finished(&mut client, &local, &id, status).await?;
                     if status == Status::Failed {
-                        return Err("Codex turn failed".into());
+                        turn_failed(finder, port)?;
                     }
                 }
             },
             line = lines.recv(), if !eof => {
                 let Some(line) = line else { eof = true; continue };
-                if !lines.finder() {
+                if !finder {
                     delivery.typed(port, &line);
                 }
                 if voice::toggle(&line, options.voice, &voice)? {
@@ -186,7 +201,8 @@ async fn interact(
                 }
                 match controls::handle(&mut client, &mut local, &line).await? {
                     controls::Outcome::Continue => {}
-                    controls::Outcome::Detach => break,
+                    controls::Outcome::Released if finder => {}
+                    controls::Outcome::Released | controls::Outcome::Detach => break,
                     controls::Outcome::StopRejected(id) => {
                         writeln!(io::stderr(), "Codex rejected the stop request for {id}. Review the decision again.")?;
                         #[cfg(target_os = "macos")]

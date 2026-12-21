@@ -33,6 +33,14 @@ enum Duplicate {
     Replied,
 }
 
+#[derive(Clone, Copy, Default)]
+enum Close {
+    #[default]
+    Confirmed,
+    Lost,
+    Stalled,
+}
+
 #[derive(Default)]
 struct Script {
     events: VecDeque<Incoming>,
@@ -40,6 +48,7 @@ struct Script {
     sent: Vec<Outgoing>,
     stall: bool,
     duplicate: Option<Duplicate>,
+    close: Close,
 }
 
 impl Provider for &mut Script {
@@ -51,8 +60,14 @@ impl Provider for &mut Script {
         if matches!(message, Outgoing::Reply { .. }) {
             self.events.extend(self.reply.drain(..));
         }
+        let finish = matches!(message, Outgoing::Finish);
         self.sent.push(message);
-        if self.stall { pending().await } else { Ok(()) }
+        match self.close {
+            Close::Lost if finish => Err("closed early".into()),
+            Close::Stalled if finish => pending().await,
+            _ if self.stall => pending().await,
+            _ => Ok(()),
+        }
     }
 
     async fn next(&mut self) -> Result<Incoming> {
@@ -422,4 +437,37 @@ async fn overflow_discards_the_utterance_instead_of_truncating_it() {
     )
     .await;
     assert!(result.unwrap_err().to_string().contains("overflow"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_close_keeps_the_whole_answer_and_the_next_press() -> Result<()> {
+    for close in [Close::Lost, Close::Stalled] {
+        let port = Port::default();
+        let request = port.ready();
+        let mut script = Script {
+            events: [call(), transcript()].into(),
+            reply: vec![
+                Incoming::Samples(vec![1, 2]),
+                Incoming::Samples(vec![3]),
+                Incoming::Idle,
+            ],
+            close,
+            ..Script::default()
+        };
+        let terminal = async {
+            request.await?.reply.send("answer".into())?;
+            Result::Ok(())
+        };
+        let mut timer = time::interval(POLL);
+        let mut audio = microphone();
+        // An error here would close the audio devices and turn voice off.
+        let (restart, ()) = tokio::try_join!(
+            press(&mut audio, &mut timer, ready(Ok(&mut script)), &port),
+            terminal
+        )?;
+        assert!(!restart);
+        assert_eq!(audio.played, [1, 2, 3]);
+        assert!(matches!(script.sent.last(), Some(Outgoing::Finish)));
+    }
+    Ok(())
 }

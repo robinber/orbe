@@ -68,7 +68,7 @@ pub(super) async fn read(
     };
     let history = match client.history().await {
         Ok(history) => history,
-        Err(Error::Rejected(_) | Error::IncompleteHistory | Error::AmbiguousHistory) => {
+        Err(Error::Rejected(..) | Error::IncompleteHistory | Error::AmbiguousHistory) => {
             return Ok(MISSING.into());
         }
         Err(error) => return Err(error.into()),

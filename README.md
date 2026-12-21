@@ -27,6 +27,8 @@ scripts/build-app.sh
 3. When the capsule expands, check the directory and reason for a change. **Allow for this turn** grants write access to that folder until the current turn ends. An Orca assignment instead offers **Allow once** for the displayed message. Use **Decline** to refuse. Each click applies only to the displayed request.
 4. Click **×** to quit. An unanswered request gets no decision. Quitting stops the app’s private server and can interrupt unfinished Codex work. After your first request, reopen the app and ask for the last answer.
 
+If Codex refuses a request or a turn fails, the app stays open and the next request can be sent. The capsule shows **Turn failed** after a failed turn. If it shows **Delivery unconfirmed**, see [Local data and recovery](#local-data-and-recovery).
+
 The main conversation uses `~/Library/Application Support/Orbe/Assistant` as its private working directory. Orbe creates it automatically and rejects symbolic links under your home along that path. Codex starts in a read-only sandbox with network access disabled. Opening the app leaves existing project conversations intact and does not start Orca.
 
 ## Start a conversation
@@ -55,7 +57,7 @@ Try asking “Which change introduced this regression?” Review any command pro
 
 To attach to an existing Codex thread, pass `--resume THREAD_ID`. Orbe checks the canonical working directory, thread ID and effective permissions. It refuses to replace a different saved thread.
 
-Replies go to stdout. Status, diagnostics and permission prompts go to stderr. End of input waits for the current turn to finish or request a decision. Normal detach exits with status 0. Argument, connection and turn failures exit with status 1.
+Replies go to stdout. Status, diagnostics and permission prompts go to stderr. End of input waits for the current turn to finish or request a decision. Normal detach exits with status 0. Argument and connection failures, refused requests and failed turns exit with status 1.
 
 ## Try voice on macOS
 
@@ -132,9 +134,9 @@ Orca agents use their own permissions. The Codex sandbox for the main thread doe
 
 Orbe uses SQLx with SQLite at `$HOME/.orbe/orbe.sqlite3`. Keep that directory private and outside your workspace and any Git repository. Orbe stores workspace and project paths, Orca worktree instance IDs, session and request IDs, the last displayed turn, delegation references, states and timestamps. It keeps prompts, replies, terminal output and credentials out of this database. Codex and Orca keep their own histories.
 
-Orbe records an intent before sending and saves the receipt afterwards. A disconnect between these steps leaves the result uncertain. Reopen the app or reconnect the CLI from the same directory. Orbe looks for the exact turn or a unique matching client message ID. If the ID appears late, Orbe checks again at the end of the turn. It never automatically resends uncertain work.
+Orbe records an intent before sending and saves the receipt afterwards. A disconnect between these steps leaves the result uncertain. Reopen the app or reconnect the CLI from the same directory. Orbe looks for the exact turn or a unique matching client message ID. If the ID appears late, Orbe checks again at the end of the turn. It never automatically resends uncertain work. If Codex explicitly refuses a request before starting a turn, Orbe closes it and the next one can be sent.
 
-If the thread or server is inaccessible, check the socket and Codex account and try reconnecting. Orbe preserves the binding. If history has no matching receipt, new messages stay blocked. Check the original thread before using the exact `/abandon` command shown by Orbe. Sending the same request again could duplicate work.
+If the thread or server is inaccessible, check the socket and Codex account and try reconnecting. Orbe preserves the binding. If history has no matching receipt, new messages stay blocked. Check the original thread before using the exact `/abandon` command shown by the CLI, or click **Release request** in the app. The app then accepts new requests without restarting. Sending the same request again could duplicate work.
 
 ## Roadmap
 

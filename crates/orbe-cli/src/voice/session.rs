@@ -174,7 +174,15 @@ async fn exchange<P: Provider>(
         }
         return Err(error);
     }
-    timeout(Duration::from_secs(2), provider.send(Outgoing::Finish)).await?
+    // Nothing more to receive. A failed close must not cut off playback or stop voice.
+    let close = timeout(Duration::from_secs(2), provider.send(Outgoing::Finish)).await;
+    if !matches!(close, Ok(Ok(()))) {
+        writeln!(
+            io::stderr(),
+            "Gemini did not confirm the end of this reply."
+        )?;
+    }
+    Ok(())
 }
 
 const AMBIGUOUS: &str = "ambiguous voice request, please repeat";

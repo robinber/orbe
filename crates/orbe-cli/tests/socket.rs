@@ -612,3 +612,47 @@ async fn a_failure_while_detached_is_reported_once_and_exits_with_failure() -> R
     assert_eq!(output.stdout, b"");
     Ok(())
 }
+
+#[tokio::test]
+async fn a_refused_request_never_blocks_the_next_launch_but_an_unclear_one_does() -> Result<()> {
+    for (code, refused) in [(-32600, true), (-32603, false)] {
+        let home = tempfile::tempdir()?;
+        let mut f = Fixture::in_home(Some(home.path()), &[]).await?;
+        f.start().await?;
+        f.input(b"first request\n").await?;
+        let request = f.receive("turn/start").await?;
+        f.send(json!({"id":request["id"],"error":{"code":code,"message":"private details"}}))
+            .await?;
+        let output = f.finish().await?;
+        assert_eq!(output.status.code(), Some(1));
+        let diagnostics = String::from_utf8(output.stderr)?;
+        assert_eq!(diagnostics.contains("No turn started"), refused);
+        assert_eq!(diagnostics.contains("send unconfirmed"), !refused);
+        assert!(!diagnostics.contains("private details"));
+
+        let empty = json!([]);
+        let mut f = Fixture::in_home(Some(home.path()), &[]).await?;
+        f.history(&empty).await?;
+        if refused {
+            f.input(b"second request\n/detach\n").await?;
+            let next = f.receive("turn/start").await?;
+            assert_eq!(next["params"]["input"][0]["text"], "second request");
+            assert_ne!(
+                next["params"]["clientUserMessageId"],
+                request["params"]["clientUserMessageId"]
+            );
+            f.reply(&next, json!({"turn":{"id":"t","status":"inProgress"}}))
+                .await?;
+        } else {
+            f.lookup(&empty).await?;
+            f.input(b"do not send\n/detach\n").await?;
+        }
+        let output = f.finish().await?;
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stderr)?.contains("/abandon"),
+            !refused
+        );
+    }
+    Ok(())
+}

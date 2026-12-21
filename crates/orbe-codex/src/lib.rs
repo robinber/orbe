@@ -39,9 +39,9 @@ pub enum Error {
     /// The response could not be validated.
     #[error("unexpected Codex response")]
     Protocol,
-    /// The server rejected a method.
+    /// The server rejected a method, with its JSON-RPC error code if there was one.
     #[error("Codex rejected {0}")]
-    Rejected(&'static str),
+    Rejected(&'static str, Option<i64>),
     /// The server flooded the client while a reply was outstanding.
     #[error("too many pending Codex notifications")]
     Overflow,
@@ -463,6 +463,15 @@ impl Runtime for Client {
 
     fn conversation(&self) -> &Conversation {
         &self.conversation
+    }
+
+    fn refused(error: &Error) -> bool {
+        // Codex raises these for a full queue, an invalid request or bad parameters,
+        // before starting a turn. An internal error (-32603) can also mean a lost reply.
+        matches!(
+            error,
+            Error::Rejected("turn/start", Some(-32001 | -32600 | -32602))
+        )
     }
 
     async fn start_turn(&mut self, text: &str, request: &RequestId) -> Result<TurnId, Error> {
