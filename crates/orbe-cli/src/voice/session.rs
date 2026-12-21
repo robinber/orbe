@@ -17,10 +17,10 @@ const ANSWER_LIMIT: Duration = Duration::from_secs(120);
 const INPUT_BLOCKS: usize = 500;
 
 pub(super) trait Audio: Sized {
-    fn open(project: &str, shortcut: &str) -> Result<Self>;
     fn poll(&mut self) -> Result<Option<Input>>;
     fn play(&mut self, pcm: &[i16]) -> Result<()>;
     fn flush(&mut self);
+    fn finished(&mut self);
 }
 
 pub(super) enum Input {
@@ -71,6 +71,7 @@ pub(super) async fn listen<P: Provider>(mut audio: impl Audio, port: &Port) -> R
             Some(Input::Press) => {
                 audio.flush();
                 while press(&mut audio, &mut timer, P::connect(), port).await? {}
+                audio.finished();
             }
             Some(Input::Cancel) => audio.flush(),
             _ => {}
@@ -189,7 +190,7 @@ async fn respond(
     let mut replies = port.submit(intent, transcript.ok_or(AMBIGUOUS)?);
     let result = wait(provider, &mut replies, speaker)
         .await?
-        .unwrap_or_else(|| "The terminal is busy. Nothing sent. Please repeat.".into());
+        .unwrap_or_else(|| "Orbe is busy. Nothing sent. Please repeat.".into());
     provider
         .send(Outgoing::Reply { id, intent, result })
         .await?;

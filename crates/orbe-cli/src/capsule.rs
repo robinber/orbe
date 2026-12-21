@@ -1,0 +1,202 @@
+//! Main-thread display state. Only the native panel can submit a click.
+
+mod panel;
+pub(crate) use panel::application;
+
+use std::cell::{Cell, RefCell};
+use std::path::Path;
+use std::rc::Rc;
+use std::time::Duration;
+
+use objc2::rc::autoreleasepool;
+use orbe_codex::{Approval, Client};
+use orbe_core::Runtime;
+use tokio::sync::mpsc::Sender;
+use tokio::time::{self, MissedTickBehavior};
+
+use crate::{Local, Result};
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Voice {
+    #[default]
+    Starting,
+    Ready,
+    Listening,
+    Thinking,
+    Speaking,
+    Off,
+}
+
+#[derive(Default)]
+pub(crate) struct State {
+    voice: Cell<Voice>,
+    level: Cell<f64>,
+    working: Cell<bool>,
+    review: RefCell<Option<Rc<Review>>>,
+    error: RefCell<Option<String>>,
+}
+
+impl State {
+    pub(crate) fn set_voice(&self, voice: Voice) {
+        if self.voice.replace(voice) != voice || voice == Voice::Off {
+            self.level.set(0.0);
+            self.error.replace(None);
+        }
+    }
+
+    pub(crate) fn failed(&self, message: String) {
+        self.set_voice(Voice::Off);
+        self.error.replace(Some(message));
+    }
+
+    pub(crate) fn meter(&self, pcm: &[i16]) {
+        // Use the already converted mono block. Never touch the audio callback.
+        let peak = pcm
+            .iter()
+            .map(|sample| sample.unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        let level = (f64::from(peak) / 8192.0).min(1.0).sqrt();
+        self.level.set(level.max(self.level.get() * 0.83));
+    }
+
+    pub(crate) fn sync(&self, client: &Client, local: &Local) {
+        let conversation = client.conversation();
+        self.working.set(conversation.active_turn().is_some());
+        let next = client.current_approval();
+        let mut current = self.review.borrow_mut();
+        if current.as_ref().map(|r| &r.id) != next.map(|r| &r.id) {
+            *current = next
+                .and_then(|r| Review::new(r, conversation.workspace(), local))
+                .map(Rc::new);
+        }
+    }
+
+    pub(crate) fn stop_rejected(&self, id: &str) {
+        let mut current = self.review.borrow_mut();
+        if let Some(review) = current.as_mut().filter(|r| r.id == id) {
+            // Replace the panel's snapshot only on an explicit rejection.
+            Rc::make_mut(review).title = "Stop rejected. Review this command again.";
+        }
+    }
+
+    fn needs_refresh(&self, displayed: Option<&Rc<Review>>, error: Option<&str>) -> bool {
+        match (displayed, self.review.borrow().as_ref()) {
+            (Some(old), Some(current)) => !Rc::ptr_eq(old, current),
+            (None, None) => self.error.borrow().as_deref() != error,
+            _ => true,
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        match self.voice.get() {
+            Voice::Listening => "Listening",
+            Voice::Speaking => "Speaking",
+            _ if self.review.borrow().is_some() => "Review",
+            _ if self.working.get() => "Working",
+            Voice::Starting => "Starting",
+            Voice::Ready => "Ready",
+            Voice::Thinking => "Thinking",
+            Voice::Off => "Voice off",
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Review {
+    id: String,
+    title: &'static str,
+    details: String,
+    accept: bool,
+    decline: bool,
+}
+
+impl Review {
+    fn new(request: &Approval, workspace: &Path, local: &Local) -> Option<Self> {
+        let workspace = workspace.to_string_lossy();
+        let workspace = workspace.escape_debug();
+        let (title, details, accept, decline) = if let Some(call) = &request.orca {
+            let destination = local.destination(request, call)?;
+            // Distinguish invisible characters from their literal escape sequences.
+            // Only the preview is escaped. Orca receives the original assignment.
+            let mut assignment = String::new();
+            for ch in call.assignment.chars() {
+                match ch {
+                    '\n' | '\'' | '"' => assignment.push(ch),
+                    _ => assignment.extend(ch.escape_debug()),
+                }
+            }
+            (
+                "Orca assignment",
+                format!(
+                    "{destination}\nDirectory \"{workspace}\"\nOrca agents use their own permissions.\n\nAssignment\n{assignment}"
+                ),
+                true,
+                true,
+            )
+        } else {
+            let command = request.command.as_deref().map_or_else(
+                || "No verifiable command provided.".into(),
+                |text| format!("{text:?}"),
+            );
+            let directory = request.cwd.as_ref().map_or_else(
+                || format!("Not provided. Project \"{workspace}\""),
+                |path| format!("\"{}\"", path.to_string_lossy().escape_debug()),
+            );
+            let warning = if request.can_accept {
+                "This command may run outside the read-only sandbox."
+            } else {
+                "One-time approval is unavailable for this request."
+            };
+            (
+                "Codex command",
+                format!("Directory {directory}\n{warning}\n\nCommand\n{command}"),
+                request.can_accept,
+                request.can_decline,
+            )
+        };
+        Some(Self {
+            id: request.id.clone(),
+            title,
+            details,
+            accept,
+            decline,
+        })
+    }
+
+    fn action(&self, allow: bool) -> Option<String> {
+        let verb = if allow {
+            if !self.accept {
+                return None;
+            }
+            "/approve"
+        } else if self.decline {
+            "/decline"
+        } else {
+            "/interrupt"
+        };
+        Some(format!("{verb} {}", self.id))
+    }
+}
+
+pub(super) async fn run(project: &Path, state: &State, actions: Sender<String>) -> Result<()> {
+    let name = project
+        .file_name()
+        .unwrap_or(project.as_os_str())
+        .to_string_lossy();
+    let mut panel = autoreleasepool(|_| panel::Panel::open(&name))?;
+    let mut timer = time::interval(Duration::from_millis(16));
+    timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        timer.tick().await;
+        if let Some(action) = autoreleasepool(|_| panel.pump(state))? {
+            if action == "/detach" {
+                return Ok(());
+            }
+            actions.send(action).await?;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

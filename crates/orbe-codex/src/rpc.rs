@@ -184,6 +184,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_resolution_on_the_socket_preempts_a_command_click() -> Result<(), Error> {
+        use futures_util::{FutureExt, SinkExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let (mut client, peer) = fixture().await?;
+        let mut server = WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
+        client.rpc.pending.push_back(request(7));
+        assert!(matches!(client.next_event().await?, Event::ApprovalPending));
+        let id = client.approvals().first().unwrap().id.clone();
+        assert!(client.next_event().now_or_never().is_none());
+        // The socket has received the resolution, but the reactor has yet
+        // to report readiness when the user releases the button.
+        let resolved = json!({"method":"serverRequest/resolved",
+            "params":{"threadId":"thread","requestId":7}});
+        server.send(Message::text(resolved.to_string())).await?;
+        assert!(matches!(
+            client.decide(&id, Decision::AcceptOnce).await,
+            Err(Error::StaleApproval)
+        ));
+        assert!(matches!(
+            client.next_event().await?,
+            Event::ApprovalResolved
+        ));
+        assert!(matches!(
+            server.into_inner().into_std()?.read(&mut [0]),
+            Err(error) if error.kind() == ErrorKind::WouldBlock
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn stale_controls_and_queued_resolutions_cannot_send() -> Result<(), Error> {
         let (mut client, peer) = fixture().await?;
         let turn = TurnId::new("turn")?;

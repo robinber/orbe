@@ -1,38 +1,44 @@
 use super::*;
-use crate::{Options, interact};
+use crate::{Options, input::Lines, interact};
 use futures_util::{SinkExt, StreamExt};
 use orbe_core::delegation::{CallId, DelegationStore, Target};
 use orbe_core::storage::Storage;
 use orbe_core::{Conversation, ThreadId};
 use orbe_storage::SqliteStore;
 use serde_json::{Value, json};
+use std::path::Path;
 use std::time::Duration;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::time::timeout;
 use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
 
-struct Server(WebSocketStream<UnixStream>);
+pub(crate) struct Server(WebSocketStream<UnixStream>);
 
 impl Server {
-    async fn receive(&mut self, method: &str) -> Result<Value> {
+    pub(crate) async fn frame(&mut self) -> Result<Value> {
         let message = self.0.next().await.ok_or("socket closed")??;
         let frame: Value = serde_json::from_str(message.to_text()?)?;
+        Ok(frame)
+    }
+
+    async fn receive(&mut self, method: &str) -> Result<Value> {
+        let frame = self.frame().await?;
         assert_eq!(frame["method"], method);
         Ok(frame)
     }
 
-    async fn send(&mut self, message: Value) -> Result<()> {
+    pub(crate) async fn send(&mut self, message: Value) -> Result<()> {
         self.0.send(Message::text(message.to_string())).await?;
         Ok(())
     }
 
-    async fn reply(&mut self, method: &str, result: Value) -> Result<()> {
+    pub(crate) async fn reply(&mut self, method: &str, result: Value) -> Result<()> {
         let request = self.receive(method).await?;
         self.send(json!({"id":request["id"], "result":result}))
             .await
     }
 
-    async fn open(listener: &UnixListener, cwd: &Path, resume: bool) -> Result<Self> {
+    pub(crate) async fn open(listener: &UnixListener, cwd: &Path, resume: bool) -> Result<Self> {
         let mut server = Self(accept_async(listener.accept().await?.0).await?);
         server.reply("initialize", json!({})).await?;
         server.receive("initialized").await?;
@@ -163,7 +169,14 @@ async fn a_lost_assignment_receipt_survives_restart_without_hiding_a_later_answe
     };
     timeout(Duration::from_secs(5), async {
         tokio::try_join!(
-            interact(&options, &cwd, &directory, lines, switch, &port),
+            interact(
+                &options,
+                &cwd,
+                &directory,
+                Lines::new(Some(lines)).0,
+                switch,
+                &port
+            ),
             verify
         )
     })
@@ -227,7 +240,9 @@ async fn one_durable_turn_and_read_only_replay_after_restart() -> Result<()> {
                 input.send("/voice on".into()).await?;
                 enabled.changed().await?;
                 let rejected = inspect(&port, Intent::Ask, "/approve fake").await?;
-                assert!(rejected.contains("terminal"));
+                assert!(
+                    rejected.contains("Voice cannot run controls") && !rejected.contains("capsule")
+                );
                 let mut replies = port.submit(Intent::Ask, "Le test passe ?".into());
                 let start = server.receive("turn/start").await?;
                 assert_eq!(start["params"]["threadId"], "session");
@@ -261,7 +276,7 @@ async fn one_durable_turn_and_read_only_replay_after_restart() -> Result<()> {
             Result::Ok(())
         };
         timeout(Duration::from_secs(5), async {
-            tokio::try_join!(biased; interact(&options, &cwd, &directory, lines, switch, &port), verify)
+            tokio::try_join!(biased; interact(&options, &cwd, &directory, Lines::new(Some(lines)).0, switch, &port), verify)
         }).await??;
     }
     Ok(())
@@ -298,7 +313,9 @@ async fn voice_never_approves_steers_or_queues_another_task() -> Result<()> {
                 "availableDecisions":["accept","decline","cancel"]}}),
             )
             .await?;
-        assert_eq!(replies.recv().await.as_deref(), Some(APPROVAL));
+        let notice = replies.recv().await.ok_or("no approval notice")?;
+        assert_eq!(notice, APPROVAL);
+        assert!(notice.contains("capsule") && !notice.contains("private command"));
         assert_eq!(replies.recv().await, None);
         assert_eq!(
             inspect(&port, Intent::Status, "Quel état ?").await?,
@@ -314,7 +331,7 @@ async fn voice_never_approves_steers_or_queues_another_task() -> Result<()> {
             "/abandon 9",
         ] {
             let reply = inspect(&port, Intent::Ask, text).await?;
-            assert!(reply.contains("terminal"));
+            assert!(reply.contains("capsule"));
         }
         let busy = inspect(&port, Intent::Ask, "Oui, fais un autre test").await?;
         assert!(busy.starts_with(APPROVAL));
@@ -324,7 +341,14 @@ async fn voice_never_approves_steers_or_queues_another_task() -> Result<()> {
     };
     timeout(Duration::from_secs(5), async {
         tokio::try_join!(
-            interact(&options, &cwd, &directory, lines, switch, &port),
+            interact(
+                &options,
+                &cwd,
+                &directory,
+                Lines::new(Some(lines)).0,
+                switch,
+                &port
+            ),
             verify
         )
     })

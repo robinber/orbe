@@ -2,18 +2,36 @@
 
 Orbe is a local agent for macOS. Ask a question in a project directory, leave while work continues and reopen the same conversation later. Codex App Server provides reasoning and local tools. Orbe remembers the thread, asks for your approval and tracks assignments sent to Orca.
 
-Type in the terminal or [speak French](#try-voice-on-macos) using Gemini Live. Both use the same Codex thread. Text works without Orca or a Google account.
+Open [Orbe.app](#open-a-project-from-finder) and speak French using Gemini Live, or type in the terminal. Both use the same Codex thread. Text works without Orca or a Google account.
 
 ```text
 Terminal ─────────┐
+macOS capsule ────┤
 Gemini Live ──────┴─ Orbe → Codex App Server → Terminal and tools
 (optional)            ├── Local session references in SQLite
                       └── Orca CLI → Coordinator chat (optional)
 ```
 
+## Open a project from Finder
+
+Use Rust 1.100 or newer to build Orbe. You need an authenticated Codex CLI and, for voice, a [Gemini API key in Keychain](#try-voice-on-macos). Read the voice data notice before enabling it.
+
+Build the locally signed app once from the repository root.
+
+```sh
+scripts/build-app.sh
+```
+
+1. Double-click `target/release/Orbe.app` in Finder. You can also move the app to Applications. Select a project folder and click **Open Orbe**. Orbe starts its own Codex App Server and opens the saved conversation for that folder. The app looks for command-line tools in `/opt/homebrew/bin`, `/usr/local/bin` and the standard macOS system directories.
+2. Allow microphone access if prompted, then click **Retry voice**. When the capsule shows **Ready**, hold **Control + Shift + Space** to speak, then release. The bars follow your microphone. The capsule shows when Orbe is thinking, Codex is working or speech is playing.
+3. When the capsule expands, check the directory and scroll through the entire command or Orca assignment. For Orca, check the target chat and replacement warning. Click **Allow once** or **Decline** when offered. **Stop turn** interrupts the entire Codex turn when a simple refusal is unavailable. Each click applies only to the displayed request. If another decision is pending, review it separately.
+4. Click **×** to quit. An unanswered request gets no decision. Quitting stops the app’s private server and can interrupt unfinished Codex work. A task already sent to Orca can keep running.
+
+Use the app without a terminal for voice and approvals. The CLI also offers text input, full replies, history, steering and manual recovery of uncertain sends.
+
 ## Start a conversation
 
-Use Rust 1.100 or newer and an authenticated Codex CLI. The live checks used Codex CLI 0.177.4. Orbe connects to a separate server over a private Unix socket.
+The live checks used Codex CLI 0.177.4. The CLI connects to a separate server over a private Unix socket.
 
 In one terminal, start the server and leave it running.
 
@@ -43,22 +61,22 @@ Replies go to stdout. Status, diagnostics and permission prompts go to stderr. E
 
 **Voice shares data with Google.** Orbe sends the audio captured during each press, brief status messages and short excerpts of Codex replies. Orbe does not filter the contents of these excerpts. They can include sensitive text. Each press starts a separate Gemini Live exchange and can consume API quota. Orbe requests `store: false` and keeps no separate recording or transcript. See [Google’s retention guidance](https://aistudio.google.com/docs/zdr). Codex receives submitted requests in the project conversation. On new threads, Orbe asks Codex to start replies with a short plain sentence when the requested format allows it.
 
-Use a personal [Gemini API key](https://aistudio.google.com/apikey) with access to the Generative Language API. Add it to the macOS login Keychain once. Leave `-w` last so the command prompts for the value without putting it in your shell history.
+Use a personal [Gemini API key](https://aistudio.google.com/apikey) with access to the Generative Language API. Store it once as a generic password in the macOS login Keychain, with service `orbe` and account `gemini`. The app and CLI read the same entry. For CLI setup, leave `-w` last so the command prompts for the value without putting it in your shell history.
 
 ```sh
 security add-generic-password -s orbe -a gemini -w
 "$orbe_bin" --socket "$HOME/.orbe/codex.sock" --voice
 ```
 
-If macOS asks for microphone access, grant access and type `/voice on`. Wait for **Ready** and the project name in the menu bar. Hold **Control + Shift + Space** to speak and release to end your turn. Pressing the shortcut during playback cuts off the spoken reply. To choose another shortcut, set `ORBE_VOICE_SHORTCUT` before launch, for example `Control+Shift+K`.
+If macOS asks for microphone access, grant access and click **Retry voice** or type `/voice on`. Wait for **Ready** and the project name in the menu bar. Hold **Control + Shift + Space** to speak and release to end your turn. Pressing the shortcut during playback cuts off the spoken reply. To choose another shortcut, set `ORBE_VOICE_SHORTCUT` before launch, for example `Control+Shift+K`.
 
-Try asking in French which commit introduced a regression. Orbe shows the final transcript it submits to Codex. The terminal displays the full reply. While the exchange is open, Orbe can read a short excerpt or let you know a decision is needed. After a decision or a long wait, ask for the last answer. Use text only for projects whose replies must stay out of Gemini.
+Try asking in French which commit introduced a regression. The CLI shows the submitted transcript and the full reply. The app keeps the transcript and reply out of its standard streams. While the exchange is open, Orbe can read a short excerpt or let you know a decision is needed. After a decision or a long wait, ask for the last answer. Use text only for projects whose replies must stay out of Gemini.
 
 - Ask for progress while a turn is active. Orbe will not queue or redirect another request.
-- To hear a reply again, reopen voice and ask for the last answer. Orbe checks that the latest turn matches the saved result. It sends up to 280 characters from the first nonempty line without content filtering. That line can contain several sentences. The full answer stays in the terminal.
-- Review commands and assignments in the terminal. Voice cannot approve, decline, steer, interrupt or abandon work.
+- To hear a reply again, reopen voice and ask for the last answer. Orbe checks that the latest turn matches the saved result. It sends up to 280 characters from the first nonempty line without content filtering. That line can contain several sentences. Use the CLI to read full replies.
+- Review commands and assignments in the capsule or use the CLI controls. Voice cannot approve, decline, steer, interrupt or abandon work.
 
-Use `/voice off` to stop voice while keeping the terminal open. Neither a new press nor closing voice cancels work already sent. After sleep, a device error or a connection failure, check the terminal and use `/voice on` to try again. Orbe discards unfinished audio. If access is denied, check the [API key settings](https://aistudio.google.com/docs/api-key) and your project's access to Gemini Live. If Google reports that payment is required, check the project and balance in [AI Studio Billing](https://aistudio.google.com/billing).
+Use `/voice off` to stop voice while keeping the terminal open. Neither a new press nor closing voice cancels work already sent. After sleep, a device error or a voice connection failure, check the capsule and click **Retry voice** or use `/voice on`. Orbe discards unfinished audio. If access is denied, check the [API key settings](https://aistudio.google.com/docs/api-key) and your project's access to Gemini Live. If Google reports that payment is required, check the project and balance in [AI Studio Billing](https://aistudio.google.com/billing).
 
 ## Controls
 
@@ -80,7 +98,7 @@ Orbe requests a read-only sandbox with network access disabled and user review o
 
 Use a running local Orca installation with this project already open as a workspace and `orca` on the client’s PATH. Orbe registers `orbe_orca` on new Codex threads using experimental dynamic tools. Opening a conversation never launches an Orca chat. Older or externally created threads may lack this tool.
 
-1. Ask “Have Orca run two independent read-only reviews, one on the fix and one on test coverage.” Orbe shows the proposed assignment, workspace and destination. Check them before using `/approve ID`. A single coordinator handles the combined assignment.
+1. Ask “Have Orca run two independent read-only reviews, one on the fix and one on test coverage.” Orbe shows the proposed assignment, workspace and destination. Check them before clicking **Allow once** or using `/approve ID`. A single coordinator handles the combined assignment.
 2. After Codex finishes that turn, ask “While they work, explain the original failure.” This stays in the original conversation. Closing the client leaves the delegation running.
 3. Reopen the project, type `/status` or ask Orbe for an update. A receipt confirms acceptance by the chat. The coordinator can reply before the workers finish. Its latest message may cover several requests. Orbe identifies it as untrusted and cannot independently verify individual worker outcomes.
 4. Ask “Have the coverage reviewer reproduce the missing case.” Check the existing chat ID before approving the follow-up. If Codex withdraws the request before Orbe starts the first Orca command, the last confirmed chat stays available. The same applies if the executable is missing or launch permission is denied.
@@ -106,7 +124,7 @@ V0 and V1 are implemented for one project per client on macOS. See [verification
 | Milestone | Scope | How to verify it |
 | --- | --- | --- |
 | **V0 · Text** | Connect to a local Codex App Server. Store session and request references in SQLite through SQLx. Delegate to Orca when available. | Send a task, exit Orbe, reopen it, and follow up in the same chat without resending the task. |
-| **V1 · Voice** | Ask in French through Gemini Live, hear a short reply and check delegated work in the same conversation. | Request a review, approve in the terminal, close voice and ask about that same assignment later. |
+| **V1 · Voice** | Ask in French through Gemini Live, hear a short reply and check delegated work in the same conversation. | Request a review, approve in the capsule, close voice and ask about that same assignment later. |
 | **V2 · Projects** | Switch between projects in one client. | Switch between two active reviews. Ask for clarification when “continue” could refer to either. |
 | **V3 · Routing** | Evaluate Gemini Decision 2 for choosing between existing sessions, a new task, and a clarification. | Replay ambiguous requests against known targets and measure wrong-session routing before enabling automatic selection. |
 | **V4 · Context** | Add optional screen context and notifications for decisions that need attention. | Request help with the current window, revoke access, and continue by voice alone. |

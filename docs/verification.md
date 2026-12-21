@@ -47,14 +47,22 @@ In the live fixture the coordinator received both reviews in one assignment. The
 
 In a separate test, the local CLI accepted a message and its output was withheld from Orbe. Relaunch reported uncertain delivery without sending the message again. A client with no Orca executable could still use the original Codex conversation. An approved follow-up could not start while the executable was missing. Restoring it brought back the earlier receipt. A new explicit approval sent the follow-up to the original chat.
 
+### Finder and the capsule
+
+1. Build with `scripts/build-app.sh` and open `target/release/Orbe.app` from Finder. Cancel the folder picker. Confirm no Codex server started. Reopen and select a disposable project. Check the directory, voice data notice and shortcut.
+2. Deny microphone access. Check that the capsule shows a recovery action. Grant access in System Settings, click **Retry voice** and wait for **Ready**. Hold the shortcut over another application and verify that the microphone bars react and focus stays in that application.
+3. Request an approval. Check the command and directory, including the end of a long command after scrolling. Release a click outside **Allow once**. No decision should be sent. Resolve the request elsewhere or finish the turn. Its approval must disappear. With two simultaneous requests, double-click one button and check that only its own request receives a decision.
+4. Repeat with Orca. Compare the entire assignment, host, directory and target with the CLI preview. Check **Decline** and verify no assignment was sent. When a command only offers acceptance and cancellation, use **Stop turn** and check for interruption of the correct turn.
+5. Click **×**. Check that the private server exits, its socket is cleaned up and any separately launched CLI server remains alive. Reopen the project and ask for the last answer.
+
 ### French voice
 
 Use a disposable project with the two commits from the conversation check. Read [what goes to Google](../README.md#try-voice-on-macos) before enabling voice. Keep a second terminal open for the local server. Run the following checks separately from the offline suite.
 
 1. With Orca absent, start Orbe with `--voice`. Check the project and **Ready** indicator. With Bloop running, hold the shortcut, ask in French which commit caused overbooking, then release it. Include a correction to the number of seats. Compare the transcript with what you said and the answer with Git. Check that the first syllable and project name survived.
-2. Start a follow-up during playback. The previous audio should stop immediately. During an active Codex turn, ask for progress. Expect one receipt for each new request and none for status checks. Speak an approval or an interruption and verify that no terminal decision is made.
+2. Start a follow-up during playback. The previous audio should stop immediately. During an active Codex turn, ask for progress. Expect one receipt for each new request and none for status checks. Speak an approval or an interruption and verify that no decision is made.
 3. Disable voice during a turn. Let the terminal print the answer, then re-enable voice and ask for the last answer. Repeat after detaching and restarting the client. Verify the same thread, a matching answer and no new turn.
-4. Start a separate check with a local Orca workspace. Ask for the two reviews in [Optional delegation](#optional-delegation). Verify the destination and assignment. Approve once in the terminal. Close voice after acceptance. Reopen, ask for progress and check the same receipt. A coordinator reply alone cannot establish that the workers finished.
+4. Start a separate check with a local Orca workspace. Ask for the two reviews in [Optional delegation](#optional-delegation). Verify the destination and assignment. Approve once in the capsule or terminal. Close voice after acceptance. Reopen, ask for progress and check the same receipt. A coordinator reply alone cannot establish that the workers finished.
 5. Ask for the result. If only a coordinator report exists, explicitly ask Codex to analyze it. Compare the spoken answer with the terminal. Confirm one chat, one assignment and no automatic resend. A replaced chat must stay blocked for follow-ups.
 6. Deny microphone access, disconnect the input device, interrupt the network and put the Mac to sleep in separate runs. Check that unfinished audio is discarded and that waking does not resume a recording. With Gemini unavailable, submit a text request and review any decision from the terminal.
 

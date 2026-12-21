@@ -171,6 +171,38 @@ async fn eof_and_stale_or_resolved_tokens_leave_commands_unanswered() -> Result<
 }
 
 #[tokio::test]
+async fn stop_turn_requires_the_named_approval_to_still_be_pending() -> Result<()> {
+    let mut f = Fixture::launch(&[]).await?;
+    let mut lines = diagnostics(&mut f)?;
+    begin(&mut f).await?;
+    f.send(command(&f, 20, "cat first.txt")).await?;
+    let first = until(&mut lines, "leave it unanswered").await?;
+    let stale = token(&first)?;
+    f.send(json!({"method":"serverRequest/resolved","params":{
+        "threadId":"thread-1","requestId":20
+    }}))
+    .await?;
+    f.send(command(&f, 21, "cat second.txt")).await?;
+    let second = until(&mut lines, "leave it unanswered").await?;
+    let current = token(&second)?;
+    f.input(format!("/interrupt {stale}\n").as_bytes()).await?;
+    until(&mut lines, "approval is stale").await?;
+    f.input(format!("/interrupt {current}\n").as_bytes())
+        .await?;
+    let interrupt = f.receive("turn/interrupt").await?;
+    assert_eq!(
+        interrupt["params"],
+        json!({"threadId":"thread-1","turnId":"t"})
+    );
+    f.reply(&interrupt, json!({})).await?;
+    f.send(interrupted()).await?;
+    until(&mut lines, "turn t Interrupted").await?;
+    f.input(b"/detach\n").await?;
+    assert!(f.finish().await?.status.success());
+    Ok(())
+}
+
+#[tokio::test]
 async fn unavailable_decisions_never_grant_or_cancel_permissions() -> Result<()> {
     let mut f = Fixture::launch(&[]).await?;
     let mut lines = diagnostics(&mut f)?;

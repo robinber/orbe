@@ -8,6 +8,30 @@ use crate::Result;
 
 const MAX_LINE: u64 = 64 * 1024;
 
+// Keep terminal EOF distinct from a Finder session with no stdin at all.
+pub(super) struct Lines {
+    terminal: Option<Receiver<String>>,
+    clicks: Receiver<String>,
+}
+
+impl Lines {
+    pub(super) fn new(terminal: Option<Receiver<String>>) -> (Self, mpsc::Sender<String>) {
+        let (send, clicks) = mpsc::channel(1);
+        (Self { terminal, clicks }, send)
+    }
+
+    pub(super) async fn recv(&mut self) -> Option<String> {
+        let Some(terminal) = &mut self.terminal else {
+            return self.clicks.recv().await;
+        };
+        tokio::select! {
+            biased;
+            line = terminal.recv() => line,
+            Some(line) = self.clicks.recv() => Some(line),
+        }
+    }
+}
+
 // A blocking stdin read can outlive Tokio. Wake the reader on shutdown,
 // including while it waits for the rest of a partial line.
 struct Input {
