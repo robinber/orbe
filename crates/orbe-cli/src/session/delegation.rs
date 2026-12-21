@@ -9,7 +9,7 @@ use orbe_core::storage::{Session, SessionId};
 use super::Local;
 use crate::{Result, controls, orca};
 
-mod status;
+pub(super) mod status;
 use status::Report;
 
 const FENCED: &str =

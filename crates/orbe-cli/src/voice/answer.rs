@@ -1,40 +1,103 @@
 use orbe_codex::{Client, Error, History, Status};
 use orbe_core::TurnId;
+use orbe_core::delegation::ChatStatus;
 
-use crate::Result;
+use crate::session::DelegationStatus;
+use crate::{Local, Result};
 
 const MISSING: &str = "No matching recent answer is available. Check the terminal.";
 const PRIVATE: &str = "The answer is in the terminal. No spoken excerpt is available.";
 
-pub(super) async fn read(client: &mut Client, expected: Option<&TurnId>) -> Result<String> {
+pub(super) async fn read(
+    client: &mut Client,
+    local: &Local,
+    expected: Option<&TurnId>,
+) -> Result<String> {
     let Some(id) = expected else {
         return Ok(MISSING.into());
     };
-    match client.history().await {
-        Ok(history) => Ok(select(&history, id)),
+    let history = match client.history().await {
+        Ok(history) => history,
         Err(Error::Rejected(_) | Error::IncompleteHistory | Error::AmbiguousHistory) => {
-            Ok(MISSING.into())
+            return Ok(MISSING.into());
         }
-        Err(error) => Err(error.into()),
+        Err(error) => return Err(error.into()),
+    };
+    let reply = match select(&history, id) {
+        Ok(reply) => reply,
+        Err(reason) => return Ok(reason.into()),
+    };
+    // Completing a dispatch turn says nothing about the workers. Only a
+    // later, separately requested answer can speak for Codex's analysis.
+    if let Some(state) = local.delegation_status(Some(id)).await {
+        return Ok(delegation(state));
+    }
+    Ok(reply.map_or_else(|| MISSING.into(), spoken))
+}
+
+fn select<'a>(
+    history: &'a [History],
+    expected: &TurnId,
+) -> std::result::Result<Option<&'a str>, &'static str> {
+    let Some((latest, earlier)) = history.split_last() else {
+        return Err(MISSING);
+    };
+    if latest.id != *expected || earlier.iter().any(|entry| entry.id == *expected) {
+        return Err(MISSING);
+    }
+    match latest.status {
+        Status::Completed => Ok(latest
+            .reply
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())),
+        Status::InProgress => Err("The request is still in progress."),
+        Status::Interrupted => Err("The latest request was interrupted."),
+        Status::Failed => Err("The latest request failed."),
     }
 }
 
-fn select(history: &[History], expected: &TurnId) -> String {
-    let Some((latest, earlier)) = history.split_last() else {
-        return MISSING.into();
+// Never relay coordinator text, approval details or receipt identifiers.
+pub(super) fn delegation(state: DelegationStatus) -> String {
+    let (prefix, status, report) = match state {
+        DelegationStatus::Unavailable => {
+            return "The assignment state is unavailable. Worker results are unverified.".into();
+        }
+        DelegationStatus::LastKnown(status) => (
+            "Refresh unavailable. Last known state only. ",
+            status,
+            false,
+        ),
+        DelegationStatus::Current {
+            status,
+            report_available,
+        } => ("", status, report_available),
     };
-    if latest.id != *expected || earlier.iter().any(|entry| entry.id == *expected) {
-        return MISSING.into();
+    let message = match status {
+        ChatStatus::Unconfirmed => {
+            "Assignment delivery is unconfirmed. Do not retry automatically."
+        }
+        ChatStatus::Accepted => "The coordinator accepted the assignment.",
+        ChatStatus::TimedOut => {
+            "The coordinator accepted the assignment. No reply was confirmed in time."
+        }
+        ChatStatus::Replied => "The coordinator replied.",
+        ChatStatus::Shared => "The coordinator completed a shared turn.",
+        ChatStatus::Failed => "The coordinator turn failed.",
+        ChatStatus::Interrupted => "The coordinator turn was interrupted.",
+        ChatStatus::Refused => "The coordinator request was refused.",
+        ChatStatus::Fenced => {
+            "The coordinator chat was replaced. A new assignment requires approval."
+        }
+    };
+    let mut result = format!("{prefix}{message} Worker results are unverified.");
+    if matches!(status, ChatStatus::Replied | ChatStatus::Shared) {
+        result.push_str(if report {
+            " You can ask Codex to summarize the latest coordinator report. Its link to this assignment is uncertain."
+        } else {
+            " The coordinator report is unavailable."
+        });
     }
-    match latest.status {
-        Status::Completed => match latest.reply.as_deref() {
-            Some(reply) if !reply.trim().is_empty() => spoken(reply),
-            _ => MISSING.into(),
-        },
-        Status::InProgress => "The request is still in progress.".into(),
-        Status::Interrupted => "The latest request was interrupted.".into(),
-        Status::Failed => "The latest request failed.".into(),
-    }
+    result
 }
 
 fn spoken(reply: &str) -> String {
@@ -124,34 +187,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_marked_up_commit_is_only_a_reference() -> Result<()> {
-        let id = TurnId::new("latest")?;
-        let reply = |text: &str| {
-            select(
-                &[History {
-                    id: id.clone(),
-                    status: Status::Completed,
-                    reply: Some(text.into()),
-                }],
-                &id,
-            )
-        };
+    fn only_a_current_coordinator_report_can_prompt_an_offer_to_summarize() {
+        for (status, evidence) in [
+            (ChatStatus::Unconfirmed, "unconfirmed"),
+            (ChatStatus::Accepted, "accepted"),
+            (ChatStatus::TimedOut, "No reply"),
+            (ChatStatus::Replied, "replied"),
+            (ChatStatus::Shared, "shared turn"),
+            (ChatStatus::Failed, "failed"),
+            (ChatStatus::Interrupted, "interrupted"),
+            (ChatStatus::Refused, "refused"),
+            (ChatStatus::Fenced, "replaced"),
+        ] {
+            let last = delegation(DelegationStatus::LastKnown(status));
+            assert!(last.contains("Refresh unavailable") && last.contains(evidence));
+            assert!(!last.contains("summarize"));
+            for report_available in [false, true] {
+                let current = delegation(DelegationStatus::Current {
+                    status,
+                    report_available,
+                });
+                assert!(
+                    current.contains(evidence) && current.contains("Worker results are unverified")
+                );
+                let may_offer =
+                    report_available && matches!(status, ChatStatus::Replied | ChatStatus::Shared);
+                assert_eq!(current.contains("ask Codex to summarize"), may_offer);
+                assert_eq!(
+                    current.contains("link to this assignment is uncertain"),
+                    may_offer
+                );
+            }
+        }
+        assert!(delegation(DelegationStatus::Unavailable).contains("unavailable"));
+    }
+
+    #[test]
+    fn a_marked_up_commit_is_only_a_reference() {
         let reference =
             "The answer mentions commit 5395447. Check the terminal for the conclusion.";
         for line in [
             "Le commit **`5395447`** (« Include the boundary in the capacity check ») a introduit la surréservation.\ndiff --git a/file b/file",
             "The commit `5395447` did not cause the issue.",
         ] {
-            assert_eq!(reply(line), reference);
+            assert_eq!(spoken(line), reference);
         }
         for line in [
             "The commit **abcdef1234567890** was reviewed.",
             "Le commit **1234xyz** est en cause.",
             "Details about the commit **5395447**.",
         ] {
-            assert_eq!(reply(line), PRIVATE);
+            assert_eq!(spoken(line), PRIVATE);
         }
-        Ok(())
     }
 
     #[test]
@@ -162,23 +249,25 @@ mod tests {
             status,
             reply: Some("Sensitive answer".into()),
         };
-        assert_eq!(select(&[], &id), MISSING);
+        assert_eq!(select(&[], &id), Err(MISSING));
         assert_eq!(
             select(&[entry(Status::Completed)], &TurnId::new("other")?),
-            MISSING
+            Err(MISSING)
         );
         assert_eq!(
             select(&[entry(Status::Completed), entry(Status::Completed)], &id),
-            MISSING
+            Err(MISSING)
         );
         for status in [Status::Failed, Status::Interrupted, Status::InProgress] {
-            assert!(!select(&[entry(status)], &id).contains("Sensitive"));
+            assert!(
+                select(&[entry(status)], &id).is_err_and(|reason| !reason.contains("Sensitive"))
+            );
         }
         let missing = History {
             reply: None,
             ..entry(Status::Completed)
         };
-        assert_eq!(select(&[missing], &id), MISSING);
+        assert_eq!(select(&[missing], &id), Ok(None));
         Ok(())
     }
 

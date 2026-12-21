@@ -10,6 +10,7 @@ use orbe_core::{Runtime, TurnId, dispatch};
 use orbe_storage::SqliteStore;
 
 use crate::{Options, Result};
+pub(crate) use delegation::status::{DelegationStatus, Observation, ReceiptObserver};
 
 pub(super) fn data_directory(workspace: &Path) -> Result<PathBuf> {
     let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is unset")?);

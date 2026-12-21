@@ -155,7 +155,7 @@ async fn interact(
                     display("\n")?;
                     writeln!(io::stderr(), "turn {} {status:?}", id.as_str().escape_debug())?;
                     local.displayed(&id).await?;
-                    delivery.finished(&mut client, &id, status).await?;
+                    delivery.finished(&mut client, &local, &id, status).await?;
                     if status == Status::Failed {
                         return Err("Codex turn failed".into());
                     }

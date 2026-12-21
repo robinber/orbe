@@ -12,6 +12,8 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::time::timeout;
 
+use crate::session::{Observation, ReceiptObserver};
+
 pub(crate) const HOST: &str = "local";
 const MAX_OUTPUT: u64 = 1024 * 1024;
 
@@ -33,22 +35,6 @@ pub(crate) enum Error {
     Overflow,
     #[error("could not verify the Orca response")]
     Unproven,
-}
-
-pub(crate) enum Observation {
-    TimedOut,
-    Failed,
-    Interrupted,
-    Refused,
-    Fenced,
-    // Read has no receipt association and can fail independently of wait.
-    ChatReplied {
-        latest_chat_report: Result<Option<String>, Error>,
-    },
-    // Other messages joined this turn. No individual reply can be inferred.
-    ChatShared {
-        latest_chat_report: Result<Option<String>, Error>,
-    },
 }
 
 pub(crate) struct Client {
@@ -129,12 +115,16 @@ impl Client {
         ReceiptId::new(receipt["requestId"].as_str().ok_or(Error::Unproven)?)
             .map_err(Error::InvalidId)
     }
+}
 
-    pub(crate) async fn observe(
+impl ReceiptObserver for Client {
+    type Error = Error;
+
+    async fn observe(
         &self,
         chat: &ChatId,
         request: &ReceiptId,
-    ) -> Result<Observation, Error> {
+    ) -> Result<Observation<Error>, Error> {
         let (exit, result) = self
             .run(&["wait", request.as_str(), "--timeout", "1"])
             .await?;
@@ -159,7 +149,9 @@ impl Client {
             _ => Err(Error::Unproven),
         }
     }
+}
 
+impl Client {
     async fn read(&self, chat: &ChatId) -> Result<Option<String>, Error> {
         let target = format!("orca_session_id:{}", chat.as_str());
         let (exit, result) = self.run(&["read", &target, "--limit", "20"]).await?;

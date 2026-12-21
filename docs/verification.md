@@ -14,7 +14,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --all-featur
 cargo deny --locked check
 ```
 
-Once dependencies and advisory data are cached, the tests run without credentials or live services. They use simulated conversations, temporary SQLite databases, scripted Unix sockets and a stand-in Orca executable.
+Once dependencies and advisory data are cached, the tests run without credentials or live services. They use simulated conversations, temporary SQLite databases, scripted Unix sockets and a stand-in Orca executable. On macOS, voice tests use synthetic samples, scripted audio devices and local WebSockets. The tests never need a microphone or a Gemini key.
 
 ## Live checks
 
@@ -46,6 +46,23 @@ The live checks used Orca 1.4.314 with a local workspace in a separate profile. 
 In the live fixture the coordinator received both reviews in one assignment. The initial result and follow-up came from shared turns. Orca’s task records showed that the same coverage worker supplied the follow-up assertion, `assert!(!can_book(3, 3))`. The client recovered the coordinator’s latest message. The CLI did not expose a verifiable link between the chat and an orchestration run, so Orbe stores no inferred run ID.
 
 In a separate test, the local CLI accepted a message and its output was withheld from Orbe. Relaunch reported uncertain delivery without sending the message again. A client with no Orca executable could still use the original Codex conversation. An approved follow-up could not start while the executable was missing. Restoring it brought back the earlier receipt. A new explicit approval sent the follow-up to the original chat.
+
+### French voice
+
+Use a disposable project with the two commits from the conversation check. Read [what goes to Google](../README.md#try-voice-on-macos) before enabling voice. Keep a second terminal open for the local server. Run the following checks separately from the offline suite.
+
+1. With Orca absent, start Orbe with `--voice`. Check the project and **Ready** indicator. With Bloop running, hold the shortcut, ask in French which commit caused overbooking, then release it. Include a correction to the number of seats. Compare the transcript with what you said and the answer with Git. Check that the first syllable and project name survived.
+2. Start a follow-up during playback. The previous audio should stop immediately. During an active Codex turn, ask for progress. Expect one receipt for each new request and none for status checks. Speak an approval or an interruption and verify that no terminal decision is made.
+3. Disable voice during a turn. Let the terminal print the answer, then re-enable voice and ask for the last answer. Repeat after detaching and restarting the client. Verify the same thread, a matching answer and no new turn.
+4. Start a separate check with a local Orca workspace. Ask for the two reviews in [Optional delegation](#optional-delegation). Verify the destination and assignment. Approve once in the terminal. Close voice after acceptance. Reopen, ask for progress and check the same receipt. A coordinator reply alone cannot establish that the workers finished.
+5. Ask for the result. If only a coordinator report exists, explicitly ask Codex to analyze it. Compare the spoken answer with the terminal. Confirm one chat, one assignment and no automatic resend. A replaced chat must stay blocked for follow-ups.
+6. Deny microphone access, disconnect the input device, interrupt the network and put the Mac to sleep in separate runs. Check that unfinished audio is discarded and that waking does not resume a recording. With Gemini unavailable, submit a text request and review any decision from the terminal.
+
+Record timings and counts only. Measure key release to first useful audio separately from Codex time. Compare the first connection with subsequent presses and measure how quickly new speech cuts off playback. A duplicate dispatch, a voice approval or a false completion blocks release.
+
+**Verified scope.** On macOS, a disposable Git project connected to Codex CLI 0.177.4 and Orca 1.4.314 passed the conversation and delegation checks with simulated microphone input and Gemini events. The local adapter tests covered event ordering, interruption and duplicate calls. The real coordinator received one approved assignment and dispatched two tasks. A fresh client first observed a pending reply, then a shared coordinator turn. Only an explicit analysis request started another Codex turn. A later client recovered the same short answer with one delegation receipt still recorded. A separate local fixture confirmed that a replaced conversation blocks a pending follow-up even after an earlier reply.
+
+A real Gemini session refusal left the terminal usable. These checks do not establish recognition quality, physical microphone behavior or end-to-end speech latency.
 
 ## Limits
 

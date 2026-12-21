@@ -52,6 +52,8 @@ pub enum ChatStatus {
 pub struct Delegation {
     /// The local user request that authorized a single assignment.
     pub parent: RequestId,
+    /// The acknowledged conversation turn that requested this assignment.
+    pub turn: TurnId,
     /// Original runtime tool call.
     pub call: CallId,
     /// Absent if creation of a new chat was never confirmed.
@@ -101,7 +103,8 @@ pub trait DelegationStore: Storage {
         receipt: &ReceiptId,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
-    /// Save a verified wait result without overwriting an earlier terminal state.
+    /// Save a verified wait result. Only a fence can supersede an earlier
+    /// terminal outcome, permanently revoking the chat as a follow-up target.
     fn observe_chat(
         &self,
         session: &SessionId,

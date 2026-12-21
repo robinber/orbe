@@ -2,11 +2,105 @@ use std::fmt;
 use std::io::{self, Write};
 
 use orbe_codex::Client;
-use orbe_core::delegation::{CallId, ChatId, ChatStatus, DelegationStore, ReceiptId};
+use orbe_core::TurnId;
+use orbe_core::delegation::{CallId, ChatId, ChatStatus, Delegation, DelegationStore, ReceiptId};
 
 use super::Local;
-use crate::orca::{self, Observation};
-use crate::{Result, controls};
+use crate::{Result, controls, orca};
+
+pub(crate) trait ReceiptObserver {
+    type Error: fmt::Display;
+
+    async fn observe(
+        &self,
+        chat: &ChatId,
+        receipt: &ReceiptId,
+    ) -> std::result::Result<Observation<Self::Error>, Self::Error>;
+}
+
+pub(crate) enum Observation<E> {
+    TimedOut,
+    Failed,
+    Interrupted,
+    Refused,
+    Fenced,
+    // A chat read has no receipt association and can fail independently of the wait.
+    ChatReplied {
+        latest_chat_report: std::result::Result<Option<String>, E>,
+    },
+    // Other messages joined this turn. No individual reply can be inferred.
+    ChatShared {
+        latest_chat_report: std::result::Result<Option<String>, E>,
+    },
+}
+
+// The only projection available to voice. It carries no identifiers, error text
+// or coordinator output, even when the terminal can display an excerpt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DelegationStatus {
+    Unavailable,
+    LastKnown(ChatStatus),
+    Current {
+        status: ChatStatus,
+        report_available: bool,
+    },
+}
+
+enum Snapshot {
+    Unavailable,
+    Found {
+        saved: Delegation,
+        message: std::result::Result<Option<String>, String>,
+    },
+}
+
+impl Snapshot {
+    fn status(&self) -> DelegationStatus {
+        match self {
+            Self::Unavailable => DelegationStatus::Unavailable,
+            Self::Found {
+                saved,
+                message: Err(_),
+            } => DelegationStatus::LastKnown(saved.status),
+            Self::Found {
+                saved,
+                message: Ok(message),
+            } => DelegationStatus::Current {
+                status: saved.status,
+                report_available: message.is_some(),
+            },
+        }
+    }
+
+    fn report(self) -> Report {
+        let Self::Found { saved, message } = self else {
+            return Report::failed("Orca state unavailable.");
+        };
+        let chat = saved.chat.as_ref().map_or("unknown", ChatId::as_str);
+        let receipt = saved.receipt.as_ref().map_or("unknown", ReceiptId::as_str);
+        let header = format!("Orca host {} | chat {chat} | receipt {receipt}", orca::HOST);
+        let detail = match message {
+            Err(reason) => {
+                return Report::failed(format!(
+                    "{header} | {reason} Last check — {} Worker outcome unverified.",
+                    chat_state(saved.status)
+                ));
+            }
+            Ok(Some(text)) => message_excerpt(&text),
+            Ok(None) if matches!(saved.status, ChatStatus::Replied | ChatStatus::Shared) => {
+                " Latest coordinator report unavailable.".into()
+            }
+            Ok(None) => String::new(),
+        };
+        Report {
+            success: saved.status != ChatStatus::Unconfirmed,
+            text: format!(
+                "{header} | {} Worker outcome unverified.{detail}",
+                chat_state(saved.status)
+            ),
+        }
+    }
+}
 
 fn chat_state(status: ChatStatus) -> &'static str {
     match status {
@@ -85,68 +179,229 @@ impl Local {
     }
 
     pub(super) async fn delegation_report(&self) -> Option<Report> {
+        self.inspect(None, &orca::Client::local())
+            .await
+            .map(Snapshot::report)
+    }
+
+    pub(crate) async fn delegation_status(
+        &self,
+        parent: Option<&TurnId>,
+    ) -> Option<DelegationStatus> {
+        self.inspect(parent, &orca::Client::local())
+            .await
+            .as_ref()
+            .map(Snapshot::status)
+    }
+
+    async fn inspect(
+        &self,
+        parent: Option<&TurnId>,
+        observer: &impl ReceiptObserver,
+    ) -> Option<Snapshot> {
         let session = &self.session.as_ref()?.id;
         let saved = match self.store.latest_delegation(session).await {
             Ok(saved) => saved?,
-            Err(_) => return Some(Report::failed("Orca state unavailable.")),
+            Err(_) => return Some(Snapshot::Unavailable),
         };
-        let chat = saved.chat.as_ref().map_or("unknown", ChatId::as_str);
-        let receipt = saved.receipt.as_ref().map_or("unknown", ReceiptId::as_str);
-        let header = format!("Orca host {} | chat {chat} | receipt {receipt}", orca::HOST);
-        let (Some(chat), Some(receipt)) = (&saved.chat, &saved.receipt) else {
-            return Some(Report::failed(format!(
-                "{header} | {} Worker outcome unverified.",
-                chat_state(ChatStatus::Unconfirmed)
-            )));
-        };
-        let (status, message) = match orca::Client::local().observe(chat, receipt).await {
-            Ok(Observation::TimedOut) => (ChatStatus::TimedOut, None),
-            Ok(Observation::Failed) => (ChatStatus::Failed, None),
-            Ok(Observation::Interrupted) => (ChatStatus::Interrupted, None),
-            Ok(Observation::Fenced) => (ChatStatus::Fenced, None),
-            Ok(Observation::Refused) => (ChatStatus::Refused, None),
-            Ok(Observation::ChatReplied { latest_chat_report }) => {
-                (ChatStatus::Replied, Some(latest_chat_report))
-            }
-            Ok(Observation::ChatShared { latest_chat_report }) => {
-                (ChatStatus::Shared, Some(latest_chat_report))
-            }
-            Err(error) => {
-                return Some(Report::failed(format!(
-                    "{header} | Refresh unavailable ({error}). Last check — {} Worker outcome unverified.",
-                    chat_state(saved.status)
-                )));
-            }
-        };
-        if self
-            .store
-            .observe_chat(session, chat, receipt, status)
-            .await
-            .is_err()
-        {
-            return Some(Report::failed(format!(
-                "{header} | Could not confirm the latest state. Last check — {} Worker outcome unverified.",
-                chat_state(saved.status)
-            )));
+        // An answer to a later question must not be replaced by an older assignment.
+        if parent.is_some_and(|id| id != &saved.turn) {
+            return None;
         }
-        let detail = match message {
-            Some(Ok(Some(text))) => message_excerpt(&text),
-            Some(Ok(None) | Err(_)) => " Latest coordinator report unavailable.".into(),
-            None => String::new(),
+        let (Some(chat), Some(receipt)) = (&saved.chat, &saved.receipt) else {
+            return Some(Snapshot::Found {
+                saved,
+                message: Ok(None),
+            });
         };
-        Some(Report {
-            success: true,
-            text: format!(
-                "{header} | {} Worker outcome unverified.{detail}",
-                chat_state(status)
-            ),
+        let outcome = match observer.observe(chat, receipt).await {
+            Ok(observation) => {
+                let (status, message) = observation.parts();
+                self.store
+                    .observe_chat(session, chat, receipt, status)
+                    .await
+                    .map(|()| (status, message))
+                    .map_err(|_| "Could not confirm the latest state.".to_owned())
+            }
+            Err(error) => Err(format!("Refresh unavailable ({error}).")),
+        };
+        // Another client can submit a new assignment while the wait is in flight.
+        // A valid receipt for the old assignment is no longer the latest result.
+        let Ok(Some(current)) = self.store.latest_delegation(session).await else {
+            return Some(Snapshot::Unavailable);
+        };
+        if current.call != saved.call
+            || current.receipt != saved.receipt
+            || current.chat != saved.chat
+        {
+            return Some(Snapshot::Unavailable);
+        }
+        let message = match outcome {
+            Ok((status, text)) if status == current.status => Ok(text),
+            Ok(_) => return Some(Snapshot::Unavailable),
+            Err(reason) => Err(reason),
+        };
+        Some(Snapshot::Found {
+            saved: current,
+            message,
         })
+    }
+}
+
+impl<E> Observation<E> {
+    fn parts(self) -> (ChatStatus, Option<String>) {
+        let (status, report) = match self {
+            Self::TimedOut => return (ChatStatus::TimedOut, None),
+            Self::Failed => return (ChatStatus::Failed, None),
+            Self::Interrupted => return (ChatStatus::Interrupted, None),
+            Self::Fenced => return (ChatStatus::Fenced, None),
+            Self::Refused => return (ChatStatus::Refused, None),
+            Self::ChatReplied { latest_chat_report } => (ChatStatus::Replied, latest_chat_report),
+            Self::ChatShared { latest_chat_report } => (ChatStatus::Shared, latest_chat_report),
+        };
+        // An unavailable report does not invalidate the verified receipt.
+        match report {
+            Ok(text) => (status, text),
+            Err(_) => (status, None),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use orbe_core::delegation::Target;
+    use orbe_core::storage::Storage;
+    use orbe_core::{Conversation, ThreadId};
+    use orbe_storage::SqliteStore;
+
+    enum Probe<'a> {
+        Offline,
+        Shared,
+        Fenced,
+        Superseded(&'a SqliteStore, &'a Conversation),
+    }
+
+    impl ReceiptObserver for Probe<'_> {
+        type Error = &'static str;
+
+        async fn observe(
+            &self,
+            chat: &ChatId,
+            receipt: &ReceiptId,
+        ) -> std::result::Result<Observation<Self::Error>, Self::Error> {
+            assert_eq!(chat.as_str(), "chat");
+            assert_eq!(receipt.as_str(), "receipt");
+            match self {
+                Self::Offline => Err("offline"),
+                Self::Shared => Ok(Observation::ChatShared {
+                    latest_chat_report: Ok(Some("Private, unverified claim".into())),
+                }),
+                Self::Fenced => Ok(Observation::Fenced),
+                Self::Superseded(store, conversation) => {
+                    let (session, parent) = store.record_intent(conversation).await.unwrap();
+                    let turn = TurnId::new("other").unwrap();
+                    let call = CallId::new("other-call").unwrap();
+                    store.acknowledge(&session, &parent, &turn).await.unwrap();
+                    store
+                        .begin_delegation(&session, &parent, &turn, &call, Target::New)
+                        .await
+                        .unwrap();
+                    Ok(Observation::ChatReplied {
+                        latest_chat_report: Ok(Some("Late reply".into())),
+                    })
+                }
+            }
+        }
+    }
+
+    async fn accepted(root: &tempfile::TempDir) -> Result<(Local, Conversation)> {
+        let project = Conversation::new(ThreadId::new("thread")?, root.path().canonicalize()?);
+        let store = SqliteStore::open(&root.path().join("data")).await?;
+        let (session, parent) = store.record_intent(&project).await?;
+        let turn = TurnId::new("original")?;
+        let call = CallId::new("call")?;
+        let chat = ChatId::new("chat")?;
+        store.acknowledge(&session, &parent, &turn).await?;
+        store
+            .begin_delegation(&session, &parent, &turn, &call, Target::New)
+            .await?;
+        store.record_chat(&session, &call, &chat).await?;
+        store
+            .record_receipt(&session, &call, &chat, &ReceiptId::new("receipt")?)
+            .await?;
+        store.finish_displayed(&session, &parent, &turn).await?;
+        let session = store.load(project.workspace()).await?;
+        Ok((
+            Local {
+                store,
+                session,
+                preview: None,
+            },
+            project,
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_late_reply_cannot_override_a_new_unconfirmed_assignment() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (local, project) = accepted(&root).await?;
+        let old = local
+            .inspect(None, &Probe::Superseded(&local.store, &project))
+            .await
+            .unwrap();
+        assert_eq!(old.status(), DelegationStatus::Unavailable);
+        assert!(!old.report().text.contains("Late reply"));
+        let new = local.inspect(None, &Probe::Shared).await.unwrap();
+        assert_eq!(
+            new.status(),
+            DelegationStatus::Current {
+                status: ChatStatus::Unconfirmed,
+                report_available: false
+            }
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_the_assignment_turn_uses_the_receipt_and_reports_stay_local() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (local, _) = accepted(&root).await?;
+        let later = TurnId::new("analysis")?;
+        assert!(local.inspect(Some(&later), &Probe::Shared).await.is_none());
+        let unavailable = local.inspect(None, &Probe::Offline).await.unwrap();
+        assert_eq!(
+            unavailable.status(),
+            DelegationStatus::LastKnown(ChatStatus::Accepted)
+        );
+        let shared = local
+            .inspect(local.last_displayed(), &Probe::Shared)
+            .await
+            .unwrap();
+        assert_eq!(
+            shared.status(),
+            DelegationStatus::Current {
+                status: ChatStatus::Shared,
+                report_available: true
+            }
+        );
+        assert!(shared.report().text.contains("Private, unverified claim"));
+        let fenced = local.inspect(None, &Probe::Fenced).await.unwrap();
+        assert_eq!(
+            fenced.status(),
+            DelegationStatus::Current {
+                status: ChatStatus::Fenced,
+                report_available: false
+            }
+        );
+        let stale = local.inspect(None, &Probe::Shared).await.unwrap();
+        assert_eq!(
+            stale.status(),
+            DelegationStatus::LastKnown(ChatStatus::Fenced)
+        );
+        assert!(!stale.report().text.contains("Private, unverified claim"));
+        Ok(())
+    }
 
     #[test]
     fn coordinator_text_is_labelled_escaped_and_bounded() {

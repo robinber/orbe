@@ -98,8 +98,23 @@ async fn invalidation_before_the_first_command_preserves_the_confirmed_chat() ->
 
 #[tokio::test]
 async fn a_recorded_fence_blocks_existing_and_new_follow_up_proposals() -> Result<()> {
+    verify_fence(false).await
+}
+
+#[tokio::test]
+async fn a_fence_after_a_reply_still_invalidates_a_pending_follow_up() -> Result<()> {
+    verify_fence(true).await
+}
+
+async fn verify_fence(after_reply: bool) -> Result<()> {
     let (home, mut f, mut lines) = approved_chat().await?;
     finish_turn(&mut f, &mut lines, "t").await?;
+    if after_reply {
+        fs::write(home.path().join("replied"), "own\n")?;
+        f.input(b"/status\n").await?;
+        let status = until(&mut lines, "Worker outcome unverified").await?;
+        assert!(status.contains("Coordinator replied."));
+    }
     next_turn(&mut f, "t2").await?;
     f.send(tool(41, "t2", "follow_up", "Explain coverage"))
         .await?;
@@ -119,10 +134,12 @@ async fn a_recorded_fence_blocks_existing_and_new_follow_up_proposals() -> Resul
     let preview = until(&mut lines, "leave it unanswered").await?;
     assert!(preview.contains("New Orca chat"));
     assert!(f.finish().await?.status.success());
-    assert_eq!(
-        fs::read_to_string(home.path().join("calls"))?,
+    let expected = if after_reply {
+        "launch\nsend\nwait\nread\nwait\n"
+    } else {
         "launch\nsend\nwait\n"
-    );
+    };
+    assert_eq!(fs::read_to_string(home.path().join("calls"))?, expected);
     Ok(())
 }
 

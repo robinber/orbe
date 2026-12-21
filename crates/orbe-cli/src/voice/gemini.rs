@@ -261,6 +261,12 @@ impl Gemini {
                     "error" if event["error"]["code"] == "permission_denied" => {
                         return Err("Gemini Live access denied. Check the API key and Generative Language API permissions".into());
                     }
+                    "error" if event["error"]["code"] == "payment_required" => {
+                        return Err(
+                            "Gemini Live requires payment. Check Gemini API billing in AI Studio"
+                                .into(),
+                        );
+                    }
                     "error" => return Err("Gemini Live rejected the request".into()),
                     "interaction.cancelled"
                     | "interaction.canceled"
