@@ -1,4 +1,4 @@
-//! Text interface for one Codex conversation.
+//! Interactive client for one Codex conversation.
 
 #![forbid(unsafe_code)]
 
@@ -6,29 +6,33 @@ mod controls;
 mod input;
 mod orca;
 mod session;
+mod voice;
 
 use std::env;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use orbe_codex::{Event, Status};
 use orbe_core::{Runtime, ThreadId};
 use session::Local;
-use tokio::sync::mpsc::Receiver;
+use tokio::sync::{mpsc::Receiver, watch};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "Usage: orbe --socket PATH [--resume THREAD_ID]";
+const USAGE: &str = "Usage: orbe --socket PATH [--resume THREAD_ID] [--voice]";
 
 struct Options {
     socket: PathBuf,
     resume: Option<ThreadId>,
+    voice: bool,
 }
 
 fn options() -> Result<Option<Options>> {
     let mut args = env::args_os().skip(1);
     let mut socket = None;
     let mut resume = None;
+    let mut voice = false;
     while let Some(flag) = args.next() {
         match flag.to_str() {
             Some("--help" | "-h") => return Ok(None),
@@ -39,12 +43,14 @@ fn options() -> Result<Option<Options>> {
                 let id = args.next().ok_or(USAGE)?;
                 resume = Some(ThreadId::new(id.to_str().ok_or(USAGE)?)?);
             }
+            Some("--voice") if !voice => voice = true,
             _ => return Err(USAGE.into()),
         }
     }
     Ok(Some(Options {
         socket: socket.ok_or(USAGE)?,
         resume,
+        voice,
     }))
 }
 
@@ -66,6 +72,7 @@ async fn interact(
     cwd: &Path,
     directory: &Path,
     mut lines: Receiver<String>,
+    voice: watch::Sender<bool>,
 ) -> Result<()> {
     let (mut local, mut client, history) = Local::connect(options, cwd, directory).await?;
     writeln!(
@@ -98,6 +105,9 @@ async fn interact(
         }
     }
 
+    if options.voice {
+        voice.send_replace(true);
+    }
     let mut streamed = false;
     let mut eof = false;
     while !eof || (client.conversation().active_turn().is_some() && !client.has_current_approval())
@@ -149,6 +159,9 @@ async fn interact(
             },
             line = lines.recv(), if !eof => {
                 let Some(line) = line else { eof = true; continue };
+                if voice::toggle(&line, options.voice, &voice)? {
+                    continue;
+                }
                 if controls::handle(&mut client, &mut local, &line).await?.is_break() {
                     break;
                 }
@@ -172,12 +185,17 @@ pub fn run() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    input::with_lines(|lines| {
+    let result = input::with_lines(|lines| {
+        let (switch, enabled) = watch::channel(false);
         runtime.block_on(async {
             tokio::select! {
-                result = interact(&options, &cwd, &directory, lines) => result,
+                result = interact(&options, &cwd, &directory, lines, switch) => result,
+                result = voice::run(&cwd, enabled) => result,
                 signal = tokio::signal::ctrl_c() => Ok(signal?),
             }
         })
-    })
+    });
+    // A macOS permission dialog can outlive a canceled blocking setup call.
+    runtime.shutdown_timeout(Duration::from_secs(2));
+    result
 }

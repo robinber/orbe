@@ -2,7 +2,7 @@
 
 Orbe is a local text agent for macOS. Ask a question in a project directory, leave while work continues and reopen the same conversation later. Codex App Server provides reasoning and local tools. Orbe remembers the thread, asks for your approval and tracks assignments sent to Orca.
 
-**V0 works with text.** Orca is optional. Voice input and a keyboard shortcut are on the [roadmap](#roadmap).
+Text works without Orca or a Google account. The optional [voice check](#try-voice-on-macos) exercises the microphone, shortcut and Gemini Live connection separately from project work.
 
 ```text
 Text client → Orbe → Codex App Server → Terminal and tools
@@ -37,6 +37,21 @@ Try asking “Which change introduced this regression?” Review any command pro
 To attach to an existing Codex thread, pass `--resume THREAD_ID`. Orbe checks the canonical working directory, thread ID and effective permissions. It refuses to replace a different saved thread.
 
 Replies go to stdout. Status, diagnostics and permission prompts go to stderr. End of input waits for the current turn to finish or request a decision. Normal detach exits with status 0. Argument, connection and turn failures exit with status 1.
+
+## Try voice on macOS
+
+The first voice check lets you speak French to Gemini Live and hear its reply. The only function it can call tests the connection locally. Continue to type project requests and approvals in the terminal.
+
+Orbe sends the audio captured during each press to Google. Each press starts a separate voice exchange and can consume API quota. Use a personal [Gemini API key](https://aistudio.google.com/apikey) with access to the Generative Language API. Add it to the macOS login Keychain once. Leave `-w` last so the command prompts for the value without putting it in your shell history.
+
+```sh
+security add-generic-password -s orbe -a gemini -w
+"$orbe_bin" --socket "$HOME/.orbe/codex.sock" --voice
+```
+
+If macOS asks for microphone access, grant access and type `/voice on`. Wait for **Ready** and the project name in the menu bar. Hold **Control + Shift + Space** to speak and release to end your turn. Pressing the shortcut during playback cuts off the spoken reply. To choose another shortcut, set `ORBE_VOICE_SHORTCUT` before launch, for example `Control+Shift+K`.
+
+Use `/voice off` to stop voice while keeping the terminal open. After sleep, a device error or a connection failure, check the terminal and use `/voice on` to try again. Orbe discards unfinished audio. If access is denied, check the [API key settings](https://aistudio.google.com/docs/api-key) and your project's access to Gemini Live.
 
 ## Controls
 
@@ -76,14 +91,14 @@ If the thread or server is inaccessible, check the socket and Codex account and 
 
 ## Roadmap
 
-V0 is available in this repository. V1 through V5 are planned.
+V0 is available. The [voice check](#try-voice-on-macos) is the first part of V1. V2 through V5 are planned.
 
 | Milestone | Scope | How to verify it |
 | --- | --- | --- |
 | **V0 · Text** | Connect to a local Codex App Server. Store session and request references in SQLite through SQLx. Delegate to Orca when available. | Send a task, exit Orbe, reopen it, and follow up in the same chat without resending the task. |
-| **V1 · Voice** | Add a macOS shortcut, a microphone indicator, and spoken replies through GPT-Live. | Ask for a review, close the voice session, and retrieve the result by voice later. |
+| **V1 · Voice** | Connect the macOS shortcut, microphone indicator and spoken replies through Gemini Live to the current project. | Ask for a review, close the voice session, and retrieve the result by voice later. |
 | **V2 · Projects** | Switch between projects in one client. | Switch between two active reviews. Ask for clarification when “continue” could refer to either. |
-| **V3 · Routing** | Add Gemini Live as a second voice provider. Evaluate Gemini Decision 2 for choosing between existing sessions, a new task, and a clarification. | Replay ambiguous requests against known targets and measure wrong-session routing before enabling automatic selection. |
+| **V3 · Routing** | Evaluate Gemini Decision 2 for choosing between existing sessions, a new task, and a clarification. | Replay ambiguous requests against known targets and measure wrong-session routing before enabling automatic selection. |
 | **V4 · Context** | Add optional screen context and notifications for decisions that need attention. | Request help with the current window, revoke access, and continue by voice alone. |
 | **V5 · Local voice** | Explore a locally hosted speech backend. | Compare response latency, interruption handling, and task accuracy on the same spoken requests. |
 

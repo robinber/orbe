@@ -19,10 +19,32 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt", "signal", "sync"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+base64 = "0.22.1"
+cpal = "0.18.2"
+fixed-resample = { version = "0.13.0", default-features = false, features = ["fft-resampler"] }
+futures-util.workspace = true
+global-hotkey = "0.11.0"
+macos-privacy = { version = "0.1.0", default-features = false }
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std", "NSApplication", "NSResponder", "NSStatusBar", "NSStatusBarButton",
+    "NSStatusItem", "NSButton", "NSControl", "NSView", "NSEvent",
+    "NSRunningApplication", "objc2-core-foundation",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std", "NSString", "NSDate", "NSRunLoop",
+] }
+rightkit-power = "0.2.0"
+rtrb = "0.4.1"
+security-framework = { version = "3.7.0", default-features = false }
+tokio-tungstenite = { workspace = true, features = ["connect", "native-tls"] }
+
 [dev-dependencies]
 futures-util.workspace = true
 sqlx.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite.workspace = true
 
 [lints]

@@ -7,8 +7,7 @@ use orbe_core::{ConversationError, Runtime};
 use crate::session::Local;
 use crate::{Result, display};
 
-pub(super) const HELP: &str =
-    "Use /status, /history, /steer TEXT, /interrupt, /approve ID, /decline ID or /detach.";
+pub(super) const HELP: &str = "Use /status, /history, /steer TEXT, /interrupt, /approve ID, /decline ID or /detach.\nWith --voice, use /voice off or /voice on.";
 
 pub(super) fn approval(request: &Approval) -> io::Result<()> {
     let mut out = io::stderr().lock();
