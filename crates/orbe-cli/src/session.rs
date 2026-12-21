@@ -137,6 +137,10 @@ impl Local {
         Ok(turn)
     }
 
+    pub(super) fn last_displayed(&self) -> Option<&TurnId> {
+        self.session.as_ref()?.last_displayed.as_ref()
+    }
+
     pub(super) fn unconfirmed(&self) -> bool {
         self.session
             .as_ref()

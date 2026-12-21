@@ -73,6 +73,7 @@ async fn interact(
     directory: &Path,
     mut lines: Receiver<String>,
     voice: watch::Sender<bool>,
+    port: &voice::Port,
 ) -> Result<()> {
     let (mut local, mut client, history) = Local::connect(options, cwd, directory).await?;
     writeln!(
@@ -109,6 +110,7 @@ async fn interact(
         voice.send_replace(true);
     }
     let mut streamed = false;
+    let mut delivery = voice::Delivery::default();
     let mut eof = false;
     while !eof || (client.conversation().active_turn().is_some() && !client.has_current_approval())
     {
@@ -129,6 +131,7 @@ async fn interact(
                         } else {
                             controls::approval(request)?;
                         }
+                        delivery.approval(&client);
                     }
                 }
                 Event::UnsupportedTool(id) => {
@@ -152,6 +155,7 @@ async fn interact(
                     display("\n")?;
                     writeln!(io::stderr(), "turn {} {status:?}", id.as_str().escape_debug())?;
                     local.displayed(&id).await?;
+                    delivery.finished(&mut client, &id, status).await?;
                     if status == Status::Failed {
                         return Err("Codex turn failed".into());
                     }
@@ -159,12 +163,16 @@ async fn interact(
             },
             line = lines.recv(), if !eof => {
                 let Some(line) = line else { eof = true; continue };
+                delivery.typed(port, &line);
                 if voice::toggle(&line, options.voice, &voice)? {
                     continue;
                 }
                 if controls::handle(&mut client, &mut local, &line).await?.is_break() {
                     break;
                 }
+            }
+            Ok(request) = port.receive(), if options.voice && !eof && *voice.borrow() => {
+                delivery.handle(request, &mut client, &mut local).await?;
             }
         }
     }
@@ -187,10 +195,11 @@ pub fn run() -> Result<()> {
         .build()?;
     let result = input::with_lines(|lines| {
         let (switch, enabled) = watch::channel(false);
+        let port = voice::Port::default();
         runtime.block_on(async {
             tokio::select! {
-                result = interact(&options, &cwd, &directory, lines, switch) => result,
-                result = voice::run(&cwd, enabled) => result,
+                result = interact(&options, &cwd, &directory, lines, switch, &port) => result,
+                result = voice::run(&cwd, enabled, &port) => result,
                 signal = tokio::signal::ctrl_c() => Ok(signal?),
             }
         })

@@ -2,7 +2,7 @@ use std::io::{self, Write};
 use std::ops::ControlFlow;
 
 use orbe_codex::{Approval, Client, Decision, Error};
-use orbe_core::{ConversationError, Runtime};
+use orbe_core::{ConversationError, Runtime, TurnId};
 
 use crate::session::Local;
 use crate::{Result, display};
@@ -178,29 +178,39 @@ pub(super) async fn handle(
             return Ok(ControlFlow::Break(()));
         }
         _ if text.starts_with('/') => writeln!(io::stderr(), "{HELP}")?,
-        _ if client.awaiting_final_event() => {
-            writeln!(io::stderr(), "{FINALIZING} Input not sent.")?;
-        }
-        _ if client.conversation().active_turn().is_some() => {
-            writeln!(
-                io::stderr(),
-                "Turn active. Input not sent. Use /steer TEXT to redirect it."
-            )?;
-        }
-        _ if local.unconfirmed() => {
-            writeln!(
-                io::stderr(),
-                "Send unconfirmed. Input not sent. Use /detach or the exact /abandon command."
-            )?;
-        }
         _ => {
-            let turn = local.send(client, text).await?;
-            writeln!(
-                io::stderr(),
-                "turn {} InProgress",
-                turn.as_str().escape_debug()
-            )?;
+            message(client, local, text).await?;
         }
     }
     Ok(ControlFlow::Continue(()))
+}
+
+// Ordinary text from either input has exactly one route into a new turn.
+pub(super) async fn message(
+    client: &mut Client,
+    local: &mut Local,
+    text: &str,
+) -> Result<Option<TurnId>> {
+    if client.awaiting_final_event() {
+        writeln!(io::stderr(), "{FINALIZING} Input not sent.")?;
+    } else if client.conversation().active_turn().is_some() {
+        writeln!(
+            io::stderr(),
+            "Turn active. Input not sent. Use /steer TEXT to redirect it."
+        )?;
+    } else if local.unconfirmed() {
+        writeln!(
+            io::stderr(),
+            "Send unconfirmed. Input not sent. Use /detach or the exact /abandon command."
+        )?;
+    } else {
+        let turn = local.send(client, text).await?;
+        writeln!(
+            io::stderr(),
+            "turn {} InProgress",
+            turn.as_str().escape_debug()
+        )?;
+        return Ok(Some(turn));
+    }
+    Ok(None)
 }

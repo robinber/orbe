@@ -1,11 +1,16 @@
 //! Optional, independently cancellable voice input and playback.
 
+use std::cell::Cell;
 use std::io::{self, Write};
 use std::path::Path;
-use tokio::sync::watch;
 
-use crate::Result;
+use orbe_codex::{Client, Status};
+use orbe_core::{Runtime, TurnId};
+use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::{Local, Result, controls};
+
+mod answer;
 #[cfg(target_os = "macos")]
 mod gemini;
 #[cfg(target_os = "macos")]
@@ -14,6 +19,157 @@ mod mac;
 mod session;
 #[cfg(target_os = "macos")]
 use session::{Audio, Incoming, Input, Outgoing, Provider};
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Intent {
+    Ask,
+    Status,
+    Result,
+}
+
+pub(super) struct Request {
+    intent: Intent,
+    transcript: String,
+    replies: mpsc::Sender<String>,
+}
+
+// The terminal offers one slot only while selecting input. If another event
+// wins, its receiver drops before that event runs. Never queue a future turn.
+#[derive(Default)]
+pub(super) struct Port {
+    slot: Cell<Option<oneshot::Sender<Request>>>,
+    wants_update: Cell<bool>,
+}
+
+impl Port {
+    fn ready(&self) -> oneshot::Receiver<Request> {
+        let (send, receive) = oneshot::channel();
+        self.slot.set(Some(send));
+        receive
+    }
+
+    pub(super) async fn receive(&self) -> Result<Request> {
+        Ok(self.ready().await?)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn submit(&self, intent: Intent, transcript: String) -> mpsc::Receiver<String> {
+        let (replies, receive) = mpsc::channel(2);
+        self.wants_update.set(intent == Intent::Ask);
+        if let Some(slot) = self.slot.take() {
+            let _ = slot.send(Request {
+                intent,
+                transcript,
+                replies,
+            });
+        }
+        receive
+    }
+}
+
+const APPROVAL: &str = "Codex needs a decision. Review it in the terminal.";
+
+fn busy(client: &Client, local: &Local) -> Option<&'static str> {
+    if local.unconfirmed() {
+        Some("Delivery is unconfirmed. Check the terminal before starting more work.")
+    } else if client.has_current_approval() {
+        Some(APPROVAL)
+    } else if client.awaiting_final_event() {
+        Some("Codex is finishing the current turn.")
+    } else if client.conversation().active_turn().is_some() {
+        Some("Codex is working on the current turn.")
+    } else {
+        None
+    }
+}
+
+// Only the matching press may receive a follow-up. Neither the receipt nor
+// the update carries a terminal command, an approval handle or a turn ID.
+#[derive(Default)]
+pub(super) struct Delivery(Option<(TurnId, mpsc::Sender<String>)>);
+
+impl Delivery {
+    // Drop even a completion queued behind the spoken acknowledgement
+    // when a new typed task or decision supersedes it.
+    pub(super) fn typed(&mut self, port: &Port, line: &str) {
+        if !matches!(line.trim(), "" | "/status" | "/history") {
+            port.wants_update.set(false);
+            self.0 = None;
+        }
+    }
+
+    pub(super) async fn handle(
+        &mut self,
+        request: Request,
+        client: &mut Client,
+        local: &mut Local,
+    ) -> Result<()> {
+        self.0 = None;
+        let Request {
+            intent,
+            transcript,
+            replies,
+        } = request;
+        if replies.is_closed() {
+            return Ok(());
+        }
+        let text = transcript.trim();
+        let result = match intent {
+            Intent::Status => busy(client, local).unwrap_or("Codex is idle.").into(),
+            Intent::Result => match busy(client, local) {
+                Some(state) => format!("{state} No confirmed answer is available yet."),
+                None => answer::read(client, local.last_displayed()).await?,
+            },
+            Intent::Ask if text.is_empty() || text.starts_with('/') => {
+                "Nothing sent. Use the terminal for controls.".into()
+            }
+            Intent::Ask => {
+                if let Some(id) = controls::message(client, local, text).await? {
+                    writeln!(io::stderr(), "Voice submitted {text:?}")?;
+                    self.0 = Some((id, replies.clone()));
+                    "Codex accepted the request. The answer is pending.".into()
+                } else {
+                    let state = busy(client, local).unwrap_or("Check the terminal.");
+                    format!("{state} No new request was sent.")
+                }
+            }
+        };
+        // A new press or a disconnect only withdraws interest in speech.
+        let _ = replies.try_send(result);
+        Ok(())
+    }
+
+    pub(super) fn approval(&mut self, client: &Client) {
+        if client.has_current_approval()
+            && let Some(id) = client.conversation().active_turn()
+            && let Some((_, replies)) = self.0.take_if(|(pending, _)| pending == id)
+        {
+            let _ = replies.try_send(APPROVAL.into());
+        }
+    }
+
+    pub(super) async fn finished(
+        &mut self,
+        client: &mut Client,
+        id: &TurnId,
+        status: Status,
+    ) -> Result<()> {
+        if let Some((_, replies)) = self.0.take_if(|(pending, _)| pending == id)
+            && !replies.is_closed()
+        {
+            let message = if status == Status::Completed {
+                answer::read(client, Some(id)).await?
+            } else {
+                "Codex did not complete the request. Check the terminal.".into()
+            };
+            let _ = replies.try_send(message);
+        }
+        Ok(())
+    }
+}
 
 pub(super) fn toggle(line: &str, allowed: bool, switch: &watch::Sender<bool>) -> Result<bool> {
     let enabled = match line.trim() {
@@ -37,7 +193,11 @@ pub(super) fn toggle(line: &str, allowed: bool, switch: &watch::Sender<bool>) ->
 
 // The text client owns the switch. Any change drops the current audio devices,
 // remaining playback and the current request, even if off/on were coalesced.
-pub(super) async fn run(project: &Path, mut switch: watch::Receiver<bool>) -> Result<()> {
+pub(super) async fn run(
+    project: &Path,
+    mut switch: watch::Receiver<bool>,
+    port: &Port,
+) -> Result<()> {
     loop {
         let enabled = *switch.borrow_and_update();
         if enabled {
@@ -47,7 +207,7 @@ pub(super) async fn run(project: &Path, mut switch: watch::Receiver<bool>) -> Re
                     changed?;
                     continue;
                 }
-                result = listen(project) => if let Err(error) = result {
+                result = listen(project, port) => if let Err(error) = result {
                     writeln!(io::stderr(), "Voice off ({error}). Use /voice on to try again.")?;
                 },
             }
@@ -57,7 +217,7 @@ pub(super) async fn run(project: &Path, mut switch: watch::Receiver<bool>) -> Re
 }
 
 #[cfg(target_os = "macos")]
-async fn listen(project: &Path) -> Result<()> {
+async fn listen(project: &Path, port: &Port) -> Result<()> {
     let shortcut = match std::env::var("ORBE_VOICE_SHORTCUT") {
         Ok(value) if !value.is_empty() && value.len() <= 128 => value,
         Err(std::env::VarError::NotPresent) => "Control+Shift+Space".into(),
@@ -73,10 +233,10 @@ async fn listen(project: &Path) -> Result<()> {
         io::stderr(),
         "Hold {shortcut:?} to speak. Use /voice off to stop."
     )?;
-    session::listen::<gemini::Gemini>(audio).await
+    session::listen::<gemini::Gemini>(audio, port).await
 }
 
 #[cfg(not(target_os = "macos"))]
-async fn listen(_: &Path) -> Result<()> {
+async fn listen(_: &Path, _: &Port) -> Result<()> {
     Err("voice mode requires macOS".into())
 }

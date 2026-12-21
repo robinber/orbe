@@ -32,6 +32,8 @@ impl Audio for Device {
 #[derive(Default)]
 struct Script {
     events: VecDeque<Incoming>,
+    reply: Vec<Incoming>,
+    update: Vec<Incoming>,
     sent: Vec<Outgoing>,
     stall: bool,
 }
@@ -42,6 +44,11 @@ impl Provider for &mut Script {
     }
 
     async fn send(&mut self, message: Outgoing) -> Result<()> {
+        match message {
+            Outgoing::Reply { .. } => self.events.extend(self.reply.drain(..)),
+            Outgoing::Update(_) => self.events.extend(self.update.drain(..)),
+            _ => {}
+        }
         self.sent.push(message);
         if self.stall { pending().await } else { Ok(()) }
     }
@@ -55,7 +62,10 @@ impl Provider for &mut Script {
 }
 
 fn call() -> Incoming {
-    Incoming::Call { id: "c".into() }
+    Incoming::Call {
+        id: "c".into(),
+        intent: Intent::Ask,
+    }
 }
 
 fn transcript() -> Incoming {
@@ -80,32 +90,134 @@ async fn preserves_early_syllables_and_accepts_either_event_order() -> Result<()
         let mut audio = microphone();
         let mut script = Script::default();
         script.events.extend(pair);
-        script
-            .events
-            .extend([Incoming::Samples(vec![4, -4]), Incoming::Idle]);
+        script.reply = vec![Incoming::Samples(vec![4, -4]), Incoming::Idle];
+        script.update = vec![Incoming::Samples(vec![5]), Incoming::Idle];
         let connect = async {
             time::sleep(Duration::from_secs(1)).await;
             Ok(&mut script)
         };
-        assert!(!press(&mut audio, &mut time::interval(POLL), connect).await?);
+        let port = Port::default();
+        let request = port.ready();
+        let terminal = async {
+            let request = request.await?;
+            assert!(request.intent == Intent::Ask);
+            assert_eq!(request.transcript, "Épelle Orbe");
+            request.replies.send("accepted".into()).await?;
+            time::sleep(Duration::from_secs(40)).await;
+            request.replies.send("answer".into()).await?;
+            Result::Ok(())
+        };
+        let mut timer = time::interval(POLL);
+        let (restart, ()) =
+            tokio::try_join!(press(&mut audio, &mut timer, connect, &port), terminal)?;
+        assert!(!restart);
         assert!(matches!(script.sent.as_slice(), [
             Outgoing::Start, Outgoing::Samples(first), Outgoing::Samples(last),
-            Outgoing::End, Outgoing::Reply {id, ..}, Outgoing::Finish
-        ] if first == &[1] && last == &[2] && id == "c"));
-        assert_eq!(audio.played, [4, -4]);
+            Outgoing::End, Outgoing::Reply {id, intent:Intent::Ask, result}, Outgoing::Update(text), Outgoing::Finish
+        ] if first == &[1] && last == &[2] && id == "c" && result == "accepted" && text == "answer"));
+        assert_eq!(audio.played, [4, -4, 5]);
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn typed_work_supersedes_an_already_queued_answer() -> Result<()> {
+    let port = Port::default();
+    let request = port.ready();
+    let mut script = Script {
+        events: [call(), transcript()].into(),
+        reply: vec![Incoming::Samples(vec![1]), Incoming::Idle],
+        update: vec![Incoming::Samples(vec![2]), Incoming::Idle],
+        ..Script::default()
+    };
+    let terminal = async {
+        let request = request.await?;
+        request.replies.send("accepted".into()).await?;
+        request.replies.send("old answer".into()).await?;
+        crate::voice::Delivery::default().typed(&port, "Next question");
+        Result::Ok(())
+    };
+    let mut timer = time::interval(POLL);
+    let mut audio = microphone();
+    tokio::try_join!(
+        press(&mut audio, &mut timer, ready(Ok(&mut script)), &port),
+        terminal
+    )?;
+    assert_eq!(audio.played, [1]);
+    assert!(!script.sent.iter().any(|m| matches!(m, Outgoing::Update(_))));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_only_update_cannot_trigger_another_call() -> Result<()> {
+    let port = Port::default();
+    let request = port.ready();
+    let mut script = Script {
+        events: [call(), transcript()].into(),
+        reply: vec![Incoming::Idle],
+        update: vec![call(), transcript()],
+        ..Script::default()
+    };
+    let terminal = async {
+        let request = request.await?;
+        request.replies.send("accepted".into()).await?;
+        request.replies.send("answer".into()).await?;
+        Result::Ok(())
+    };
+    let mut timer = time::interval(POLL);
+    let mut audio = microphone();
+    let (result, terminal) = tokio::join!(
+        press(&mut audio, &mut timer, ready(Ok(&mut script)), &port),
+        terminal
+    );
+    terminal?;
+    assert!(result.is_err());
+    assert!(matches!(
+        script.sent.as_slice(),
+        [
+            Outgoing::Start,
+            Outgoing::Samples(_),
+            Outgoing::Samples(_),
+            Outgoing::End,
+            Outgoing::Reply { .. },
+            Outgoing::Update(_)
+        ]
+    ));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_press_or_cancel_revokes_unconsumed_work() -> Result<()> {
+    for action in [Input::Cancel, Input::Press] {
+        let port = Port::default();
+        let request = port.ready();
+        let mut script = Script {
+            events: [call(), transcript()].into(),
+            ..Script::default()
+        };
+        let mut audio = microphone();
+        audio.events.push_back(action);
+        press(
+            &mut audio,
+            &mut time::interval(POLL),
+            ready(Ok(&mut script)),
+            &port,
+        )
+        .await?;
+        assert!(request.await?.replies.is_closed());
     }
     Ok(())
 }
 
 #[tokio::test(start_paused = true)]
 async fn refuses_unpaired_or_ambiguous_calls_and_never_responds_twice() -> Result<()> {
-    for (events, replies) in [
-        (vec![call(), Incoming::Idle], 0),
-        (vec![call(), Incoming::Transcript(" ".into())], 0),
-        (vec![transcript(), transcript(), call()], 0),
-        (vec![call(), call(), transcript()], 0),
-        (vec![call(), transcript(), call()], 1),
-        (vec![transcript(), Incoming::Interrupted, call()], 0),
+    for events in [
+        vec![call(), Incoming::Idle],
+        vec![call(), Incoming::Transcript(" ".into())],
+        vec![transcript(), transcript(), call()],
+        vec![call(), call(), transcript()],
+        vec![call(), transcript(), call()],
+        vec![transcript(), Incoming::Interrupted, call()],
     ] {
         let mut script = Script {
             events: events.into(),
@@ -115,6 +227,7 @@ async fn refuses_unpaired_or_ambiguous_calls_and_never_responds_twice() -> Resul
             &mut microphone(),
             &mut time::interval(POLL),
             ready(Ok(&mut script)),
+            &Port::default(),
         )
         .await;
         assert!(result.is_err());
@@ -124,7 +237,7 @@ async fn refuses_unpaired_or_ambiguous_calls_and_never_responds_twice() -> Resul
                 .iter()
                 .filter(|m| matches!(m, Outgoing::Reply { .. }))
                 .count(),
-            replies
+            0
         );
     }
     Ok(())
@@ -140,7 +253,12 @@ async fn a_stalled_upload_after_release_has_a_deadline() -> Result<()> {
     let mut timer = time::interval(POLL);
     let result = timeout(
         Duration::from_secs(45),
-        press(&mut audio, &mut timer, ready(Ok(&mut script))),
+        press(
+            &mut audio,
+            &mut timer,
+            ready(Ok(&mut script)),
+            &Port::default(),
+        ),
     )
     .await?;
     assert!(result.is_err());
@@ -162,7 +280,8 @@ async fn a_new_press_or_cancel_discards_in_flight_playback() -> Result<()> {
             press(
                 &mut audio,
                 &mut time::interval(POLL),
-                ready(Ok(&mut script))
+                ready(Ok(&mut script)),
+                &Port::default(),
             )
             .await?,
             restart
@@ -181,7 +300,15 @@ async fn an_empty_tap_stays_local_and_keeps_voice_available() -> Result<()> {
         ..Device::default()
     };
     let connect = pending::<Result<&mut Script>>();
-    assert!(!press(&mut audio, &mut time::interval(POLL), connect).await?);
+    assert!(
+        !press(
+            &mut audio,
+            &mut time::interval(POLL),
+            connect,
+            &Port::default()
+        )
+        .await?
+    );
     Ok(())
 }
 
@@ -192,6 +319,12 @@ async fn overflow_discards_the_utterance_instead_of_truncating_it() {
         .events
         .extend((0..=INPUT_BLOCKS).map(|_| Input::Samples(vec![0])));
     let slow = pending::<Result<&mut Script>>();
-    let result = press(&mut audio, &mut time::interval(POLL), slow).await;
+    let result = press(
+        &mut audio,
+        &mut time::interval(POLL),
+        slow,
+        &Port::default(),
+    )
+    .await;
     assert!(result.unwrap_err().to_string().contains("overflow"));
 }
