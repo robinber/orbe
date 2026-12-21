@@ -112,7 +112,7 @@ async fn interact(
         cwd.to_string_lossy().escape_debug(),
         client.conversation().thread_id().as_str().escape_debug()
     )?;
-    if !local.assistant {
+    if local.assistant_home.is_none() {
         local.refresh_delegation().await?;
     }
     let mut fallback = restore(history, &mut local).await?;

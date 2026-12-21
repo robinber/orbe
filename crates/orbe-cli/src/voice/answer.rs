@@ -1,12 +1,62 @@
 use orbe_codex::{Client, Error, History, Status};
-use orbe_core::TurnId;
 use orbe_core::delegation::ChatStatus;
+use orbe_core::{Runtime, TurnId};
 
+use super::{View, busy};
 use crate::session::DelegationStatus;
 use crate::{Local, Result};
 
 const MISSING: &str = "No matching recent answer is available.";
 const EXCERPT_LIMIT: usize = 280;
+
+pub(super) async fn inspect(
+    client: &mut Client,
+    local: &Local,
+    view: View,
+    selector: Option<&str>,
+    text: &str,
+) -> Result<String> {
+    if local.assistant_home.is_none()
+        && let Some(name) = selector
+    {
+        let cwd = client.conversation().workspace();
+        if cwd.to_str() != Some(name)
+            && cwd
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_none_or(|n| n.to_lowercase() != name.to_lowercase())
+        {
+            return Ok("This CLI conversation belongs to a different project.".into());
+        }
+    }
+    let turn = busy(client, local);
+    match local
+        .spoken_status(
+            text,
+            selector,
+            view == View::LastAnswer,
+            &crate::orca::Client::local(),
+        )
+        .await
+    {
+        Err(reason) => {
+            return Ok(turn.map_or_else(|| reason.into(), |status| format!("{status} {reason}")));
+        }
+        Ok(Some(state)) => return Ok(delegation(state)),
+        Ok(None) => {}
+    }
+    if view != View::Status {
+        return match turn {
+            Some(state) => Ok(format!("{state} No confirmed answer is available yet.")),
+            None => read(client, local, local.last_displayed()).await,
+        };
+    }
+    let turn = turn.unwrap_or("Codex is idle.");
+    Ok(match local.delegation_status(None).await {
+        Some(state) => format!("{turn} {}", delegation(state)),
+        None => turn.into(),
+    })
+}
 
 pub(super) async fn read(
     client: &mut Client,

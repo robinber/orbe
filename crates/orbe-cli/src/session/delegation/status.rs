@@ -3,9 +3,12 @@ use std::io::{self, Write};
 
 use orbe_codex::Client;
 use orbe_core::TurnId;
-use orbe_core::delegation::{CallId, ChatId, ChatStatus, Delegation, DelegationStore, ReceiptId};
+use orbe_core::delegation::{
+    CallId, ChatId, ChatStatus, Delegation, DelegationStore, Project, ReceiptId,
+};
 
 use super::Local;
+use crate::session::{Worktrees, projects};
 use crate::{Result, controls, orca};
 
 pub(crate) trait ReceiptObserver {
@@ -49,7 +52,7 @@ pub(crate) enum DelegationStatus {
 enum Snapshot {
     Unavailable,
     Found {
-        saved: Delegation,
+        saved: Box<Delegation>,
         message: std::result::Result<Option<String>, String>,
     },
 }
@@ -78,7 +81,14 @@ impl Snapshot {
         };
         let chat = saved.chat.as_ref().map_or("unknown", ChatId::as_str);
         let receipt = saved.receipt.as_ref().map_or("unknown", ReceiptId::as_str);
-        let header = format!("Orca host {} | chat {chat} | receipt {receipt}", orca::HOST);
+        let project = saved
+            .project
+            .as_ref()
+            .map_or_else(String::new, |p| format!("Project {:?} | ", p.path()));
+        let header = format!(
+            "{project}Orca host {} | chat {chat} | receipt {receipt}",
+            orca::HOST
+        );
         let detail = match message {
             Err(reason) => {
                 return Report::failed(format!(
@@ -136,6 +146,13 @@ pub(super) struct Report {
 }
 
 impl Report {
+    pub(super) fn listed(text: String) -> Self {
+        Self {
+            success: true,
+            text,
+        }
+    }
+
     pub(super) fn failed(text: impl Into<String>) -> Self {
         Self {
             success: false,
@@ -171,15 +188,49 @@ impl Report {
 }
 
 impl Local {
+    pub(crate) async fn spoken_status(
+        &self,
+        transcript: &str,
+        selector: Option<&str>,
+        replay: bool,
+        source: &(impl Worktrees + ReceiptObserver),
+    ) -> std::result::Result<Option<DelegationStatus>, &'static str> {
+        let Some(home) = &self.assistant_home else {
+            return Ok(None);
+        };
+        let paths = match &self.session {
+            Some(session) => self
+                .store
+                .project_paths(&session.id)
+                .await
+                .map_err(|_| projects::CLARIFY)?,
+            None => Vec::new(),
+        };
+        let Some(name) = projects::spoken(&paths, transcript, selector)? else {
+            if !replay && !paths.is_empty() {
+                return Err(projects::CLARIFY);
+            }
+            return Ok(None);
+        };
+        let project = projects::resolve(source, home, name)
+            .await
+            .map_err(|_| projects::CLARIFY)?;
+        let state = self
+            .inspect(None, Some(&project), source)
+            .await
+            .ok_or(projects::CLARIFY)?;
+        Ok(Some(state.status()))
+    }
+
     pub(crate) async fn refresh_delegation(&self) -> io::Result<()> {
-        if let Some(report) = self.delegation_report().await {
+        if let Some(report) = self.delegation_report(None).await {
             writeln!(io::stderr(), "{}", report.text)?;
         }
         Ok(())
     }
 
-    pub(super) async fn delegation_report(&self) -> Option<Report> {
-        self.inspect(None, &orca::Client::local())
+    pub(super) async fn delegation_report(&self, project: Option<&Project>) -> Option<Report> {
+        self.inspect(None, project, &orca::Client::local())
             .await
             .map(Snapshot::report)
     }
@@ -188,7 +239,7 @@ impl Local {
         &self,
         parent: Option<&TurnId>,
     ) -> Option<DelegationStatus> {
-        self.inspect(parent, &orca::Client::local())
+        self.inspect(parent, None, &orca::Client::local())
             .await
             .as_ref()
             .map(Snapshot::status)
@@ -197,20 +248,25 @@ impl Local {
     async fn inspect(
         &self,
         parent: Option<&TurnId>,
+        project: Option<&Project>,
         observer: &impl ReceiptObserver,
     ) -> Option<Snapshot> {
         let session = &self.session.as_ref()?.id;
-        let saved = match self.store.latest_delegation(session).await {
+        let path = project.map(Project::path);
+        let saved = match self.store.latest_for_project(session, path).await {
             Ok(saved) => saved?,
             Err(_) => return Some(Snapshot::Unavailable),
         };
+        if project.is_some() && saved.project.as_ref() != project {
+            return Some(Snapshot::Unavailable);
+        }
         // An answer to a later question must not be replaced by an older assignment.
         if parent.is_some_and(|id| id != &saved.turn) {
             return None;
         }
         let (Some(chat), Some(receipt)) = (&saved.chat, &saved.receipt) else {
             return Some(Snapshot::Found {
-                saved,
+                saved: Box::new(saved),
                 message: Ok(None),
             });
         };
@@ -227,10 +283,11 @@ impl Local {
         };
         // Another client can submit a new assignment while the wait is in flight.
         // A valid receipt for the old assignment is no longer the latest result.
-        let Ok(Some(current)) = self.store.latest_delegation(session).await else {
+        let Ok(Some(current)) = self.store.latest_for_project(session, path).await else {
             return Some(Snapshot::Unavailable);
         };
-        if current.call != saved.call
+        if current.project != saved.project
+            || current.call != saved.call
             || current.receipt != saved.receipt
             || current.chat != saved.chat
         {
@@ -242,7 +299,7 @@ impl Local {
             Err(reason) => Err(reason),
         };
         Some(Snapshot::Found {
-            saved: current,
+            saved: Box::new(current),
             message,
         })
     }
@@ -334,7 +391,7 @@ mod tests {
         let session = store.load(project.workspace()).await?;
         Ok((
             Local {
-                assistant: false,
+                assistant_home: None,
                 store,
                 session,
                 preview: None,
@@ -348,12 +405,12 @@ mod tests {
         let root = tempfile::tempdir()?;
         let (local, project) = accepted(&root).await?;
         let old = local
-            .inspect(None, &Probe::Superseded(&local.store, &project))
+            .inspect(None, None, &Probe::Superseded(&local.store, &project))
             .await
             .unwrap();
         assert_eq!(old.status(), DelegationStatus::Unavailable);
         assert!(!old.report().text.contains("Late reply"));
-        let new = local.inspect(None, &Probe::Shared).await.unwrap();
+        let new = local.inspect(None, None, &Probe::Shared).await.unwrap();
         assert_eq!(
             new.status(),
             DelegationStatus::Current {
@@ -369,14 +426,19 @@ mod tests {
         let root = tempfile::tempdir()?;
         let (local, _) = accepted(&root).await?;
         let later = TurnId::new("analysis")?;
-        assert!(local.inspect(Some(&later), &Probe::Shared).await.is_none());
-        let unavailable = local.inspect(None, &Probe::Offline).await.unwrap();
+        assert!(
+            local
+                .inspect(Some(&later), None, &Probe::Shared)
+                .await
+                .is_none()
+        );
+        let unavailable = local.inspect(None, None, &Probe::Offline).await.unwrap();
         assert_eq!(
             unavailable.status(),
             DelegationStatus::LastKnown(ChatStatus::Accepted)
         );
         let shared = local
-            .inspect(local.last_displayed(), &Probe::Shared)
+            .inspect(local.last_displayed(), None, &Probe::Shared)
             .await
             .unwrap();
         assert_eq!(
@@ -387,7 +449,7 @@ mod tests {
             }
         );
         assert!(shared.report().text.contains("Private, unverified claim"));
-        let fenced = local.inspect(None, &Probe::Fenced).await.unwrap();
+        let fenced = local.inspect(None, None, &Probe::Fenced).await.unwrap();
         assert_eq!(
             fenced.status(),
             DelegationStatus::Current {
@@ -395,7 +457,7 @@ mod tests {
                 report_available: false
             }
         );
-        let stale = local.inspect(None, &Probe::Shared).await.unwrap();
+        let stale = local.inspect(None, None, &Probe::Shared).await.unwrap();
         assert_eq!(
             stale.status(),
             DelegationStatus::LastKnown(ChatStatus::Fenced)

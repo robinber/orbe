@@ -77,8 +77,117 @@ async fn upgrades_v1_without_losing_an_open_request_and_recovers_the_chat() -> R
             "chat_id",
             "receipt_id",
             "status",
-            "observed_at"
+            "observed_at",
+            "project",
+            "instance_id"
         ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn upgrades_v2_without_reassigning_an_uncertain_chat() -> Result<(), Error> {
+    let root = tempdir()?;
+    let data = root.path().join("data");
+    let cwd = project(&root, "legacy").await?;
+    let pool = SqlitePoolOptions::new()
+        .connect_with(SqliteConnectOptions::new().filename(private_database(&data).await?))
+        .await?;
+    for migration in [
+        include_str!("../../migrations/0001.sql"),
+        include_str!("../../migrations/0002.sql"),
+    ] {
+        sqlx::raw_sql(migration).execute(&pool).await?;
+    }
+    let old = SqliteStore { pool };
+    let (session, request) = old.record_intent(&cwd).await?;
+    old.acknowledge(&session, &request, &TurnId::new("turn")?)
+        .await?;
+    sqlx::query("INSERT INTO delegations (parent_id, call_id, chat_id) VALUES (?, 'call', 'chat')")
+        .bind(request.as_str())
+        .execute(&old.pool)
+        .await?;
+    old.pool.close().await;
+    let store = SqliteStore::open(&data).await?;
+    let old = store.latest_delegation(&session).await?.unwrap();
+    assert_eq!(old.parent, request);
+    assert_eq!(old.status, ChatStatus::Unconfirmed);
+    assert_eq!(old.chat, Some(ChatId::new("chat")?));
+    assert!(old.project.is_none());
+    assert_eq!(store.project_paths(&session).await?, Vec::<String>::new());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_follow_up_needs_the_latest_receipt_for_the_same_worktree_instance() -> Result<(), Error>
+{
+    let root = tempdir()?;
+    let data = root.path().join("data");
+    let main = project(&root, "main").await?;
+    let store = SqliteStore::open(&data).await?;
+    let a = Project::new("/a", "alpha")?;
+    let b = Project::new("/b", "beta")?;
+    let replaced = Project::new("/a", "replacement")?;
+    for (name, project) in [("alpha", &a), ("beta", &b)] {
+        let (id, parent) = store.record_intent(&main).await?;
+        let turn = TurnId::new(name)?;
+        let call = CallId::new(name)?;
+        let chat = ChatId::new(name)?;
+        store.acknowledge(&id, &parent, &turn).await?;
+        store
+            .begin_for_project(&id, &parent, &turn, &call, Target::New, Some(project))
+            .await?;
+        store.record_chat(&id, &call, &chat).await?;
+        store
+            .record_receipt(&id, &call, &chat, &ReceiptId::new(name)?)
+            .await?;
+        store.finish_displayed(&id, &parent, &turn).await?;
+    }
+    store.pool.close().await;
+    let store = SqliteStore::open(&data).await?;
+    let (id, parent) = store.record_intent(&main).await?;
+    let turn = TurnId::new("again")?;
+    let call = CallId::new("again")?;
+    store.acknowledge(&id, &parent, &turn).await?;
+    assert_eq!(
+        store.latest_delegation(&id).await?.unwrap().project,
+        Some(b.clone())
+    );
+    assert_eq!(
+        store
+            .latest_for_project(&id, Some("/a"))
+            .await?
+            .unwrap()
+            .project,
+        Some(a.clone())
+    );
+    let chat = ChatId::new("alpha")?;
+    let target = Target::FollowUp(&chat);
+    for wrong in [None, Some(&b), Some(&replaced)] {
+        denied(
+            store
+                .begin_for_project(&id, &parent, &turn, &call, target, wrong)
+                .await,
+        );
+    }
+    store
+        .begin_for_project(&id, &parent, &turn, &call, target, Some(&a))
+        .await?;
+    assert_eq!(
+        store
+            .latest_for_project(&id, Some("/a"))
+            .await?
+            .unwrap()
+            .status,
+        ChatStatus::Unconfirmed
+    );
+    assert_eq!(
+        store
+            .latest_for_project(&id, Some("/b"))
+            .await?
+            .unwrap()
+            .status,
+        ChatStatus::Accepted
     );
     Ok(())
 }

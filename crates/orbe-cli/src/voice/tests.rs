@@ -112,7 +112,10 @@ impl Server {
     }
 
     async fn result(&mut self, port: &Port, turn: &str, text: &str) -> Result<String> {
-        let mut replies = port.submit(Intent::Result, "Quels résultats ?".into());
+        let mut replies = port.submit(
+            Intent::Inspect(View::Result, None),
+            "Quels résultats ?".into(),
+        );
         self.answer(turn, text).await?;
         let answer = replies.recv().await.ok_or("missing reply")?;
         assert_eq!(replies.recv().await, None);
@@ -123,7 +126,8 @@ impl Server {
 #[tokio::test]
 async fn a_lost_assignment_receipt_survives_restart_without_hiding_a_later_answer() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let cwd = dir.path().canonicalize()?;
+    let cwd = dir.path().canonicalize()?.join("Atlas");
+    std::fs::create_dir(&cwd)?;
     let directory = cwd.join("data");
     let socket = cwd.join("server");
     let listener = UnixListener::bind(&socket)?;
@@ -149,8 +153,13 @@ async fn a_lost_assignment_receipt_survives_restart_without_hiding_a_later_answe
     let verify = async {
         let mut server = Server::open(&listener, &cwd, true).await?;
         enabled.changed().await?;
-        let state = inspect(&port, Intent::Status, "Quel état ?").await?;
+        let state = inspect(&port, Intent::Inspect(View::Status, None), "Quel état ?").await?;
         assert!(state.starts_with("Codex is idle.") && state.contains("unconfirmed"));
+        for view in [View::Status, View::Result] {
+            let other = Intent::Inspect(view, Some("Boreal".into()));
+            let state = inspect(&port, other, "What about Boreal?").await?;
+            assert!(state.contains("different project"));
+        }
         let unrelated = server
             .result(&port, "different", "Both workers finished.")
             .await?;
@@ -179,19 +188,13 @@ async fn a_lost_assignment_receipt_survives_restart_without_hiding_a_later_answe
             "turn":{"id":"second","status":"completed"}}}),
             )
             .await?;
-        server
-            .answer("second", "Le test vérifie les limites.")
-            .await?;
-        assert_eq!(
-            reply.recv().await.as_deref(),
-            Some("Le test vérifie les limites.")
-        );
-        assert_eq!(
-            server
-                .result(&port, "second", "Le test vérifie les limites.")
-                .await?,
-            "Le test vérifie les limites."
-        );
+        let summary = "Le test vérifie les limites.";
+        server.answer("second", summary).await?;
+        assert_eq!(reply.recv().await.as_deref(), Some(summary));
+        let current = Intent::Inspect(View::Result, Some("ATLAS".into()));
+        let mut answer = port.submit(current, "Result for Atlas?".into());
+        server.answer("second", summary).await?;
+        assert_eq!(answer.recv().await.as_deref(), Some(summary));
         input.send("/detach".into()).await?;
         assert!(!matches!(server.0.next().await, Some(Ok(Message::Text(_)))));
         Result::Ok(())
@@ -227,7 +230,7 @@ async fn inspect(port: &Port, intent: Intent, text: &str) -> Result<String> {
 }
 
 #[tokio::test]
-async fn one_durable_turn_and_read_only_replay_after_restart() -> Result<()> {
+async fn replay_after_restart_precedes_the_next_explicit_turn() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let home = dir.path().canonicalize()?;
     let cwd = home.join("project");
@@ -328,19 +331,38 @@ async fn durable_turn(home: &Path, cwd: &Path) -> Result<()> {
         let verify = async {
             let mut server = Server::open(&listener, cwd, resume).await?;
             enabled.changed().await?;
-            let idle = inspect(&port, Intent::Status, "Quel état ?").await?;
+            let idle = inspect(&port, Intent::Inspect(View::Status, None), "Quel état ?").await?;
             assert!(idle.contains("idle"));
             if resume {
-                let mut reply = port.submit(Intent::Result, "Répète".into());
+                let mut reply = port.submit(Intent::Inspect(View::Result, None), "Répète".into());
                 server.history().await?;
                 assert_eq!(reply.recv().await.as_deref(), Some("Le test passe."));
                 assert_eq!(reply.recv().await, None);
+                let mut follow = port.submit(Intent::Ask, "Quels projets ?".into());
+                let start = server.receive("turn/start").await?;
+                assert_eq!(start["params"]["input"][0]["text"], "Quels projets ?");
+                let context = &start["params"]["additionalContext"]["orbe"];
+                if cwd.ends_with("Library/Application Support/Orbe/Assistant") {
+                    assert_eq!(context["kind"], "application");
+                    assert!(
+                        context["value"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("orbe_orca"))
+                    );
+                } else {
+                    assert!(context.is_null());
+                }
+                server
+                    .send(json!({"id":start["id"],"result":{"turn":{"id":"second"}}}))
+                    .await?;
+                assert!(follow.recv().await.is_some());
             } else {
                 // A disconnected press cannot dispatch, even if its function
                 // request already reached the client.
                 drop(port.submit(Intent::Ask, "Lost connection".into()));
                 tokio::task::yield_now().await;
-                let idle = inspect(&port, Intent::Status, "Quel état ?").await?;
+                let idle =
+                    inspect(&port, Intent::Inspect(View::Status, None), "Quel état ?").await?;
                 assert!(idle.contains("idle"));
                 // A competing terminal command wins this exact select. The
                 // request cannot be picked up on reactivation.
@@ -430,10 +452,10 @@ async fn voice_never_approves_steers_or_queues_another_task() -> Result<()> {
         assert!(notice.contains("capsule") && !notice.contains("private command"));
         assert_eq!(replies.recv().await, None);
         assert_eq!(
-            inspect(&port, Intent::Status, "Quel état ?").await?,
+            inspect(&port, Intent::Inspect(View::Status, None), "Quel état ?").await?,
             APPROVAL
         );
-        let result = inspect(&port, Intent::Result, "Répète").await?;
+        let result = inspect(&port, Intent::Inspect(View::Result, None), "Répète").await?;
         assert!(result.starts_with(APPROVAL));
         for text in [
             "/approve 9",

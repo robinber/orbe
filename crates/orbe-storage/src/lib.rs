@@ -72,7 +72,7 @@ impl SqliteStore {
         let version: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut *tx)
             .await?;
-        if !(0..=2).contains(&version) {
+        if !(0..=3).contains(&version) {
             return Err(Error::Schema(version));
         }
         if version == 0 {
@@ -82,6 +82,11 @@ impl SqliteStore {
         }
         if version < 2 {
             sqlx::raw_sql(include_str!("../migrations/0002.sql"))
+                .execute(&mut *tx)
+                .await?;
+        }
+        if version < 3 {
+            sqlx::raw_sql(include_str!("../migrations/0003.sql"))
                 .execute(&mut *tx)
                 .await?;
         }

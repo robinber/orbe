@@ -41,6 +41,10 @@ pub(super) trait Provider: Sized {
     async fn next(&mut self) -> Result<Incoming>;
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("unexpected second Gemini tool request")]
+pub(super) struct DuplicateAfterReply;
+
 pub(super) enum Outgoing {
     Start,
     Samples(Vec<i16>),
@@ -159,7 +163,17 @@ async fn exchange<P: Provider>(
         provider.send(Outgoing::Samples(pcm)).await?;
     }
     provider.send(Outgoing::End).await?;
-    respond(&mut provider, &speaker, port).await?;
+    if let Err(error) = respond(&mut provider, &speaker, port).await {
+        if error.is::<DuplicateAfterReply>() {
+            // Drop this socket without a second action. The next press starts fresh.
+            writeln!(
+                io::stderr(),
+                "Voice stopped this reply after a duplicate tool request."
+            )?;
+            return Ok(());
+        }
+        return Err(error);
+    }
     timeout(Duration::from_secs(2), provider.send(Outgoing::Finish)).await?
 }
 
@@ -187,7 +201,7 @@ async fn respond(
     }
 
     let (id, intent) = call.ok_or(AMBIGUOUS)?;
-    let mut replies = port.submit(intent, transcript.ok_or(AMBIGUOUS)?);
+    let mut replies = port.submit(intent.clone(), transcript.ok_or(AMBIGUOUS)?);
     let result = wait(provider, &mut replies, speaker)
         .await?
         .unwrap_or_else(|| "Orbe is busy. Nothing sent. Please repeat.".into());

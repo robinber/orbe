@@ -2,7 +2,7 @@
 
 Orbe is a local agent for macOS. Open [Orbe.app](#open-orbe-from-finder) and speak French using Gemini Live. Each launch returns to your main conversation. Codex App Server provides reasoning and local tools, and Orbe shows requests for approval in the capsule.
 
-For project work, [start the CLI](#start-a-conversation) in a project directory. Each directory keeps its own Codex thread, shared by text and optional voice. The CLI can delegate work to Orca. Text works without Orca or a Google account.
+With a local Orca installation, you can [delegate work to a named project](#delegate-a-review-to-orca) from the main conversation. You can also [start the CLI](#start-a-conversation) in a project directory. Each directory keeps its own Codex thread, shared by text and optional voice. Text works without Orca or a Google account.
 
 ```text
 Terminal ─────────┐
@@ -24,7 +24,7 @@ scripts/build-app.sh
 
 1. Double-click `target/release/Orbe.app` in Finder. You can also move the app to Applications. The capsule opens immediately with the voice shortcut and Google data notice. Orbe starts its own Codex App Server and opens the main conversation. The app looks for command-line tools in `/opt/homebrew/bin`, `/usr/local/bin` and the standard macOS system directories.
 2. Allow microphone access if prompted, then click **Retry voice**. When the capsule shows **Ready**, hold **Control + Shift + Space** to speak, then release. The bars follow your microphone. The capsule shows when Orbe is thinking, Codex is working or speech is playing.
-3. When the capsule expands for approval, check the directory and scroll through the entire command. Click **Allow once** or **Decline** when offered. **Stop turn** interrupts the entire Codex turn when a simple refusal is unavailable. Each click applies only to the displayed request. If another decision is pending, review it separately.
+3. When the capsule expands for approval, check the directory and scroll through the entire command or assignment. Click **Allow once** or **Decline** when offered. **Stop turn** interrupts the entire Codex turn when a simple refusal is unavailable. Each click applies only to the displayed request. If another decision is pending, review it separately.
 4. Click **×** to quit. An unanswered request gets no decision. Quitting stops the app’s private server and can interrupt unfinished Codex work. After your first request, reopen the app and ask for the last answer.
 
 The main conversation uses `~/Library/Application Support/Orbe/Assistant` as its private working directory. Orbe creates it automatically, rejects symbolic links under your home along that path and keeps the read-only Codex sandbox. Opening the app leaves existing project conversations intact and does not start Orca.
@@ -96,22 +96,25 @@ Orbe requests a read-only sandbox with network access disabled and user review o
 
 ## Delegate a review to Orca
 
-Use the CLI from a project already open in a running local Orca installation, with `orca` on the client’s PATH. The main conversation cannot send Orca assignments. Orbe registers `orbe_orca` on new Codex threads using experimental dynamic tools. Opening a conversation never launches an Orca chat. Older or externally created threads may lack this tool.
+Open your projects in a running local Orca installation and make `orca` available on Orbe’s PATH. Orbe registers `orbe_orca` on new Codex threads using experimental dynamic tools. Older or externally created threads may lack this tool. Opening a conversation never launches an Orca chat.
 
-1. Ask “Have Orca run two independent read-only reviews, one on the fix and one on test coverage.” Orbe shows the proposed assignment, workspace and destination. Check them before clicking **Allow once** or using `/approve ID`. A single coordinator handles the combined assignment.
-2. After Codex finishes that turn, ask “While they work, explain the original failure.” This stays in the original conversation. Closing the client leaves the delegation running.
-3. Reopen the project, type `/status` or ask Orbe for an update. A receipt confirms acceptance by the chat. The coordinator can reply before the workers finish. Its latest message may cover several requests. Orbe identifies it as untrusted and cannot independently verify individual worker outcomes.
-4. Ask “Have the coverage reviewer reproduce the missing case.” Check the existing chat ID before approving the follow-up. If Codex withdraws the request before Orbe starts the first Orca command, the last confirmed chat stays available. The same applies if the executable is missing or launch permission is denied.
+1. In the app, ask “Which local projects are available?” Give the exact directory name, ignoring case, or the absolute path. If two projects share a name, specify which one you mean when Orbe asks. The CLI always uses its current project.
+2. Ask “Have Orca run two independent read-only reviews in Atlas, one on the fix and one on test coverage.” Substitute your project's name. Check the assignment, local host, path and destination chat before clicking **Allow once** or using `/approve ID`. A single coordinator handles the combined assignment.
+3. Once Codex returns, ask a general question or start another review in a different project. Each project keeps its own chat reference across app restarts.
+4. Ask “How is the review in Atlas going?” or type `/status` in the project CLI. A receipt confirms acceptance by the chat. The coordinator can reply before workers finish. Its latest message may cover several requests. Orbe cannot independently verify individual worker outcomes.
+5. Ask “Have the coverage reviewer in Atlas reproduce the missing case.” Check the existing chat ID before approving the follow-up. Withdrawing the request or changing the project before the first launch or send leaves the last confirmed chat reference intact.
 
-**Checking a review by voice.** Ask for progress to refresh the latest Orca receipt. Orbe distinguishes acceptance from a coordinator reply. Neither proves which workers finished. Ask for the last answer to hear a matching Codex reply. If only a coordinator report is available, explicitly ask Orbe to analyze it. This starts a Codex turn in the same conversation. Orbe keeps the raw Orca report out of the voice connection.
+**Checking a review by voice.** Name the project when asking for progress. To hear findings, ask “What did the review in Atlas find?” This starts a Codex turn to analyze the latest coordinator report. Orbe sends a short, unfiltered excerpt of the Codex response to Google and keeps the raw Orca report out of the voice connection. Ask for the last answer to replay the latest matching Codex reply.
 
-Orbe blocks follow-ups when delivery is uncertain or the latest receipt is marked `fenced`. A fence means Orca replaced the conversation, even if the chat ID stayed the same. A new chat requires explicit approval and could duplicate earlier work.
+The app checks the local Orca worktree list on demand. It excludes stale paths, symbolic links, archived or bare repositories, your home directory and Orbe’s private directories. It offers up to 16 candidate paths and rejects incomplete inventories. Before launch and send it checks the selected path and Orca instance again.
+
+Orbe blocks follow-ups when the registered project changes, delivery is uncertain or the latest receipt is marked `fenced`. A fence means Orca replaced the conversation, even if the chat ID stayed the same. A new chat requires explicit approval and could duplicate earlier work.
 
 Orca agents use their own permissions. The Codex sandbox for the main thread does not govern them. Keep secrets out of assignments. The local Orca CLI receives approved text as a command-line argument.
 
 ## Local data and recovery
 
-Orbe uses SQLx with SQLite at `$HOME/.orbe/orbe.sqlite3`. Keep that directory private and outside your workspace and any Git repository. Orbe stores workspace paths, session and request IDs, the last displayed turn, delegation references, states and timestamps. It keeps prompts, replies, terminal output and credentials out of this database. Codex and Orca keep their own histories.
+Orbe uses SQLx with SQLite at `$HOME/.orbe/orbe.sqlite3`. Keep that directory private and outside your workspace and any Git repository. Orbe stores workspace and project paths, Orca worktree instance IDs, session and request IDs, the last displayed turn, delegation references, states and timestamps. It keeps prompts, replies, terminal output and credentials out of this database. Codex and Orca keep their own histories.
 
 Orbe records an intent before sending and saves the receipt afterwards. A disconnect between these steps leaves the result uncertain. Reopen the app or reconnect the CLI from the same directory. Orbe looks for the exact turn or a unique matching client message ID. If the ID appears late, Orbe checks again at the end of the turn. It never automatically resends uncertain work.
 
@@ -119,7 +122,7 @@ If the thread or server is inaccessible, check the socket and Codex account and 
 
 ## Roadmap
 
-V0 and V1 are implemented on macOS. The app opens the main conversation, and each CLI client works in one project. See [verification](docs/verification.md#french-voice) for the scope of the tests. V2 through V5 are planned.
+V0 and V1 are implemented on macOS. The app supports V2 delegation across named local projects in one conversation. Each CLI client works in one project. See [verification](docs/verification.md#project-selection) for the scope of the checks. V3 through V5 are planned.
 
 | Milestone | Scope | How to verify it |
 | --- | --- | --- |
