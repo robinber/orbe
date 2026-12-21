@@ -138,7 +138,7 @@ impl Delivery {
                 if let Some(id) = controls::message(client, local, text).await? {
                     writeln!(io::stderr(), "Voice submitted {text:?}")?;
                     self.0 = Some((id, replies.clone()));
-                    "Codex accepted the request. The answer is pending.".into()
+                    "Codex is thinking. No action or delivery confirmed yet.".into()
                 } else {
                     let state = busy(client, local).unwrap_or("Check Orbe.");
                     format!("{state} No new request was sent.")

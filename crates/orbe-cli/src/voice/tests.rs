@@ -385,7 +385,10 @@ async fn durable_turn(home: &Path, cwd: &Path) -> Result<()> {
                 server
                     .send(json!({"id":start["id"],"result":{"turn":{"id":"first"}}}))
                     .await?;
-                assert!(replies.recv().await.is_some_and(|s| s.contains("accepted")));
+                assert_eq!(
+                    replies.recv().await.as_deref(),
+                    Some("Codex is thinking. No action or delivery confirmed yet.")
+                );
                 let store = SqliteStore::open(&directory).await?;
                 let saved = store
                     .load(cwd)
