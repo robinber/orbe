@@ -26,7 +26,7 @@ impl DelegationStore for SqliteStore {
              SELECT id, ?4, ?5 FROM requests
              WHERE session_id = ?1 AND id = ?2 AND turn_id = ?3 AND state = 'pending'
                AND (?5 IS NULL OR ?5 = (
-                    SELECT CASE WHEN d.receipt_id IS NOT NULL THEN d.chat_id END
+                    SELECT CASE WHEN d.receipt_id IS NOT NULL AND d.status != 'fenced' THEN d.chat_id END
                     FROM delegations d JOIN requests r ON d.parent_id = r.id
                     WHERE r.session_id = ?1 AND d.status != 'not_sent' ORDER BY d.id DESC LIMIT 1
                ))

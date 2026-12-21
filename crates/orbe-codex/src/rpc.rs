@@ -433,6 +433,7 @@ mod tests {
                 server.send(Message::text(frame.to_string())).await?;
             }
             assert!(client.check_orca(&id, &call).await.is_err());
+            assert!(!client.has_current_approval());
             assert!(client.reply_orca(&id, &call, true, "stale").await.is_err());
             assert!(matches!(client.next_event().await?, Event::Text(text) if text == "preserved"));
             assert!(matches!(
@@ -462,6 +463,7 @@ mod tests {
         };
         server.send(resolve(json!("7"))).await?;
         client.check_orca(&id, &call).await?;
+        assert!(client.has_current_approval());
         server.send(resolve(json!(7))).await?;
         assert!(matches!(
             client.reply_orca(&id, &call, true, "stale").await,

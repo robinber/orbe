@@ -20,7 +20,7 @@ fn chat_state(status: ChatStatus) -> &'static str {
         ChatStatus::Failed => "Coordinator turn failed.",
         ChatStatus::Interrupted => "Coordinator turn was interrupted.",
         ChatStatus::Refused => "Orca refused the coordinator request.",
-        ChatStatus::Fenced => "Orca blocked the coordinator request.",
+        ChatStatus::Fenced => super::FENCED,
     }
 }
 
