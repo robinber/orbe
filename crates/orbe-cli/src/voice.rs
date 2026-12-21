@@ -5,7 +5,7 @@ use std::io::{self, Write};
 
 use orbe_codex::{Client, Status};
 use orbe_core::{Runtime, TurnId};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{oneshot, watch};
 
 use crate::{Local, Result, controls};
 
@@ -40,7 +40,7 @@ enum View {
 pub(super) struct Request {
     intent: Intent,
     transcript: String,
-    replies: mpsc::Sender<String>,
+    reply: oneshot::Sender<String>,
 }
 
 // The terminal offers one slot only while selecting input. If another event
@@ -48,7 +48,7 @@ pub(super) struct Request {
 #[derive(Default)]
 pub(super) struct Port {
     slot: Cell<Option<oneshot::Sender<Request>>>,
-    wants_update: Cell<bool>,
+    superseded: Cell<bool>,
     #[cfg(target_os = "macos")]
     pub(super) capsule: crate::capsule::State,
 }
@@ -65,14 +65,14 @@ impl Port {
     }
 
     #[cfg(target_os = "macos")]
-    fn submit(&self, intent: Intent, transcript: String) -> mpsc::Receiver<String> {
-        let (replies, receive) = mpsc::channel(2);
-        self.wants_update.set(intent == Intent::Ask);
+    fn submit(&self, intent: Intent, transcript: String) -> oneshot::Receiver<String> {
+        let (reply, receive) = oneshot::channel();
+        self.superseded.set(false);
         if let Some(slot) = self.slot.take() {
             let _ = slot.send(Request {
                 intent,
                 transcript,
-                replies,
+                reply,
             });
         }
         receive
@@ -95,17 +95,16 @@ fn busy(client: &Client, local: &Local) -> Option<&'static str> {
     }
 }
 
-// Only the matching press may receive a follow-up. Neither the receipt nor
-// the update carries a terminal command, an approval handle or a turn ID.
+// One result per press. Hold the reply until the matching turn finishes
+// or needs a decision. Commands, approval handles and IDs never reach voice.
 #[derive(Default)]
-pub(super) struct Delivery(Option<(TurnId, mpsc::Sender<String>)>);
+pub(super) struct Delivery(Option<(TurnId, oneshot::Sender<String>)>);
 
 impl Delivery {
-    // Drop even a completion queued behind the spoken acknowledgement
-    // when a new typed task or decision supersedes it.
+    // Supersede even an answer already queued for playback.
     pub(super) fn typed(&mut self, port: &Port, line: &str) {
         if !matches!(line.trim(), "" | "/status" | "/history") {
-            port.wants_update.set(false);
+            port.superseded.set(true);
             self.0 = None;
         }
     }
@@ -120,9 +119,9 @@ impl Delivery {
         let Request {
             intent,
             transcript,
-            replies,
+            reply,
         } = request;
-        if replies.is_closed() {
+        if reply.is_closed() {
             return Ok(());
         }
         let text = transcript.trim();
@@ -137,28 +136,27 @@ impl Delivery {
             Intent::Ask => {
                 if let Some(id) = controls::message(client, local, text).await? {
                     writeln!(io::stderr(), "Voice submitted {text:?}")?;
-                    self.0 = Some((id, replies.clone()));
-                    "Codex is thinking. No action or delivery confirmed yet.".into()
-                } else {
-                    let state = busy(client, local).unwrap_or("Check Orbe.");
-                    format!("{state} No new request was sent.")
+                    self.0 = Some((id, reply));
+                    return Ok(());
                 }
+                let state = busy(client, local).unwrap_or("Check Orbe.");
+                format!("{state} No new request was sent.")
             }
         };
         // A new press or a disconnect only withdraws interest in speech.
-        let _ = replies.try_send(result);
+        let _ = reply.send(result);
         Ok(())
     }
 
     pub(super) fn approval(&mut self, client: &Client) {
-        // A Finder project grant is handled on screen. Keep the spoken update for the answer.
+        // A Finder project grant is handled on screen. Keep the reply for the answer.
         if client
             .current_approval()
             .is_some_and(|request| request.project_write().is_none())
             && let Some(id) = client.conversation().active_turn()
-            && let Some((_, replies)) = self.0.take_if(|(pending, _)| pending == id)
+            && let Some((_, reply)) = self.0.take_if(|(pending, _)| pending == id)
         {
-            let _ = replies.try_send(APPROVAL.into());
+            let _ = reply.send(APPROVAL.into());
         }
     }
 
@@ -169,15 +167,15 @@ impl Delivery {
         id: &TurnId,
         status: Status,
     ) -> Result<()> {
-        if let Some((_, replies)) = self.0.take_if(|(pending, _)| pending == id)
-            && !replies.is_closed()
+        if let Some((_, reply)) = self.0.take_if(|(pending, _)| pending == id)
+            && !reply.is_closed()
         {
             let message = if status == Status::Completed {
                 answer::read(client, local, Some(id)).await?
             } else {
                 "Codex did not complete the request.".into()
             };
-            let _ = replies.try_send(message);
+            let _ = reply.send(message);
         }
         Ok(())
     }
