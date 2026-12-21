@@ -6,8 +6,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use orbe_codex::{Client, History, Status};
-use orbe_core::storage::{PendingRequest, Session, Storage};
-use orbe_core::{Runtime, TurnId, dispatch};
+use orbe_core::storage::{PendingRequest, RequestId, Session, Storage};
+use orbe_core::{DispatchError, Runtime, TurnId, dispatch};
 use orbe_storage::SqliteStore;
 
 use crate::{Options, Result};
@@ -145,8 +145,12 @@ impl Local {
         Ok(Some(found))
     }
 
-    pub(super) async fn send(&mut self, client: &mut Client, text: &str) -> Result<TurnId> {
-        let (session, id, turn) = dispatch(&self.store, client, text).await?;
+    // No turn if Codex refused the request. The next one can be sent right away.
+    pub(super) async fn send(&mut self, client: &mut Client, text: &str) -> Result<Option<TurnId>> {
+        let (session, id, turn) = match dispatch(&self.store, client, text).await {
+            Err(DispatchError::Refused(_)) => return Ok(None),
+            result => result?,
+        };
         self.session = Some(Session {
             id: session,
             thread: client.conversation().thread_id().clone(),
@@ -156,7 +160,7 @@ impl Local {
                 turn: Some(turn.clone()),
             }),
         });
-        Ok(turn)
+        Ok(Some(turn))
     }
 
     pub(super) fn last_displayed(&self) -> Option<&TurnId> {
@@ -164,13 +168,15 @@ impl Local {
     }
 
     pub(super) fn unconfirmed(&self) -> bool {
-        self.session
-            .as_ref()
-            .and_then(|s| s.pending.as_ref())
-            .is_some_and(|p| p.turn.is_none())
+        self.unconfirmed_request().is_some()
     }
 
-    pub(super) async fn abandon(&self, client: &mut Client, id: &str) -> Result<()> {
+    pub(super) fn unconfirmed_request(&self) -> Option<&RequestId> {
+        let request = self.session.as_ref()?.pending.as_ref()?;
+        request.turn.is_none().then_some(&request.id)
+    }
+
+    pub(super) async fn abandon(&mut self, client: &mut Client, id: &str) -> Result<()> {
         let Some(Session {
             id: session,
             pending: Some(request),
@@ -186,6 +192,9 @@ impl Local {
             return Err("the send now appears in history, reconnect to recover it".into());
         }
         self.store.abandon(session, &request.id).await?;
+        if let Some(session) = &mut self.session {
+            session.pending = None;
+        }
         writeln!(
             io::stderr(),
             "Request released. Reconnect to send another message."

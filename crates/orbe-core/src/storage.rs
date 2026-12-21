@@ -55,7 +55,8 @@ pub trait Storage {
         turn: &TurnId,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
-    /// Close an unknown send only after explicit user confirmation. Never resend it.
+    /// Close a send that the runtime refused, or an unknown one after explicit user
+    /// confirmation. Never resend it.
     fn abandon(
         &self,
         session: &SessionId,

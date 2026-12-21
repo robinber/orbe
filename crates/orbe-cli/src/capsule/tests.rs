@@ -1,6 +1,9 @@
 use super::*;
 use crate::voice::{Port, tests::Server};
 use crate::{Options, input::Lines, interact};
+use orbe_core::storage::Storage;
+use orbe_core::{Conversation, ThreadId, TurnId};
+use orbe_storage::SqliteStore;
 use serde_json::json;
 use tokio::net::UnixListener;
 use tokio::sync::{mpsc, watch};
@@ -23,6 +26,179 @@ fn the_meter_tracks_microphone_samples_and_resets_on_release() {
     assert_eq!(state.label(), "Working");
     state.set_voice(Voice::Speaking);
     assert_eq!(state.label(), "Speaking");
+}
+
+struct Finder {
+    _dir: tempfile::TempDir,
+    cwd: std::path::PathBuf,
+    directory: std::path::PathBuf,
+    listener: UnixListener,
+    options: Options,
+}
+
+impl Finder {
+    fn new() -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().canonicalize()?;
+        std::fs::create_dir(home.join("private"))?;
+        let socket = home.join("private/server");
+        Ok(Self {
+            cwd: crate::app::workspace(&home)?,
+            directory: home.join(".orbe"),
+            listener: UnixListener::bind(&socket)?,
+            options: Options {
+                socket,
+                resume: None,
+                voice: true,
+            },
+            _dir: dir,
+        })
+    }
+
+    async fn run(
+        &self,
+        verify: impl AsyncFnOnce(&Port, Sender<String>, watch::Receiver<bool>) -> Result<()>,
+    ) -> Result<()> {
+        let port = Port::default();
+        let (lines, clicks) = Lines::new(None);
+        let (switch, enabled) = watch::channel(false);
+        timeout(Duration::from_secs(5), async {
+            tokio::try_join!(
+                interact(
+                    &self.options,
+                    &self.cwd,
+                    &self.directory,
+                    lines,
+                    switch,
+                    &port
+                ),
+                verify(&port, clicks, enabled)
+            )
+        })
+        .await??;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn finder_stays_open_after_a_failed_or_refused_request() -> Result<()> {
+    let finder = Finder::new()?;
+    finder
+        .run(async |port, clicks, mut enabled| {
+            let mut server =
+                Server::connect(&finder.listener, &finder.cwd, false, "on-request").await?;
+            enabled.changed().await?;
+            port.capsule.set_voice(Voice::Ready);
+
+            let refused = crate::voice::tests::ask(port, "Refuse this");
+            let start = server.frame().await?;
+            assert_eq!(start["method"], "turn/start");
+            server
+                .send(json!({"id":start["id"],"error":{"code":-32600,"message":"private"}}))
+                .await?;
+            assert_eq!(refused.await?, crate::controls::REFUSED);
+
+            let failed = crate::voice::tests::ask(port, "Fail this");
+            start_direct(&mut server, "first", false).await?;
+            server
+                .send(json!({"method":"turn/completed",
+                    "params":{"threadId":"session","turn":{"id":"first","status":"failed"}}}))
+                .await?;
+            assert!(failed.await?.contains("did not complete"));
+            assert_eq!(port.capsule.label(), "Turn failed");
+
+            let answer = crate::voice::tests::ask(port, "Try again");
+            start_direct(&mut server, "second", false).await?;
+            while port.capsule.label() != "Working" {
+                tokio::task::yield_now().await;
+            }
+            server
+                .send(json!({"method":"item/agentMessage/delta",
+                    "params":{"threadId":"session","turnId":"second","itemId":"i","delta":"Done"}}))
+                .await?;
+            server
+                .send(json!({"method":"turn/completed",
+                    "params":{"threadId":"session","turn":{"id":"second","status":"completed"}}}))
+                .await?;
+            server.answer("second", "Done").await?;
+            assert_eq!(answer.await?, "Done");
+            clicks.send("/detach".into()).await?;
+            clicks.closed().await;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn finder_opens_after_a_turn_failed_while_it_was_closed() -> Result<()> {
+    let finder = Finder::new()?;
+    let store = SqliteStore::open(&finder.directory).await?;
+    let main = Conversation::new(ThreadId::new("session")?, finder.cwd.clone());
+    let (session, request) = store.record_intent(&main).await?;
+    store
+        .acknowledge(&session, &request, &TurnId::new("first")?)
+        .await?;
+    finder
+        .run(async |port, clicks, mut enabled| {
+            let mut server =
+                Server::connect(&finder.listener, &finder.cwd, true, "on-request").await?;
+            server
+                .reply(
+                    "thread/turns/list",
+                    json!({"data":[{"id":"first","status":"failed","itemsView":"full","items":[]}],
+                        "nextCursor":null}),
+                )
+                .await?;
+            enabled.changed().await?;
+            port.capsule.set_voice(Voice::Ready);
+            assert_eq!(port.capsule.label(), "Turn failed");
+            let _reply = crate::voice::tests::ask(port, "Try again");
+            start_direct(&mut server, "second", true).await?;
+            clicks.send("/detach".into()).await?;
+            clicks.closed().await;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn finder_releases_an_unconfirmed_send_only_on_a_click() -> Result<()> {
+    let finder = Finder::new()?;
+    let store = SqliteStore::open(&finder.directory).await?;
+    let main = Conversation::new(ThreadId::new("session")?, finder.cwd.clone());
+    let (_, request) = store.record_intent(&main).await?;
+    finder
+        .run(async |port, clicks, mut enabled| {
+            let mut server =
+                Server::connect(&finder.listener, &finder.cwd, true, "on-request").await?;
+            server.answer("first", "Unrelated").await?;
+            enabled.changed().await?;
+            let card = review(&port.capsule, "could not confirm").await;
+            assert_eq!(card.accept, Some("Release request"));
+            assert_eq!(card.action(true), Some(format!("/abandon {request}")));
+            assert_eq!(card.action(false), None);
+
+            let blocked = crate::voice::tests::ask(port, "Do not send").await?;
+            assert!(blocked.contains("unconfirmed") && blocked.contains("No new request"));
+            let pending = store.load(&finder.cwd).await?.unwrap().pending.unwrap();
+            assert_eq!(pending.id, request);
+
+            clicks.send(card.action(true).unwrap()).await?;
+            server.answer("first", "Unrelated").await?;
+            while port.capsule.review.borrow().is_some() {
+                tokio::task::yield_now().await;
+            }
+            let _reply = crate::voice::tests::ask(port, "Next request");
+            start_direct(&mut server, "second", true).await?;
+            clicks.send("/detach".into()).await?;
+            clicks.closed().await;
+            Ok(())
+        })
+        .await?;
+    let pending = store.load(&finder.cwd).await?.unwrap().pending.unwrap();
+    assert_ne!(pending.id, request);
+    assert_eq!(pending.turn, Some(TurnId::new("second")?));
+    Ok(())
 }
 
 async fn review(state: &State, expected: &str) -> Rc<Review> {

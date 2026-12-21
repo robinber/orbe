@@ -80,7 +80,7 @@ fn status(client: &Client, local: &Local) -> io::Result<()> {
 async fn history(client: &mut Client) -> Result<()> {
     let turns = match client.history().await {
         Ok(turns) => turns,
-        Err(Error::Rejected(_)) => {
+        Err(Error::Rejected(..)) => {
             writeln!(io::stderr(), "Codex could not provide recent history.")?;
             return Ok(());
         }
@@ -117,7 +117,7 @@ pub(super) fn control_error(error: Error) -> Result<()> {
         | Error::UnsupportedDecision
         | Error::EmptyDirection
         | Error::Conversation(ConversationError::StaleTurn)
-        | Error::Rejected(_) => {
+        | Error::Rejected(..) => {
             writeln!(
                 io::stderr(),
                 "{error}. Use /status to check the current turn."
@@ -131,6 +131,7 @@ pub(super) fn control_error(error: Error) -> Result<()> {
 pub(super) enum Outcome<'a> {
     Continue,
     Detach,
+    Released,
     StopRejected(&'a str),
 }
 
@@ -169,7 +170,7 @@ pub(super) async fn handle<'a>(
         }
         ("/interrupt", id) if !id.is_empty() => {
             let result = client.interrupt_pending(id).await;
-            if matches!(result, Err(Error::Rejected("turn/interrupt"))) {
+            if matches!(result, Err(Error::Rejected("turn/interrupt", _))) {
                 return Ok(Outcome::StopRejected(id));
             }
             report(result, "Interruption requested.")?;
@@ -187,22 +188,28 @@ pub(super) async fn handle<'a>(
         }
         ("/abandon", id) if client.conversation().active_turn().is_none() && !id.is_empty() => {
             local.abandon(client, id).await?;
-            return Ok(Outcome::Detach);
+            return Ok(Outcome::Released);
         }
         _ if text.starts_with('/') => writeln!(io::stderr(), "{HELP}")?,
         _ => {
-            message(client, local, text).await?;
+            if matches!(message(client, local, text).await?, Sent::Refused) {
+                return Err(REFUSED.into());
+            }
         }
     }
     Ok(Outcome::Continue)
 }
 
+pub(super) const REFUSED: &str = "Codex refused the request. No turn started.";
+
+pub(super) enum Sent {
+    Started(TurnId),
+    Refused,
+    Blocked,
+}
+
 // Ordinary text from either input has exactly one route into a new turn.
-pub(super) async fn message(
-    client: &mut Client,
-    local: &mut Local,
-    text: &str,
-) -> Result<Option<TurnId>> {
+pub(super) async fn message(client: &mut Client, local: &mut Local, text: &str) -> Result<Sent> {
     if client.awaiting_final_event() {
         writeln!(io::stderr(), "{FINALIZING} Input not sent.")?;
     } else if client.conversation().active_turn().is_some() {
@@ -216,13 +223,15 @@ pub(super) async fn message(
             "Send unconfirmed. Input not sent. Use /detach or the exact /abandon command."
         )?;
     } else {
-        let turn = local.send(client, text).await?;
+        let Some(turn) = local.send(client, text).await? else {
+            return Ok(Sent::Refused);
+        };
         writeln!(
             io::stderr(),
             "turn {} InProgress",
             turn.as_str().escape_debug()
         )?;
-        return Ok(Some(turn));
+        return Ok(Sent::Started(turn));
     }
-    Ok(None)
+    Ok(Sent::Blocked)
 }

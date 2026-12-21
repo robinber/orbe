@@ -7,7 +7,8 @@ use orbe_codex::{Client, Status};
 use orbe_core::{Runtime, TurnId};
 use tokio::sync::{oneshot, watch};
 
-use crate::{Local, Result, controls};
+use crate::controls::{self, REFUSED, Sent};
+use crate::{Local, Result};
 
 mod answer;
 #[cfg(target_os = "macos")]
@@ -64,6 +65,11 @@ impl Port {
         Ok(self.ready().await?)
     }
 
+    pub(super) fn turn_failed(&self) {
+        #[cfg(target_os = "macos")]
+        self.capsule.turn_failed();
+    }
+
     #[cfg(target_os = "macos")]
     fn submit(&self, intent: Intent, transcript: String) -> oneshot::Receiver<String> {
         let (reply, receive) = oneshot::channel();
@@ -83,7 +89,7 @@ const APPROVAL: &str = "Codex needs a decision. Review it in the Orbe capsule.";
 
 fn busy(client: &Client, local: &Local) -> Option<&'static str> {
     if local.unconfirmed() {
-        Some("Delivery is unconfirmed. New work is paused until this is resolved.")
+        Some("Delivery is unconfirmed. New work is paused. Review it in Orbe.")
     } else if client.has_current_approval() {
         Some(APPROVAL)
     } else if client.awaiting_final_event() {
@@ -133,15 +139,21 @@ impl Delivery {
                 let state = busy(client, local).unwrap_or("Voice cannot run controls.");
                 format!("Nothing sent. {state}")
             }
-            Intent::Ask => {
-                if let Some(id) = controls::message(client, local, text).await? {
+            Intent::Ask => match controls::message(client, local, text).await? {
+                Sent::Started(id) => {
                     writeln!(io::stderr(), "Voice submitted {text:?}")?;
                     self.0 = Some((id, reply));
                     return Ok(());
                 }
-                let state = busy(client, local).unwrap_or("Check Orbe.");
-                format!("{state} No new request was sent.")
-            }
+                Sent::Refused => {
+                    writeln!(io::stderr(), "{REFUSED}")?;
+                    REFUSED.into()
+                }
+                Sent::Blocked => {
+                    let state = busy(client, local).unwrap_or("Check Orbe.");
+                    format!("{state} No new request was sent.")
+                }
+            },
         };
         // A new press or a disconnect only withdraws interest in speech.
         let _ = reply.send(result);

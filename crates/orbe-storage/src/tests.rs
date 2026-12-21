@@ -242,6 +242,10 @@ async fn dispatch_commits_before_sending_and_never_replays_a_lost_receipt() -> R
             &self.conversation
         }
 
+        fn refused(_: &Error) -> bool {
+            false
+        }
+
         async fn start_turn(&mut self, _: &str, request: &RequestId) -> Result<TurnId, Error> {
             self.sends += 1;
             let stored = self
@@ -275,5 +279,57 @@ async fn dispatch_commits_before_sending_and_never_replays_a_lost_receipt() -> R
         Err(DispatchError::Intent(Error::Pending))
     ));
     assert_eq!(runtime.sends, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_explicit_refusal_closes_the_intent_and_allows_the_next_send() -> Result<(), Error> {
+    use orbe_core::{DispatchError, Runtime, dispatch};
+
+    struct Refusing(Conversation, Vec<RequestId>);
+
+    impl Runtime for Refusing {
+        type Error = io::Error;
+
+        fn conversation(&self) -> &Conversation {
+            &self.0
+        }
+
+        fn refused(error: &io::Error) -> bool {
+            error.kind() == io::ErrorKind::InvalidInput
+        }
+
+        fn start_turn(
+            &mut self,
+            text: &str,
+            request: &RequestId,
+        ) -> impl Future<Output = io::Result<TurnId>> {
+            self.1.push(request.clone());
+            std::future::ready(Err(match text {
+                "refused" => io::ErrorKind::InvalidInput.into(),
+                _ => io::ErrorKind::ConnectionReset.into(),
+            }))
+        }
+    }
+
+    let root = tempdir()?;
+    let store = SqliteStore::open(&root.path().join("data")).await?;
+    let project = root.path().join("project");
+    fs::create_dir(&project).await?;
+    let conversation = Conversation::new(ThreadId::new("thread")?, project.clone());
+    let mut runtime = Refusing(conversation, Vec::new());
+    assert!(matches!(
+        dispatch(&store, &mut runtime, "refused").await,
+        Err(DispatchError::Refused(_))
+    ));
+    assert_eq!(store.load(&project).await?.unwrap().pending, None);
+    assert!(matches!(
+        dispatch(&store, &mut runtime, "lost").await,
+        Err(DispatchError::Send(_))
+    ));
+    let pending = store.load(&project).await?.unwrap().pending.unwrap();
+    assert_eq!(pending.turn, None);
+    assert_ne!(runtime.1[0], runtime.1[1]);
+    assert_eq!(runtime.1, [runtime.1[0].clone(), pending.id]);
     Ok(())
 }

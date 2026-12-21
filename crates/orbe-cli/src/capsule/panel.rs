@@ -13,7 +13,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSDate, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, ns_string};
 
-use super::{Review, State, Voice};
+use super::{Kind, Review, State, Voice};
 use crate::{Result, voice};
 
 pub(crate) fn application(mtm: MainThreadMarker) -> Result<Retained<NSApplication>> {
@@ -289,7 +289,7 @@ impl Content {
                 x -= 125.0;
             }
             if let Some(action) = request.action(false) {
-                let title = if request.decline {
+                let title = if request.kind == Kind::Decision {
                     "Decline"
                 } else {
                     "Stop turn"

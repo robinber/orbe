@@ -85,8 +85,8 @@ impl Rpc {
                     self.buffer(message, len)?;
                 } else if message["id"] != id {
                     return Err(Error::Protocol);
-                } else if message.get("error").is_some() {
-                    return Err(Error::Rejected(method));
+                } else if let Some(error) = message.get("error") {
+                    return Err(Error::Rejected(method, error["code"].as_i64()));
                 } else {
                     return message
                         .get_mut("result")
@@ -527,6 +527,42 @@ mod tests {
             client.next_event().await?,
             Event::ApprovalResolved
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_errors_raised_before_a_turn_starts_prove_a_refusal() -> Result<(), Error> {
+        use futures_util::SinkExt;
+        use orbe_core::{Runtime, storage::RequestId};
+        use tokio_tungstenite::tungstenite::Message;
+
+        for (code, refused) in [
+            (json!(-32001), true),
+            (json!(-32600), true),
+            (json!(-32602), true),
+            (json!(-32603), false),
+            (json!("-32600"), false),
+            (json!(null), false),
+        ] {
+            let (mut client, peer) = fixture().await?;
+            client.finish(&ThreadId::new("thread")?, &TurnId::new("turn")?)?;
+            let mut server = WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
+            let reply = json!({"id":1,"error":{"code":code,"message":"private details"}});
+            server.send(Message::text(reply.to_string())).await?;
+            let error = client
+                .start_turn("Work", &RequestId::new("request")?)
+                .await
+                .unwrap_err();
+            assert_eq!(Client::refused(&error), refused, "{code}");
+            assert!(!error.to_string().contains("private"));
+        }
+        for error in [
+            Error::Rejected("turn/steer", Some(-32600)),
+            Error::Timeout,
+            Error::Disconnected,
+        ] {
+            assert!(!Client::refused(&error));
+        }
         Ok(())
     }
 }
