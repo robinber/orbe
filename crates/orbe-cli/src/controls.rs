@@ -192,7 +192,10 @@ pub(super) async fn handle<'a>(
         }
         _ if text.starts_with('/') => writeln!(io::stderr(), "{HELP}")?,
         _ => {
-            if matches!(message(client, local, text, None).await?, Sent::Refused) {
+            if matches!(
+                message(client, local, text, None, orbe_codex::WebAccess::Default).await?,
+                Sent::Refused
+            ) {
                 return Err(REFUSED.into());
             }
         }
@@ -214,6 +217,7 @@ pub(super) async fn message(
     local: &mut Local,
     text: &str,
     dialogue: Option<&str>,
+    web: orbe_codex::WebAccess,
 ) -> Result<Sent> {
     if client.awaiting_final_event() {
         writeln!(io::stderr(), "{FINALIZING} Input not sent.")?;
@@ -228,7 +232,7 @@ pub(super) async fn message(
             "Send unconfirmed. Input not sent. Use /detach or the exact /abandon command."
         )?;
     } else {
-        let Some(turn) = local.send(client, text, dialogue).await? else {
+        let Some(turn) = local.send(client, text, dialogue, web).await? else {
             return Ok(Sent::Refused);
         };
         writeln!(

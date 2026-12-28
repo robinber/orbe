@@ -170,6 +170,8 @@ fn call() -> Incoming {
     Incoming::Call {
         id: "c".into(),
         project: None,
+        source: None,
+        subject: None,
     }
 }
 
@@ -223,7 +225,7 @@ async fn a_press_takes_priority_and_only_an_unheard_reply_waits_for_another_chan
             &port,
             |_: &[Exchange]| ready(Ok((next.take().unwrap(), Route::Live))),
             |text: &str| {
-                assert_eq!(text, "Tests passed.");
+                assert_eq!(text, "Réponse de Codex. Tests passed.");
                 ready(Ok(speech.borrow_mut().pop_front().unwrap()))
             },
         );
@@ -285,7 +287,8 @@ async fn only_playback_of_the_matching_result_consumes_a_pending_announcement() 
             ),
             terminal
         )?;
-        assert!(restart && audio.playback_started);
+        assert!(restart);
+        assert_eq!(audio.playback_started, played || route != Route::Replay);
         assert!(matches!(script.sent.last(), Some(Outgoing::Reply { .. })));
         assert_eq!(
             port.capsule.take_announcement(),
@@ -305,7 +308,7 @@ async fn fast_synthesis_cannot_overfill_the_fifteen_second_speaker_buffer() -> R
         script.events.push_back(Incoming::Samples(vec![1; 2400]));
     }
     script.events.push_back(Incoming::Idle);
-    let end = announce(&mut audio, &mut timer, ready(Ok(&mut script)), &port).await?;
+    let end = announce(&mut audio, &mut timer, ready(Ok(&mut script)), &port, true).await?;
     assert!(matches!(end, End::Finished));
     assert_eq!(audio.played.len(), 35 * 24_000);
     assert!(audio.peak < 15 * 24_000);
@@ -323,7 +326,7 @@ async fn a_long_announcement_finishes_and_a_stalled_connection_is_not_retried() 
         idle_at: Some(time::Instant::now() + RESPONSE_LIMIT + Duration::from_secs(1)),
         ..Script::default()
     };
-    let end = announce(&mut audio, &mut timer, ready(Ok(&mut script)), &port).await?;
+    let end = announce(&mut audio, &mut timer, ready(Ok(&mut script)), &port, true).await?;
     assert!(matches!(end, End::Finished));
     assert!(script.spoken);
     assert_eq!(audio.played, [1]);
@@ -331,7 +334,7 @@ async fn a_long_announcement_finishes_and_a_stalled_connection_is_not_retried() 
     let slow = pending::<Result<&mut Script>>();
     let end = timeout(
         CONNECT_LIMIT + POLL,
-        announce(&mut audio, &mut timer, slow, &port),
+        announce(&mut audio, &mut timer, slow, &port, true),
     )
     .await??;
     assert!(matches!(end, End::Finished));
@@ -377,11 +380,22 @@ async fn routing_overlaps_the_call_and_an_uncertain_answer_only_asks_for_clarifi
         unused.try_recv(),
         Err(oneshot::error::TryRecvError::Empty)
     ));
-    assert!(matches!(script.sent.as_slice(), [
-        Outgoing::Start, Outgoing::Samples(_), Outgoing::Samples(_),
-        Outgoing::End, Outgoing::Reply {response: Response::Status(message), ..}, Outgoing::Finish
-    ] if message.contains("Nothing sent")));
-    assert_eq!(audio.played, [1]);
+    assert!(matches!(
+        script.sent.as_slice(),
+        [
+            Outgoing::Start,
+            Outgoing::Samples(_),
+            Outgoing::Samples(_),
+            Outgoing::End
+        ]
+    ));
+    assert_eq!(audio.played, Vec::<i16>::new());
+    assert!(
+        port.search
+            .notice
+            .take()
+            .is_some_and(|message| message.contains("reformuler"))
+    );
     Ok(())
 }
 
@@ -432,6 +446,8 @@ async fn only_status_uses_the_project_supplied_by_the_voice_provider() -> Result
         let tool = Incoming::Call {
             id: "c".into(),
             project: project.map(str::to_owned),
+            source: None,
+            subject: None,
         };
         let mut script = Script {
             events: [tool, transcript()].into(),
@@ -834,14 +850,14 @@ async fn a_new_press_or_cancel_discards_in_flight_playback() -> Result<()> {
         let mut audio = microphone();
         audio.events.push_back(action);
         let mut script = Script {
-            events: [Incoming::Samples(vec![9]), call()].into(),
+            events: [Incoming::Samples(vec![9]), transcript()].into(),
             ..Script::default()
         };
         assert_eq!(
             press(
                 &mut audio,
                 &mut time::interval(POLL),
-                ready(Ok((&mut script, Route::Work))),
+                ready(Ok((&mut script, Route::Live))),
                 &Port::default(),
             )
             .await?,
@@ -933,3 +949,4 @@ async fn a_failed_close_keeps_the_whole_answer_and_the_next_press() -> Result<()
 }
 
 mod follow_up;
+mod web;

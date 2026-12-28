@@ -21,7 +21,7 @@ fn request(client: &Client, key: HeaderValue, text: &str) -> RequestBuilder {
         "store": false,
         "stream": true,
         "input": [{"type":"user_input","content":[
-            {"type":"text","text":format!("Réponse de Codex. {text}")}
+            {"type":"text","text":text}
         ]}],
         "response_format": {"type":"audio","mime_type":"audio/l16"},
         "generation_config": {"speech_config":[{"voice":"Fola"}]}
@@ -144,7 +144,12 @@ mod tests {
     fn synthesis_uses_one_text_input_and_a_sensitive_header() -> Result<()> {
         let client = super::super::client()?;
         let key = super::super::api_key(b"redaction-fixture")?;
-        let request = request(&client, key, "Dis \"oui\" et lance le test. Pourquoi ?").build()?;
+        let request = request(
+            &client,
+            key,
+            "Réponse de Codex. Dis \"oui\" et lance le test. Pourquoi ?",
+        )
+        .build()?;
         assert_eq!(request.method(), http::Method::POST);
         assert_eq!(request.url().as_str(), ENDPOINT);
         assert_eq!(request.timeout(), Some(&ANNOUNCEMENT_LIMIT));

@@ -181,17 +181,17 @@ async fn unknown_schema_is_left_untouched() -> Result<(), Error> {
     let root = tempdir()?;
     let data = root.path().join("data");
     let store = SqliteStore::open(&data).await?;
-    sqlx::query("PRAGMA user_version = 4")
+    sqlx::query("PRAGMA user_version = 5")
         .execute(&store.pool)
         .await?;
     assert!(matches!(
         SqliteStore::open(&data).await,
-        Err(Error::Schema(4))
+        Err(Error::Schema(5))
     ));
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&store.pool)
         .await?;
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
     Ok(())
 }
 
@@ -331,5 +331,50 @@ async fn an_explicit_refusal_closes_the_intent_and_allows_the_next_send() -> Res
     assert_eq!(pending.turn, None);
     assert_ne!(runtime.1[0], runtime.1[1]);
     assert_eq!(runtime.1, [runtime.1[0].clone(), pending.id]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn version_three_requests_remain_ordinary_and_only_a_checked_turn_can_be_confirmed()
+-> Result<(), Error> {
+    let dir = tempdir()?;
+    let database = dir.path().join("data");
+    let options = SqliteConnectOptions::new().filename(private_database(&database).await?);
+    let pool = SqlitePoolOptions::new().connect_with(options).await?;
+    for migration in [
+        include_str!("../migrations/0001.sql"),
+        include_str!("../migrations/0002.sql"),
+        include_str!("../migrations/0003.sql"),
+    ] {
+        sqlx::raw_sql(migration).execute(&pool).await?;
+    }
+    let old = SqliteStore {
+        pool,
+        check_web_policy: false,
+    };
+    let project = Conversation::new(ThreadId::new("thread")?, dir.path().to_owned());
+    let (session, request) = old.record_intent(&project).await?;
+    let first = TurnId::new("first")?;
+    old.acknowledge(&session, &request, &first).await?;
+    old.finish_displayed(&session, &request, &first).await?;
+    old.pool.close().await;
+    let store = SqliteStore::open(&database).await?;
+    assert!(!store.needs_web_proof(&session, &first).await?);
+    assert!(matches!(
+        store.confirm_web(&session, &first).await,
+        Err(Error::StaleRequest)
+    ));
+    let (same, request) = store.for_dispatch(true).record_intent(&project).await?;
+    assert_eq!(same, session);
+    let next = TurnId::new("next")?;
+    store.acknowledge(&session, &request, &next).await?;
+    assert!(matches!(
+        store.confirm_web(&session, &next).await,
+        Err(Error::StaleRequest)
+    ));
+    store.finish_displayed(&session, &request, &next).await?;
+    assert!(store.needs_web_proof(&session, &next).await?);
+    store.confirm_web(&session, &next).await?;
+    assert!(!store.needs_web_proof(&session, &next).await?);
     Ok(())
 }

@@ -25,7 +25,10 @@ async fn upgrades_v1_without_losing_an_open_request_and_recovers_the_chat() -> R
     sqlx::raw_sql(include_str!("../../migrations/0001.sql"))
         .execute(&pool)
         .await?;
-    let old = SqliteStore { pool };
+    let old = SqliteStore {
+        pool,
+        check_web_policy: false,
+    };
     let (session, parent) = old.record_intent(&project).await?;
     let turn = TurnId::new("turn")?;
     old.acknowledge(&session, &parent, &turn).await?;
@@ -99,7 +102,10 @@ async fn upgrades_v2_without_reassigning_an_uncertain_chat() -> Result<(), Error
     ] {
         sqlx::raw_sql(migration).execute(&pool).await?;
     }
-    let old = SqliteStore { pool };
+    let old = SqliteStore {
+        pool,
+        check_web_policy: false,
+    };
     let (session, request) = old.record_intent(&cwd).await?;
     old.acknowledge(&session, &request, &TurnId::new("turn")?)
         .await?;

@@ -185,7 +185,7 @@ async fn interact(
                     display("\n")?;
                     writeln!(io::stderr(), "turn {} {status:?}", id.as_str().escape_debug())?;
                     let saved = local.displayed(&id).await?;
-                    let notify = (finder && saved).then_some(port);
+                    let notify = (saved && (finder || client.web_results(&id).is_some())).then_some(port);
                     delivery.finished(&mut client, &local, &id, status, notify).await?;
                     if status == Status::Failed {
                         turn_failed(finder, port)?;

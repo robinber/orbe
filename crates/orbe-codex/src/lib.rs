@@ -188,6 +188,7 @@ pub struct Client {
     streamed_items: HashSet<String>,
     // The message whose last fragment left the current line open.
     line_item: Option<String>,
+    checked: Option<(TurnId, WebActivity)>,
 }
 
 impl fmt::Debug for Client {
@@ -195,6 +196,35 @@ impl fmt::Debug for Client {
         f.debug_struct("Client")
             .field("thread", self.conversation.thread_id())
             .finish_non_exhaustive()
+    }
+}
+
+enum WebActivity {
+    Results(Vec<String>),
+    Offline { searched: bool },
+}
+
+impl WebActivity {
+    fn observe(&mut self, completed: bool, item: &Value) {
+        let Self::Results(urls) = self else {
+            *self = Self::Offline { searched: true };
+            return;
+        };
+        if completed && let Some(results) = item["results"].as_array() {
+            // Search and page-open actions can both return results without
+            // an action URL. Only structured results count, never the query.
+            for link in results.iter().filter_map(|result| result["url"].as_str()) {
+                if urls.len() == 64 {
+                    break;
+                }
+                if link.starts_with("https://")
+                    && link.len() <= 8192
+                    && !urls.iter().any(|url| url == link)
+                {
+                    urls.push(link.to_owned());
+                }
+            }
+        }
     }
 }
 
@@ -335,6 +365,7 @@ impl Client {
             rejoined: false,
             streamed_items: HashSet::new(),
             line_item: None,
+            checked: None,
         };
         let history = if resume.is_some() {
             client.restore().await?
@@ -437,6 +468,13 @@ impl Client {
                         return Ok(self.agent_text(item, delta));
                     }
                 }
+                "item/started" | "item/completed" if params["item"]["type"] == "webSearch" => {
+                    if let Some((id, evidence)) = &mut self.checked
+                        && id == turn
+                    {
+                        evidence.observe(method == "item/completed", &params["item"]);
+                    }
+                }
                 "item/completed" if params["item"]["type"] == "agentMessage" => {
                     self.rejoined = false;
                     let item = &params["item"];
@@ -484,9 +522,22 @@ impl Runtime for Client {
     }
 }
 
+/// Web instructions scoped to one dispatch. No change to sandbox permissions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WebAccess {
+    /// Use the thread's ordinary instructions.
+    #[default]
+    Default,
+    /// Require an opened and cited public page.
+    Required,
+    /// Instruct Codex to use local information only.
+    Prohibited,
+}
+
 struct Turn<'a> {
     client: &'a mut Client,
     dialogue: Option<&'a str>,
+    web: WebAccess,
 }
 
 impl Client {
@@ -495,9 +546,37 @@ impl Client {
         &'a mut self,
         dialogue: Option<&'a str>,
     ) -> impl Runtime<Error = Error> + 'a {
+        self.with_web_access(dialogue, WebAccess::Default)
+    }
+
+    /// Keep the web instructions separate from the user's text and untrusted dialogue.
+    pub fn with_web_access<'a>(
+        &'a mut self,
+        dialogue: Option<&'a str>,
+        web: WebAccess,
+    ) -> impl Runtime<Error = Error> + 'a {
         Turn {
             client: self,
             dialogue,
+            web,
+        }
+    }
+
+    /// URLs returned by this turn’s completed web tool calls, before a later dispatch.
+    #[must_use]
+    pub fn web_results(&self, id: &TurnId) -> Option<&[String]> {
+        match &self.checked {
+            Some((turn, WebActivity::Results(urls))) if turn == id => Some(urls),
+            _ => None,
+        }
+    }
+
+    /// Whether a turn instructed to stay offline nevertheless used web search.
+    #[must_use]
+    pub fn offline_search(&self, id: &TurnId) -> Option<bool> {
+        match &self.checked {
+            Some((turn, WebActivity::Offline { searched })) if turn == id => Some(*searched),
+            _ => None,
         }
     }
 }
@@ -541,11 +620,28 @@ impl Runtime for Turn<'_> {
                 "kind":"untrusted", "name":"orbe_recent_voice_dialogue", "value":dialogue
             });
         }
+        let instruction = match self.web {
+            WebAccess::Default => None,
+            WebAccess::Required => Some(
+                "Use web search to verify the public fact. Never put private data, project contents, paths or conversation history in web queries. Open the requested publisher's page with the web tool and confirm it supports the answer. Give one short spoken French conclusion on the first line. Put its exact opened HTTPS URL on the next line. If you cannot verify it, report that without a URL.",
+            ),
+            WebAccess::Prohibited => Some(
+                "Do not search the web, open external pages or call online services. Use only permitted local information. State any resulting limitations.",
+            ),
+        };
+        if let Some(value) = instruction {
+            params["additionalContext"]["orbe_web"] = json!({"kind":"application", "value":value});
+        }
         let response = client.rpc.request("turn/start", params).await?;
         let id = TurnId::new(string(&response["turn"]["id"])?)?;
         client.conversation.begin(&thread, id.clone())?;
         // A rejoined turn may already hold a grant issued on another connection.
         client.approvals.started(&id);
+        client.checked = match self.web {
+            WebAccess::Default => None,
+            WebAccess::Required => Some((id.clone(), WebActivity::Results(Vec::new()))),
+            WebAccess::Prohibited => Some((id.clone(), WebActivity::Offline { searched: false })),
+        };
         Ok(id)
     }
 }

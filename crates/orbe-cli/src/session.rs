@@ -41,6 +41,8 @@ pub(super) struct Local {
     store: SqliteStore,
     session: Option<Session>,
     preview: Option<delegation::Preview>,
+    #[cfg(target_os = "macos")]
+    pub(super) verification: Option<(TurnId, crate::voice::search::Requirement)>,
 }
 
 impl Local {
@@ -86,6 +88,8 @@ impl Local {
             store,
             session,
             preview: None,
+            #[cfg(target_os = "macos")]
+            verification: None,
         };
         if let Some(found) = local.recover(&mut client, None).await? {
             history = Some(found);
@@ -151,12 +155,20 @@ impl Local {
         client: &mut Client,
         text: &str,
         dialogue: Option<&str>,
+        web: orbe_codex::WebAccess,
     ) -> Result<Option<TurnId>> {
-        let (session, id, turn) =
-            match dispatch(&self.store, &mut client.with_dialogue(dialogue), text).await {
-                Err(DispatchError::Refused(_)) => return Ok(None),
-                result => result?,
-            };
+        let (session, id, turn) = match dispatch(
+            &self
+                .store
+                .for_dispatch(web != orbe_codex::WebAccess::Default),
+            &mut client.with_web_access(dialogue, web),
+            text,
+        )
+        .await
+        {
+            Err(DispatchError::Refused(_)) => return Ok(None),
+            result => result?,
+        };
         self.session = Some(Session {
             id: session,
             thread: client.conversation().thread_id().clone(),
@@ -167,6 +179,21 @@ impl Local {
             }),
         });
         Ok(Some(turn))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) async fn needs_web_proof(&self, turn: &TurnId) -> Result<bool> {
+        let Some(session) = &self.session else {
+            return Ok(false);
+        };
+        Ok(self.store.needs_web_proof(&session.id, turn).await?)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) async fn confirm_web(&self, turn: &TurnId) -> Result<()> {
+        let session = self.session.as_ref().ok_or("missing web request")?;
+        self.store.confirm_web(&session.id, turn).await?;
+        Ok(())
     }
 
     pub(super) fn last_displayed(&self) -> Option<&TurnId> {

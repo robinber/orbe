@@ -13,7 +13,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSDate, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, ns_string};
 
-use super::{Kind, Review, State, Voice};
+use super::{Display, Kind, Review, State, Voice};
 use crate::{Result, voice};
 
 pub(crate) fn application(mtm: MainThreadMarker) -> Result<Retained<NSApplication>> {
@@ -104,6 +104,8 @@ pub(super) struct Panel {
 
 struct Content {
     review: Option<Rc<Review>>,
+    web: Option<Rc<Display>>,
+    directory: Option<tempfile::TempDir>,
     error: Option<String>,
     title: Retained<NSTextField>,
     subtitle: Retained<NSTextField>,
@@ -173,16 +175,21 @@ impl Panel {
         {
             self.content = None;
         }
-        if self
-            .content
-            .as_ref()
-            .is_none_or(|old| state.needs_refresh(old.review.as_ref(), old.error.as_deref()))
-        {
+        let web = state.displayed_web();
+        if self.content.as_ref().is_none_or(|old| {
+            state.needs_refresh(old.review.as_ref(), old.error.as_deref())
+                || match (&old.web, &web) {
+                    (Some(previous), Some(current)) => !Rc::ptr_eq(previous, current),
+                    (None, None) => false,
+                    _ => true,
+                }
+        }) {
             self.content = Some(Content::show(
                 &self.window,
                 state.review.borrow().clone(),
                 state.error.borrow().clone(),
                 self.welcome.as_deref(),
+                web,
             )?);
         }
         let content = self.content.as_mut().ok_or("capsule unavailable")?;
@@ -204,6 +211,23 @@ impl Panel {
         }
         self.app.updateWindows();
         let click = content.take_click();
+        if let Some(web) = &content.web {
+            match click.as_deref() {
+                Some("sources") => {
+                    if web.open(&mut content.directory).is_err() {
+                        content
+                            .subtitle
+                            .setStringValue(ns_string!("Could not open web sources"));
+                    }
+                    return Ok(None);
+                }
+                Some("dismiss") => {
+                    state.dismiss_web(web);
+                    return Ok(None);
+                }
+                _ => {}
+            }
+        }
         // A retry can fail with the very same message before the next tick.
         if click.as_deref() == Some("/voice on") {
             self.content = None;
@@ -226,6 +250,7 @@ impl Content {
         review: Option<Rc<Review>>,
         error: Option<String>,
         welcome: Option<&str>,
+        web: Option<Rc<Display>>,
     ) -> Result<Self> {
         let mtm = window.mtm();
         let mouse = NSEvent::mouseLocation();
@@ -242,8 +267,17 @@ impl Content {
             )
         } else if error.is_some() {
             (440.0, 190.0)
+        } else if let Some(web) = web.as_deref() {
+            (
+                360.0,
+                if matches!(web, Display::Pending) {
+                    56.0
+                } else {
+                    100.0
+                },
+            )
         } else if welcome.is_some() {
-            (360.0, 124.0)
+            (380.0, 156.0)
         } else {
             (228.0, 56.0)
         };
@@ -264,18 +298,34 @@ impl Content {
             details: None,
             shown: 0.0,
             review,
+            web,
+            directory: None,
             error,
             label: "",
         };
-        content.button(
-            &view,
+        content.populate(&view, welcome)?;
+        window.setFrame_display(
+            rect(visible.mid().x - w / 2.0, visible.min().y + 16.0, w, h),
+            false,
+        );
+        window.setContentView(Some(&view));
+        window.orderFrontRegardless();
+        content.shown = NSProcessInfo::processInfo().systemUptime();
+        Ok(content)
+    }
+
+    fn populate(&mut self, view: &NSView, welcome: Option<&str>) -> Result<()> {
+        let w = view.bounds().size.width;
+        let h = view.bounds().size.height;
+        self.button(
+            view,
             rect(w - 43.0, h - 42.0, 30.0, 28.0),
             "×",
             "/detach".into(),
         );
-        if let Some(request) = content.review.clone() {
-            content.details = Some(details(
-                &view,
+        if let Some(request) = self.review.clone() {
+            self.details = Some(details(
+                view,
                 rect(14.0, 58.0, w - 28.0, h - 115.0),
                 &request.details,
             )?);
@@ -285,7 +335,7 @@ impl Content {
             {
                 let width = if title == "Allow once" { 120.0 } else { 154.0 };
                 x = w - width - 15.0;
-                content.button(&view, rect(x, 14.0, width, 32.0), title, action);
+                self.button(view, rect(x, 14.0, width, 32.0), title, action);
                 x -= 125.0;
             }
             if let Some(action) = request.action(false) {
@@ -294,35 +344,42 @@ impl Content {
                 } else {
                     "Stop turn"
                 };
-                content.button(&view, rect(x, 14.0, 120.0, 32.0), title, action);
+                self.button(view, rect(x, 14.0, 120.0, 32.0), title, action);
             }
-        } else if let Some(error) = &content.error {
-            content.details = Some(details(
-                &view,
-                rect(14.0, 58.0, w - 28.0, h - 115.0),
-                error,
-            )?);
-            content.button(
-                &view,
+        } else if let Some(error) = &self.error {
+            self.details = Some(details(view, rect(14.0, 58.0, w - 28.0, h - 115.0), error)?);
+            self.button(
+                view,
                 rect(w - 135.0, 14.0, 120.0, 32.0),
                 "Retry voice",
                 "/voice on".into(),
             );
+        } else if let Some(web) = self.web.clone() {
+            if !matches!(web.as_ref(), Display::Pending) {
+                self.button(
+                    view,
+                    rect(w - 118.0, 10.0, 100.0, 32.0),
+                    "Dismiss",
+                    "dismiss".into(),
+                );
+                if !matches!(web.as_ref(), Display::Failed(_)) {
+                    self.button(
+                        view,
+                        rect(w - 228.0, 10.0, 100.0, 32.0),
+                        "Sources",
+                        "sources".into(),
+                    );
+                }
+            }
         } else if let Some(message) = welcome {
-            let notice = NSTextField::wrappingLabelWithString(&NSString::from_str(message), mtm);
+            let notice =
+                NSTextField::wrappingLabelWithString(&NSString::from_str(message), view.mtm());
             notice.setFrame(rect(19.0, 10.0, w - 38.0, h - 63.0));
             notice.setFont(Some(&NSFont::systemFontOfSize(12.0)));
             notice.setTextColor(Some(&NSColor::colorWithWhite_alpha(0.86, 1.0)));
             view.addSubview(&notice);
         }
-        window.setFrame_display(
-            rect(visible.mid().x - w / 2.0, visible.min().y + 16.0, w, h),
-            false,
-        );
-        window.setContentView(Some(&view));
-        window.orderFrontRegardless();
-        content.shown = NSProcessInfo::processInfo().systemUptime();
-        Ok(content)
+        Ok(())
     }
 
     fn button(&mut self, view: &NSView, frame: NSRect, title: &str, action: String) {
@@ -354,7 +411,9 @@ impl Content {
             status.setTitle(&NSString::from_str(&format!("{label} · {project}")));
             let title = self.review.as_ref().map_or(label, |r| r.title);
             self.title.setStringValue(&NSString::from_str(title));
-            let subtitle = if self.review.is_some() {
+            let subtitle = if let Some(web) = &self.web {
+                format!("{project} · {}", web.label())
+            } else if self.review.is_some() {
                 format!("{label} · {project}")
             } else {
                 project.to_owned()
@@ -430,7 +489,10 @@ impl Content {
                 }
             }
         }
-        if click.is_some() {
+        if click
+            .as_deref()
+            .is_some_and(|action| action.starts_with('/'))
+        {
             for (button, action) in &self.buttons {
                 if action != "/detach" {
                     button.setEnabled(false);

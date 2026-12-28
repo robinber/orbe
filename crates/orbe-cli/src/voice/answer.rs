@@ -55,7 +55,7 @@ pub(super) async fn inspect(
             Some(state) => Ok(Answer::notice(format!(
                 "{state} No confirmed answer is available yet."
             ))),
-            None => read(client, local, local.last_displayed()).await,
+            None => read(client, local, local.last_displayed(), None).await,
         };
     }
     let turn = turn.unwrap_or("Codex is idle.");
@@ -84,6 +84,7 @@ pub(super) async fn read(
     client: &mut Client,
     local: &Local,
     expected: Option<&TurnId>,
+    notify: Option<&super::Port>,
 ) -> Result<Answer> {
     let Some(id) = expected else {
         return Ok(Answer::notice(MISSING));
@@ -104,6 +105,36 @@ pub(super) async fn read(
     if let Some(state) = local.delegation_status(Some(id)).await {
         return Ok(Answer::notice(delegation(state)));
     }
+    #[cfg(target_os = "macos")]
+    if local.needs_web_proof(id).await? {
+        if let Some(searched) = client.offline_search(id) {
+            if searched {
+                return Ok(Answer::notice(
+                    "Codex used web search despite the prohibition.",
+                ));
+            }
+        } else {
+            let Some((_, requirement)) = local.verification.as_ref().filter(|(turn, _)| turn == id)
+            else {
+                return Ok(Answer::notice(
+                    "No verified source is available for this reply.",
+                ));
+            };
+            let Some(source) =
+                super::search::codex_source(client, id, requirement, reply.unwrap_or_default())
+            else {
+                return Ok(Answer::notice(
+                    "Codex did not supply a matching verified source.",
+                ));
+            };
+            if let Some(port) = notify {
+                port.capsule.show_codex_source(id, source);
+            }
+        }
+        local.confirm_web(id).await?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = notify;
     Ok(reply.map_or_else(|| Answer::notice(MISSING), spoken))
 }
 

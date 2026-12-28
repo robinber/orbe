@@ -1,6 +1,7 @@
 //! Main-thread display state. Only the native panel can submit a click.
 
 mod panel;
+mod sources;
 pub(crate) use panel::application;
 
 use std::cell::{Cell, RefCell};
@@ -15,7 +16,10 @@ use orbe_core::{Runtime, TurnId};
 use tokio::sync::mpsc::Sender;
 use tokio::time::{self, MissedTickBehavior};
 
-use crate::{Local, Result};
+use crate::{
+    Local, Result,
+    voice::search::{Citation, Display},
+};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Voice {
@@ -37,9 +41,42 @@ pub(crate) struct State {
     announcement: RefCell<Option<(TurnId, String)>>,
     review: RefCell<Option<Rc<Review>>>,
     error: RefCell<Option<String>>,
+    web: RefCell<Option<Rc<Display>>>,
+    codex_source: RefCell<Option<(TurnId, Rc<Display>)>>,
 }
 
 impl State {
+    pub(crate) fn show_codex_source(&self, turn: &TurnId, source: Citation) {
+        // A public answer may still be waiting to speak. Switch publishers only
+        // when this exact Codex turn takes the audio channel.
+        self.codex_source
+            .replace(Some((turn.clone(), Rc::new(Display::Codex(source)))));
+    }
+
+    pub(crate) fn show_web(&self, display: Option<Display>) {
+        if display.is_none() {
+            self.codex_source.take();
+        }
+        self.web.replace(display.map(Rc::new));
+    }
+
+    pub(crate) fn displayed_web(&self) -> Option<Rc<Display>> {
+        self.web.borrow().clone()
+    }
+
+    fn dismiss_web(&self, displayed: &Rc<Display>) {
+        self.web.borrow_mut().take_if(|current| {
+            Rc::ptr_eq(displayed, current) && !matches!(current.as_ref(), Display::Pending)
+        });
+        self.codex_source
+            .borrow_mut()
+            .take_if(|(_, current)| Rc::ptr_eq(displayed, current));
+    }
+
+    pub(crate) fn can_announce(&self) -> bool {
+        self.voice.get() == Voice::Ready && self.review.borrow().is_none()
+    }
+
     pub(crate) fn set_voice(&self, voice: Voice) {
         if voice == Voice::Off {
             self.announcement.replace(None);
@@ -73,6 +110,12 @@ impl State {
         self.notice.set(Some("Turn failed"));
     }
 
+    pub(crate) fn read_failed(&self) {
+        if !self.working.get() && self.notice.get().is_none() {
+            self.notice.set(Some("Reply ready"));
+        }
+    }
+
     pub(crate) fn reply_ready(&self, announcement: Option<(TurnId, String)>) {
         self.notice.set(Some("Reply ready"));
         if self.voice.get() != Voice::Off {
@@ -103,6 +146,20 @@ impl State {
         if self.voice.get() != Voice::Ready || self.working.get() || self.review.borrow().is_some()
         {
             return None;
+        }
+        let source = self.codex_source.borrow();
+        if let Some((id, page)) = source.as_ref()
+            && self
+                .announcement
+                .borrow()
+                .as_ref()
+                .is_some_and(|(turn, _)| turn == id)
+        {
+            if matches!(self.web.borrow().as_deref(), Some(Display::Pending)) {
+                return None;
+            }
+            // Keep the association if a press defers speech before its first sample.
+            self.web.replace(Some(page.clone()));
         }
         let text = self.announcement.take()?;
         self.notice.set(None);

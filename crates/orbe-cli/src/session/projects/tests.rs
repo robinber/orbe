@@ -116,6 +116,8 @@ async fn spoken_project_checks_never_fall_back_to_the_latest_other_chat() -> Res
                 session: reopened.load(main.workspace()).await?,
                 store: reopened,
                 preview: None,
+                #[cfg(target_os = "macos")]
+                verification: None,
             };
             assert!(
                 local
@@ -144,6 +146,8 @@ async fn spoken_project_checks_never_fall_back_to_the_latest_other_chat() -> Res
         session: store.load(main.workspace()).await?,
         store,
         preview: None,
+        #[cfg(target_os = "macos")]
+        verification: None,
     };
     for (utterance, selector, progress) in [
         ("Results for Atlas?", Some("atlas"), false),

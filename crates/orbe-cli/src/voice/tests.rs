@@ -560,3 +560,87 @@ async fn voice_never_approves_steers_or_queues_another_task() -> Result<()> {
     .await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn replay_after_restart_requires_the_original_turn_to_have_passed_its_web_check() -> Result<()>
+{
+    for (offline, searched, foreign, accepted) in [
+        (false, true, false, true),
+        (false, false, false, false),
+        (false, true, true, false),
+        (true, false, false, true),
+        (true, true, false, false),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let cwd = dir.path().canonicalize()?;
+        let directory = cwd.join("data");
+        let socket = cwd.join("server");
+        let listener = UnixListener::bind(&socket)?;
+        let options = Options {
+            socket,
+            resume: None,
+            voice: true,
+        };
+        for resume in [false, true] {
+            let port = Port::default();
+            let (input, lines) = mpsc::channel(1);
+            let (switch, mut enabled) = watch::channel(false);
+            let verify = async {
+                let mut server = Server::open(&listener, &cwd, resume).await?;
+                enabled.changed().await?;
+                let reply = if resume {
+                    replay(&port)
+                } else {
+                    let intent = if offline {
+                        Intent::Offline(None)
+                    } else {
+                        Intent::Verify(None, search::Requirement::new(true, Some("example.org")))
+                    };
+                    let reply = port.submit(intent, "Question originale".into());
+                    let start = server.receive("turn/start").await?;
+                    assert_eq!(start["params"]["input"][0]["text"], "Question originale");
+                    let rule = &start["params"]["additionalContext"]["orbe_web"];
+                    assert_eq!(rule["kind"], "application");
+                    assert_eq!(
+                        rule["value"].as_str().unwrap().contains("Do not search"),
+                        offline
+                    );
+                    // The marker is durable before Codex can acknowledge the send.
+                    let db =
+                        sqlx::SqlitePool::connect(directory.join("orbe.sqlite3").to_str().unwrap())
+                            .await?;
+                    let value: Option<i64> =
+                        sqlx::query_scalar("SELECT web_verified FROM requests")
+                            .fetch_one(&db)
+                            .await?;
+                    assert_eq!(value, Some(0));
+                    db.close().await;
+                    server
+                        .send(json!({"id":start["id"], "result":{"turn":{"id":"first"}}}))
+                        .await?;
+                    if searched {
+                        let turn = if foreign { "other" } else { "first" };
+                        server.send(json!({"method":"item/completed","params":{"threadId":"session","turnId":turn,
+                            "item":{"type":"webSearch","action":{"type":"other"},"results":[{"url":"https://news.example.org/fact"}]}}})).await?;
+                    }
+                    server.send(json!({"method":"item/agentMessage/delta","params":{"threadId":"session","turnId":"first","itemId":"out","delta":"Summary."}})).await?;
+                    server.send(json!({"method":"turn/completed","params":{"threadId":"session","turn":{"id":"first","status":"completed"}}})).await?;
+                    reply
+                };
+                server
+                    .answer("first", "Summary.\n[Source](https://news.example.org/fact)")
+                    .await?;
+                let result = reply.await?;
+                assert_eq!(result.replayable, accepted);
+                assert_eq!(result.message.contains("Summary."), accepted);
+                input.send("/detach".into()).await?;
+                assert!(!matches!(server.0.next().await, Some(Ok(Message::Text(_)))));
+                Result::Ok(())
+            };
+            timeout(Duration::from_secs(5), async {
+                tokio::try_join!(biased; interact(&options,&cwd,&directory,Lines::new(Some(lines)).0,switch,&port),verify)
+            }).await??;
+        }
+    }
+    Ok(())
+}

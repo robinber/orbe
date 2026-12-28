@@ -642,3 +642,50 @@ async fn finder_keeps_controls_open_without_stdin_and_cli_preserves_eof() -> Res
     assert_eq!(cli.recv().now_or_never(), Some(None));
     Ok(())
 }
+
+#[test]
+fn web_sources_follow_the_announced_turn_and_failed_speech_preserves_a_newer_reply() -> Result<()> {
+    let state = State::default();
+    let turn = TurnId::new("current")?;
+    state.set_voice(Voice::Ready);
+    let source = || Citation {
+        title: "example.org".into(),
+        url: "https://example.org/news".into(),
+    };
+    state.set_voice(Voice::Thinking);
+    state.show_web(Some(Display::Found(crate::voice::search::Page {
+        answer: "First answer.".into(),
+        sources: vec![Citation {
+            title: "previous.org".into(),
+            url: "https://previous.org".into(),
+        }],
+        suggestions: Vec::new(),
+    })));
+    state.show_codex_source(&turn, source());
+    state.reply_ready(Some((turn.clone(), "Press release.".into())));
+    assert!(state.take_announcement().is_none());
+    state.set_voice(Voice::Speaking);
+    assert_eq!(state.displayed_web().unwrap().label(), "previous.org");
+    state.set_voice(Voice::Ready);
+    let deferred = state.take_announcement().unwrap();
+    assert_eq!(state.displayed_web().unwrap().label(), "example.org");
+    state.reply_ready(Some(deferred));
+    state.show_web(Some(Display::Pending));
+    assert!(state.take_announcement().is_none());
+    assert!(matches!(
+        state.displayed_web().as_deref(),
+        Some(Display::Pending)
+    ));
+    state.show_web(Some(Display::Failed("Search unavailable")));
+    assert_eq!(state.take_announcement().unwrap().0, turn);
+    assert_eq!(state.displayed_web().unwrap().label(), "example.org");
+    state.read_failed();
+    assert_eq!(state.label(), "Reply ready");
+    state.reply_ready(Some((turn.clone(), "New answer.".into())));
+    state.read_failed();
+    assert_eq!(
+        state.take_announcement(),
+        Some((turn, "New answer.".into()))
+    );
+    Ok(())
+}
