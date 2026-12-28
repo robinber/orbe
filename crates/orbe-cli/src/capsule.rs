@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use objc2::rc::autoreleasepool;
 use orbe_codex::{Approval, Client};
-use orbe_core::Runtime;
 use orbe_core::storage::RequestId;
+use orbe_core::{Runtime, TurnId};
 use tokio::sync::mpsc::Sender;
 use tokio::time::{self, MissedTickBehavior};
 
@@ -34,12 +34,16 @@ pub(crate) struct State {
     level: Cell<f64>,
     working: Cell<bool>,
     notice: Cell<Option<&'static str>>,
+    announcement: RefCell<Option<(TurnId, String)>>,
     review: RefCell<Option<Rc<Review>>>,
     error: RefCell<Option<String>>,
 }
 
 impl State {
     pub(crate) fn set_voice(&self, voice: Voice) {
+        if voice == Voice::Off {
+            self.announcement.replace(None);
+        }
         if voice == Voice::Listening {
             self.notice.set(None);
         }
@@ -69,8 +73,40 @@ impl State {
         self.notice.set(Some("Turn failed"));
     }
 
-    pub(crate) fn reply_ready(&self) {
+    pub(crate) fn reply_ready(&self, announcement: Option<(TurnId, String)>) {
         self.notice.set(Some("Reply ready"));
+        if self.voice.get() != Voice::Off {
+            self.announcement.replace(announcement);
+        }
+    }
+
+    pub(crate) fn matching_reply(&self, text: &str) -> Option<TurnId> {
+        self.announcement
+            .borrow()
+            .as_ref()
+            .filter(|(_, pending)| pending == text)
+            .map(|(id, _)| id.clone())
+    }
+
+    pub(crate) fn heard(&self, turn: &TurnId) {
+        if self
+            .announcement
+            .borrow_mut()
+            .take_if(|(id, _)| id == turn)
+            .is_some()
+        {
+            self.notice.set(None);
+        }
+    }
+
+    pub(crate) fn take_announcement(&self) -> Option<(TurnId, String)> {
+        if self.voice.get() != Voice::Ready || self.working.get() || self.review.borrow().is_some()
+        {
+            return None;
+        }
+        let text = self.announcement.take()?;
+        self.notice.set(None);
+        Some(text)
     }
 
     pub(crate) fn sync(&self, client: &Client, local: &Local, finder: bool) {
@@ -79,6 +115,7 @@ impl State {
         self.working.set(working);
         if working {
             self.notice.set(None);
+            self.announcement.replace(None);
         }
         let next = client.current_approval();
         // The CLI prints the release command instead.

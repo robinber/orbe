@@ -114,8 +114,7 @@ mod tests {
     #[test]
     fn the_decision_request_contains_only_the_current_transcript_and_fixed_rules() -> Result<()> {
         let client = client()?;
-        let handshake = super::super::request(b"redaction-fixture")?;
-        let key = handshake.headers()["x-goog-api-key"].clone();
+        let key = super::super::api_key(b"redaction-fixture")?;
         let request = Decision {
             client: &client,
             key,

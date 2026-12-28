@@ -17,10 +17,12 @@ use super::{Incoming, Outgoing, Provider};
 use crate::Result;
 
 mod decision;
+mod tts;
 pub(super) use decision::client;
+pub(super) use tts::read_aloud;
 
-pub(crate) const NOTICE: &str = "Google receives held-key audio, the transcript for routing, \
-    task status and short, unfiltered Codex excerpts. These may contain sensitive text.";
+pub(crate) const NOTICE: &str = "Google receives held-key audio, routing transcripts, status and \
+    unfiltered Codex excerpts, including automatic replies. These may contain sensitive text.";
 
 const ENDPOINT: &str = "wss://generativelanguage.googleapis.com/v1beta/interactions/live";
 const TOOL: &str = "route_request";
@@ -59,7 +61,7 @@ struct Transcript {
     text: Option<String>,
 }
 
-fn request(key: &[u8]) -> Result<Request> {
+fn api_key(key: &[u8]) -> Result<HeaderValue> {
     if key.is_empty() || key.len() > 4096 || !key.iter().all(u8::is_ascii_graphic) {
         return Err("invalid Gemini API key in Keychain".into());
     }
@@ -67,12 +69,16 @@ fn request(key: &[u8]) -> Result<Request> {
     // This redacts HTTP Debug output. Keep tungstenite tracing disabled too,
     // since it can log the serialized handshake and raw audio frames.
     header.set_sensitive(true);
+    Ok(header)
+}
+
+fn request(header: HeaderValue) -> Result<Request> {
     let mut request = ENDPOINT.into_client_request()?;
     request.headers_mut().insert("x-goog-api-key", header);
     Ok(request)
 }
 
-async fn credentials() -> Result<Request> {
+async fn credentials() -> Result<HeaderValue> {
     // A native Keychain prompt can outlive a canceled connect. Keep the permit
     // inside the blocking operation so another press cannot stack prompts.
     static LOOKUP: Semaphore = Semaphore::const_new(1);
@@ -84,7 +90,7 @@ async fn credentials() -> Result<Request> {
     .await
     .map_err(|_| "Keychain lookup failed")?
     .map_err(|_| "cannot read Gemini API key from Keychain (orbe / gemini)")?;
-    request(&key)
+    api_key(&key)
 }
 
 fn setup() -> Value {
@@ -141,12 +147,8 @@ pub(super) async fn connect(client: &reqwest::Client) -> Result<(Gemini, impl Ro
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_FRAME))
         .max_frame_size(Some(MAX_FRAME));
-    let handshake = credentials().await?;
-    let key = handshake
-        .headers()
-        .get("x-goog-api-key")
-        .ok_or("missing Gemini API key")?
-        .clone();
+    let key = credentials().await?;
+    let handshake = request(key.clone())?;
     // Handshake errors can contain arbitrary headers and response bodies.
     let (socket, _) = connect_async_with_config(handshake, Some(config), true)
         .await
@@ -196,7 +198,7 @@ impl Provider for Gemini {
             match event["event_type"].as_str() {
                 Some("output.audio.append") => {
                     self.responded = true;
-                    return samples(&event);
+                    return samples(&event).map(Incoming::Samples);
                 }
                 Some("output.audio.start")
                     if event
@@ -319,7 +321,7 @@ fn identifier<'a>(event: &'a Value, key: &str) -> Result<&'a str> {
         .ok_or_else(|| INVALID.into())
 }
 
-fn samples(event: &Value) -> Result<Incoming> {
+fn samples(event: &Value) -> Result<Vec<i16>> {
     let bytes = STANDARD
         .decode(event["data"].as_str().ok_or(INVALID)?)
         .map_err(|_| INVALID)?;
@@ -327,9 +329,7 @@ fn samples(event: &Value) -> Result<Incoming> {
     if pairs.is_empty() || !tail.is_empty() {
         return Err(INVALID.into());
     }
-    Ok(Incoming::Samples(
-        pairs.iter().copied().map(i16::from_le_bytes).collect(),
-    ))
+    Ok(pairs.iter().copied().map(i16::from_le_bytes).collect())
 }
 
 fn transcript(user: &mut Option<Transcript>, event: &Value) -> Result<Option<String>> {

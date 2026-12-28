@@ -40,16 +40,16 @@ async fn receive(client: &mut Gemini) -> Result<Incoming> {
 
 #[test]
 fn credential_is_a_sensitive_header_only() -> Result<()> {
-    let req = request(b"redaction-fixture")?;
+    let req = request(api_key(b"redaction-fixture")?)?;
     let header = &req.headers()["x-goog-api-key"];
     assert_eq!(header, "redaction-fixture");
     assert!(header.is_sensitive());
     assert_eq!(req.uri().scheme_str(), Some("wss"));
     assert!(req.uri().query().is_none());
     assert!(!format!("{req:?}").contains("redaction-fixture"));
-    assert!(request(b"").is_err());
-    assert!(request(b"redaction-fixture\n").is_err());
-    assert!(request(&[b'a'; 4097]).is_err());
+    assert!(api_key(b"").is_err());
+    assert!(api_key(b"redaction-fixture\n").is_err());
+    assert!(api_key(&[b'a'; 4097]).is_err());
     Ok(())
 }
 
