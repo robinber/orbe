@@ -182,17 +182,17 @@ async fn unknown_schema_is_left_untouched() -> Result<(), Error> {
     let root = tempdir()?;
     let data = root.path().join("data");
     let store = SqliteStore::open(&data).await?;
-    sqlx::query("PRAGMA user_version = 6")
+    sqlx::query("PRAGMA user_version = 7")
         .execute(&store.pool)
         .await?;
     assert!(matches!(
         SqliteStore::open(&data).await,
-        Err(Error::Schema(6))
+        Err(Error::Schema(7))
     ));
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&store.pool)
         .await?;
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
     Ok(())
 }
 

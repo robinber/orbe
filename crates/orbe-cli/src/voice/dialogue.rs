@@ -12,7 +12,7 @@ pub(super) struct Dialogue {
 
 pub(super) struct Exchange {
     pub(super) user: String,
-    from_tool: bool,
+    pub(super) from_tool: bool,
     // None means partial or unconfirmed playback. Never guess which words were heard.
     pub(super) reply: Option<String>,
 }

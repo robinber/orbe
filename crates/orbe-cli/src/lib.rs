@@ -118,21 +118,11 @@ async fn restore_work(
     port: &voice::Port,
     finder: bool,
 ) -> Result<()> {
-    let mut work = local.work().await?;
     if !finder && local.assistant_home.is_none() {
         // Keep the existing CLI report for the latest target.
-        if let Some(call) = local.refresh_delegation().await? {
-            work.assignments
-                .retain(|assignment| assignment.call != call);
-        }
+        local.inspection().refresh_delegation().await?;
     }
-    if !work.assignments.is_empty() {
-        let _ = tokio::time::timeout(
-            Duration::from_secs(5),
-            local.reconcile_assignments(&work.assignments, &orca::Client::local()),
-        )
-        .await;
-    }
+    port.follow.notify_one();
     #[cfg(target_os = "macos")]
     if finder {
         let work = local.work().await?;
@@ -182,6 +172,9 @@ async fn control(
         return Ok(false);
     }
     let outcome = controls::handle(client, local, line).await?;
+    if line.starts_with("/approve ") {
+        port.follow.notify_one();
+    }
     #[cfg(target_os = "macos")]
     if voice {
         port.capsule.show_work(&local.work().await?);
@@ -208,7 +201,7 @@ async fn interact(
     options: &Options,
     cwd: &Path,
     directory: &Path,
-    mut lines: input::Lines,
+    lines: input::Lines,
     voice: watch::Sender<bool>,
     port: &voice::Port,
 ) -> Result<()> {
@@ -220,8 +213,27 @@ async fn interact(
         cwd.to_string_lossy().escape_debug(),
         client.conversation().thread_id().as_str().escape_debug()
     )?;
-    let mut fallback = restore(history, &mut local, finder, port).await?;
+    let fallback = restore(history, &mut local, finder, port).await?;
     restore_work(&local, &mut client, port, finder).await?;
+    // Keep polling even while a foreground handler waits for the shared SQLite connection.
+    let source = orca::Client::local();
+    let following = local.follow(cwd, port, finder, &source);
+    tokio::select! {
+        () = following => Ok(()),
+        result = foreground(options, local, client, lines, voice, port, fallback) => result,
+    }
+}
+
+async fn foreground(
+    options: &Options,
+    mut local: Local,
+    mut client: orbe_codex::Client,
+    mut lines: input::Lines,
+    voice: watch::Sender<bool>,
+    port: &voice::Port,
+    mut fallback: Option<String>,
+) -> Result<()> {
+    let finder = lines.finder();
     if options.voice {
         voice.send_replace(true);
     }
@@ -275,6 +287,13 @@ async fn interact(
                     }
                 }
             },
+            checked = delivery.checked() => {
+                #[cfg(target_os = "macos")]
+                port.capsule.show_work(&local.work().await?);
+                if let Some((reply, answer)) = checked? {
+                    let _ = reply.send(answer);
+                }
+            }
             () = port.playback.notified() => {
                 for turn in port.played.take() {
                     local.played(&turn).await?;

@@ -13,6 +13,41 @@ identifier!(
     orca_id
 );
 
+identifier!(RunId, "A local Orca orchestration run.", run_id);
+
+fn run_id(id: &str) -> bool {
+    id.strip_prefix("run_").is_some_and(|suffix| {
+        suffix.len() == 12
+            && suffix
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// A report is meaningful only for an explicitly orchestrated assignment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReportState {
+    /// No evidence of both a complete task list and a matching final report.
+    Waiting,
+    /// The coordinator's report and the completed task list were both observed.
+    Ready,
+}
+
+/// Last verified counts for one local run. Tasks can be added after launch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Progress {
+    /// Immutable run reference.
+    pub run: RunId,
+    /// Number of distinct tasks in the full list.
+    pub total: u32,
+    /// Tasks with a completion date and a result.
+    pub completed: u32,
+    /// Tasks that failed, including cancellations.
+    pub failed: u32,
+    /// Tasks waiting for an obstacle to be removed.
+    pub blocked: u32,
+}
+
 /// A project selected independently of the conversation's working directory.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Project {
@@ -117,6 +152,12 @@ pub struct Delegation {
     pub chat: Option<ChatId>,
     /// Absent if delivery may have occurred without a saved receipt.
     pub receipt: Option<ReceiptId>,
+    /// Absent for ordinary messages and receipts from earlier versions.
+    pub report: Option<ReportState>,
+    /// Full task-list evidence, independent of the last chat observation.
+    pub progress: Option<Progress>,
+    /// Unix timestamp in seconds of the last verified task list.
+    pub progress_at: Option<i64>,
     /// Last confirmed chat state.
     pub status: ChatStatus,
     /// Unix timestamp in seconds of the most recent saved observation.

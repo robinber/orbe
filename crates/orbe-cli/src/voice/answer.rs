@@ -2,70 +2,58 @@ use orbe_codex::{Client, Error, History, Status};
 use orbe_core::delegation::ChatStatus;
 use orbe_core::{Runtime, TurnId};
 
-use super::{View, busy};
-use crate::session::DelegationStatus;
+use super::busy;
+use crate::session::{DelegationStatus, Inspection};
 use crate::{Local, Result};
 
 const MISSING: &str = "No matching recent answer is available.";
 const EXCERPT_LIMIT: usize = 280;
 
-pub(super) async fn inspect(
-    client: &mut Client,
-    local: &Local,
-    view: View,
-    selector: Option<&str>,
-    text: &str,
-) -> Result<Answer> {
+pub(super) fn project_matches(client: &Client, local: &Local, selector: Option<&str>) -> bool {
     if local.assistant_home.is_none()
         && let Some(name) = selector
     {
         let cwd = client.conversation().workspace();
-        if cwd.to_str() != Some(name)
-            && cwd
+        return cwd.to_str() == Some(name)
+            || cwd
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_none_or(|n| n.to_lowercase() != name.to_lowercase())
-        {
-            return Ok(Answer::notice(
-                "This CLI conversation belongs to a different project.",
-            ));
-        }
+                .is_some_and(|n| n.to_lowercase() == name.to_lowercase());
     }
-    let turn = busy(client, local);
-    if view == View::Status && client.has_current_approval() {
-        return Ok(Answer::notice(super::APPROVAL));
-    }
-    match local
-        .spoken_status(
-            text,
-            selector,
-            view == View::LastAnswer,
-            &crate::orca::Client::local(),
-        )
+    true
+}
+
+pub(super) async fn status(
+    inspection: &Inspection,
+    turn: Option<&str>,
+    selector: Option<&str>,
+    text: &str,
+) -> Answer {
+    match inspection
+        .spoken_status(text, selector, false, &crate::orca::Client::local())
         .await
     {
-        Err(reason) => {
-            return Ok(Answer::notice(turn.map_or_else(
-                || reason.into(),
-                |status| format!("{status} {reason}"),
-            )));
+        Err(reason) => Answer::notice(
+            turn.map_or_else(|| reason.into(), |status| format!("{status} {reason}")),
+        ),
+        Ok(Some(state)) => Answer::notice(delegation(state)),
+        Ok(None) => {
+            let turn = turn.unwrap_or("Codex is idle.");
+            Answer::notice(match inspection.delegation_status(None).await {
+                Some(state) => format!("{turn} {}", delegation(state)),
+                None => turn.into(),
+            })
         }
-        Ok(Some(state)) => return Ok(Answer::notice(delegation(state))),
-        Ok(None) => {}
     }
-    if view != View::Status {
-        return match turn {
-            Some(state) => Ok(Answer::notice(format!(
-                "{state} No confirmed answer is available yet."
-            ))),
-            None => read(client, local, Target::Latest(local.last_displayed()), None).await,
-        };
+}
+
+pub(super) async fn replay(client: &mut Client, local: &Local) -> Result<Answer> {
+    match busy(client, local) {
+        Some(state) => Ok(Answer::notice(format!(
+            "{state} No confirmed answer is available yet."
+        ))),
+        None => read(client, local, Target::Latest(local.last_displayed()), None).await,
     }
-    let turn = turn.unwrap_or("Codex is idle.");
-    Ok(Answer::notice(match local.delegation_status(None).await {
-        Some(state) => format!("{turn} {}", delegation(state)),
-        None => turn.into(),
-    }))
 }
 
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
@@ -118,7 +106,7 @@ pub(super) async fn read(
     };
     // Completing a dispatch turn says nothing about the workers. Only a
     // later, separately requested answer can speak for Codex's analysis.
-    if let Some(state) = local.delegation_status(Some(id)).await {
+    if let Some(state) = local.inspection().delegation_status(Some(id)).await {
         return Ok(Answer::notice(delegation(state)));
     }
     #[cfg(target_os = "macos")]
@@ -178,6 +166,7 @@ fn select<'a>(
 // Never relay coordinator text, approval details or receipt identifiers.
 pub(super) fn delegation(state: DelegationStatus) -> String {
     let (prefix, status, report) = match state {
+        DelegationStatus::Audit(status) => return status,
         DelegationStatus::Unavailable => {
             return "The assignment state is unavailable. Worker results are unverified.".into();
         }

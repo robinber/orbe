@@ -6,13 +6,18 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use orbe_core::delegation::{ChatId, Project, ReceiptId};
+use orbe_core::delegation::{ChatId, ChatStatus, Project, ReceiptId};
+use orbe_core::storage::RequestId;
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::time::timeout;
 
 use crate::session::{Observation, ReceiptObserver, Worktrees};
+
+mod audit;
+
+pub(crate) use audit::{Audit, protocol};
 
 pub(crate) const HOST: &str = "local";
 const MAX_OUTPUT: u64 = 1024 * 1024;
@@ -171,6 +176,7 @@ impl ReceiptObserver for Client {
         &self,
         chat: &ChatId,
         request: &ReceiptId,
+        audit: Option<&RequestId>,
     ) -> Result<Observation<Error>, Error> {
         let (exit, result) = self
             .run(&["agent", "wait", request.as_str(), "--timeout", "1"])
@@ -179,10 +185,27 @@ impl ReceiptObserver for Client {
             return Err(Error::Unproven);
         }
         match (exit, result["status"].as_str()) {
-            (2, Some("timed_out")) => Ok(Observation::TimedOut),
+            (2, Some("timed_out")) => match audit {
+                Some(parent) => Ok(Observation::Audit {
+                    status: ChatStatus::TimedOut,
+                    evidence: self.audit(chat, parent).await,
+                }),
+                None => Ok(Observation::TimedOut),
+            },
             (1, Some("refused")) => Ok(Observation::Refused),
             (1, Some("fenced")) => Ok(Observation::Fenced),
             (0, Some("done")) => match (result["turn"].as_str(), result["outcome"].as_str()) {
+                (Some(turn @ ("own" | "shared")), Some("success")) if audit.is_some() => {
+                    let parent = audit.ok_or(Error::Unproven)?;
+                    Ok(Observation::Audit {
+                        status: if turn == "own" {
+                            ChatStatus::Replied
+                        } else {
+                            ChatStatus::Shared
+                        },
+                        evidence: self.audit(chat, parent).await,
+                    })
+                }
                 (Some("own"), Some("success")) => Ok(Observation::ChatReplied {
                     latest_chat_report: self.read(chat).await,
                 }),
@@ -217,7 +240,9 @@ impl Client {
             .find(|entry| entry["kind"] == "message")
             .filter(|entry| entry["role"] == "assistant")
             .and_then(|entry| entry["text"].as_str())
-            .filter(|text| !text.trim().is_empty())
+            // An ordinary follow-up can share a chat with a tracked audit.
+            // Never surface its report through the unattributed excerpt path.
+            .filter(|text| !text.trim().is_empty() && !text.contains("ORBE_FINAL "))
             .map(str::to_owned))
     }
 

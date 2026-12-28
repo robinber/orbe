@@ -49,7 +49,7 @@ pub enum Error {
 }
 
 /// One local Orbe database. Each client serializes its writes through a single connection.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SqliteStore {
     pool: SqlitePool,
     voice: Option<bool>,
@@ -75,7 +75,7 @@ impl SqliteStore {
         let version: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut *tx)
             .await?;
-        if !(0..=5).contains(&version) {
+        if !(0..=6).contains(&version) {
             return Err(Error::Schema(version));
         }
         if version == 0 {
@@ -100,6 +100,11 @@ impl SqliteStore {
         }
         if version < 5 {
             sqlx::raw_sql(include_str!("../migrations/0005.sql"))
+                .execute(&mut *tx)
+                .await?;
+        }
+        if version < 6 {
+            sqlx::raw_sql(include_str!("../migrations/0006.sql"))
                 .execute(&mut *tx)
                 .await?;
         }

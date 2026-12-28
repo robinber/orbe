@@ -3,7 +3,7 @@ use std::os::unix::fs::PermissionsExt;
 
 use super::*;
 
-fn fake(script: &str) -> (tempfile::TempDir, Client) {
+pub(super) fn fake(script: &str) -> (tempfile::TempDir, Client) {
     let dir = tempfile::tempdir().unwrap();
     let program = dir.path().join("fake");
     fs::write(&program, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
@@ -82,7 +82,8 @@ async fn launches_empty_then_sends_once_and_follows_up_in_place() {
         .await
         .unwrap();
     assert_eq!(request.as_str(), "first");
-    let Ok(Observation::ChatReplied { latest_chat_report }) = client.observe(&chat, &request).await
+    let Ok(Observation::ChatReplied { latest_chat_report }) =
+        client.observe(&chat, &request, None).await
     else {
         panic!("missing reply");
     };
@@ -169,7 +170,11 @@ async fn matches_wait_status_to_both_ids_exit_code_and_turn_ownership() {
     "#,
     );
     let chat = ChatId::new("x").unwrap();
-    let wait = async |id| client.observe(&chat, &ReceiptId::new(id).unwrap()).await;
+    let wait = async |id| {
+        client
+            .observe(&chat, &ReceiptId::new(id).unwrap(), None)
+            .await
+    };
     assert!(matches!(wait("timed_out").await, Ok(Observation::TimedOut)));
     assert!(matches!(wait("refused").await, Ok(Observation::Refused)));
     assert!(matches!(wait("fenced").await, Ok(Observation::Fenced)));
