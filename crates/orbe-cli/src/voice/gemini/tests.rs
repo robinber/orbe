@@ -525,3 +525,108 @@ async fn a_final_transcript_without_audio_ends_the_press_but_an_early_idle_canno
     assert!(matches!(receive(&mut client).await?, Incoming::Idle));
     Ok(())
 }
+
+#[tokio::test]
+async fn empty_or_null_optional_tool_arguments_are_ignored() -> Result<()> {
+    for arguments in [
+        json!({"project": "", "source": "", "subject": ""}),
+        json!({"project": null, "source": null, "subject": null}),
+    ] {
+        let (mut client, _server) = with_event(json!({
+            "event_type": "function_call",
+            "name": "route_request",
+            "call_id": "c",
+            "arguments": arguments
+        }))
+        .await?;
+        assert!(matches!(
+            receive(&mut client).await?,
+            Incoming::Call {
+                id,
+                project: None,
+                source: None,
+                subject: None
+            } if id == "c"
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn credentials_cache_coalesces_concurrent_lookups_and_does_not_cache_failures() -> Result<()>
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let credentials = Credentials::default();
+    let attempts = AtomicUsize::new(0);
+    let failed = credentials
+        .get_with(|| async {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            Err(Fatal("Keychain is still busy").into())
+        })
+        .await;
+    assert!(failed.is_err_and(|error| error.is::<Fatal>()));
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+
+    let load = || async {
+        attempts.fetch_add(1, Ordering::Relaxed);
+        tokio::task::yield_now().await;
+        api_key(b"coalesced-key")
+    };
+    let (first, second) = tokio::join!(credentials.get_with(load), credentials.get_with(load));
+    assert_eq!(first?, "coalesced-key");
+    assert_eq!(second?, "coalesced-key");
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn trailing_narration_audio_after_reply_cannot_end_the_real_answer() -> Result<()> {
+    let (mut client, mut server) = with_event(json!({
+        "event_type": "function_call",
+        "name": "route_request",
+        "call_id": "c"
+    }))
+    .await?;
+    assert!(matches!(receive(&mut client).await?, Incoming::Call { .. }));
+    server
+        .send(Message::text(
+            json!({"events":[
+                {"event_type":"output.audio.start","mime_type":"audio/pcm;rate=24000"},
+                {"event_type":"output.audio.append","data":"AQD//w=="}
+            ]})
+            .to_string(),
+        ))
+        .await?;
+    assert!(matches!(
+        receive(&mut client).await?,
+        Incoming::Samples(samples) if samples == [1, -1]
+    ));
+    client
+        .send(Outgoing::Reply {
+            id: "c".into(),
+            response: Response::Work("Le test passe.".into()),
+        })
+        .await?;
+    assert_eq!(read(&mut server).await?["event_type"], "function_result");
+    server
+        .send(Message::text(
+            json!({"events":[
+                {"event_type":"output.audio.append","data":"AgD+/w=="},
+                {"event_type":"output.audio.stop"},
+                {"event_type":"interaction.status_update","status":"idle"},
+                {"event_type":"output.audio.start","mime_type":"audio/pcm;rate=24000"},
+                {"event_type":"output.audio.append","data":"AwD9/w=="},
+                {"event_type":"output.audio.stop"},
+                {"event_type":"interaction.status_update","status":"idle"}
+            ]})
+            .to_string(),
+        ))
+        .await?;
+    assert!(matches!(
+        receive(&mut client).await?,
+        Incoming::Samples(samples) if samples == [3, -3]
+    ));
+    assert!(matches!(receive(&mut client).await?, Incoming::Idle));
+    Ok(())
+}

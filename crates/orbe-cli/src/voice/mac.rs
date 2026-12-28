@@ -3,7 +3,7 @@
 mod desktop;
 mod sound;
 
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, SystemTimeError};
 
 use tokio::{sync::Semaphore, task::JoinSet};
 
@@ -14,6 +14,8 @@ use desktop::Desktop;
 pub(super) use desktop::PowerWatch;
 use sound::Devices;
 
+const MAX_GAP: Duration = Duration::from_millis(750);
+
 pub(super) struct Mac<'a> {
     // Drop the streams before removing the microphone indicator.
     devices: Option<Devices>,
@@ -22,8 +24,15 @@ pub(super) struct Mac<'a> {
     thinking: bool,
     opening: JoinSet<std::result::Result<Devices, &'static str>>,
     started: Instant,
-    last_poll: SystemTime,
+    last_poll: Instant,
+    last_wall: SystemTime,
     release_due: bool,
+}
+
+fn gap_exceeded(monotonic: Duration, wall: std::result::Result<Duration, SystemTimeError>) -> bool {
+    // Monotonic elapsed detects an event-pump stall; forward wall-clock elapsed
+    // also advances through macOS sleep. A backward NTP step alone is harmless.
+    monotonic > MAX_GAP || wall.is_ok_and(|elapsed| elapsed > MAX_GAP)
 }
 
 impl<'a> Mac<'a> {
@@ -45,21 +54,29 @@ impl<'a> Mac<'a> {
             opening,
             started: Instant::now(),
             devices: None,
-            last_poll: SystemTime::now(),
+            last_poll: Instant::now(),
+            last_wall: SystemTime::now(),
             release_due: false,
         })
+    }
+
+    fn reset_clock(&mut self) {
+        self.last_poll = Instant::now();
+        self.last_wall = SystemTime::now();
     }
 }
 
 impl Audio for Mac<'_> {
     fn poll(&mut self) -> Result<Option<Input>> {
-        let gap = self.last_poll.elapsed();
-        self.last_poll = SystemTime::now();
+        let monotonic = self.last_poll.elapsed();
+        let wall = self.last_wall.elapsed();
+        self.reset_clock();
         let Some(devices) = self.devices.as_mut() else {
             self.desktop.take_edge()?;
             if let Some(result) = self.opening.try_join_next() {
                 self.devices = Some(result??);
                 self.capsule.set_voice(Voice::Ready);
+                self.reset_clock();
             } else if self.started.elapsed() > Duration::from_secs(4) {
                 return Err("audio devices did not become ready".into());
             }
@@ -67,9 +84,7 @@ impl Audio for Mac<'_> {
             return Ok(None);
         };
         devices.check()?;
-        // SystemTime also advances through sleep. A stalled event pump cannot
-        // safely infer a continuously held key from a delayed event.
-        if !gap.is_ok_and(|elapsed| elapsed <= Duration::from_millis(750)) {
+        if gap_exceeded(monotonic, wall) {
             return Err("voice paused after a gap in keyboard events".into());
         }
         if std::mem::take(&mut self.release_due) {
@@ -78,14 +93,18 @@ impl Audio for Mac<'_> {
         match self.desktop.take_edge()? {
             Some(Input::Press) => {
                 devices.start()?;
+                // Switching Bluetooth headsets to HFP can exceed MAX_GAP synchronously.
+                self.reset_clock();
                 self.capsule.set_voice(Voice::Listening);
                 Ok(Some(Input::Press))
             }
             Some(Input::Release) if devices.recording() => {
                 devices.stop()?;
+                let tail = devices.samples(true)?;
+                self.reset_clock();
                 self.thinking = true;
                 self.capsule.set_voice(Voice::Thinking);
-                if let Some(pcm) = devices.samples(true)? {
+                if let Some(pcm) = tail {
                     self.release_due = true;
                     Ok(Some(Input::Samples(pcm)))
                 } else {
@@ -95,9 +114,10 @@ impl Audio for Mac<'_> {
             Some(Input::Cancel) => {
                 devices.stop()?;
                 devices.flush();
+                devices.samples(true)?;
+                self.reset_clock();
                 self.thinking = false;
                 self.capsule.set_voice(Voice::Ready);
-                devices.samples(true)?;
                 Ok(Some(Input::Cancel))
             }
             _ if devices.recording() => {
@@ -121,7 +141,16 @@ impl Audio for Mac<'_> {
     }
 
     fn play(&mut self, pcm: &[i16]) -> Result<()> {
-        self.devices.as_mut().ok_or("audio unavailable")?.play(pcm)
+        let result = self.devices.as_mut().ok_or("audio unavailable")?.play(pcm);
+        self.reset_clock();
+        result
+    }
+
+    fn finish_speech(&mut self) -> Result<()> {
+        self.devices
+            .as_mut()
+            .ok_or("audio unavailable")?
+            .finish_speech()
     }
 
     fn speaking(&self) -> bool {
@@ -143,5 +172,38 @@ impl Audio for Mac<'_> {
 
     fn finished(&mut self) {
         self.thinking = false;
+        if let Some(devices) = &mut self.devices
+            && devices.recording()
+        {
+            let _ = devices.stop();
+            let _ = devices.samples(true);
+            self.reset_clock();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watchdog_catches_stalls_and_sleep_but_ignores_backward_ntp_steps() {
+        let now = SystemTime::now();
+        let future = now + Duration::from_secs(5);
+        let backward = now.duration_since(future);
+        assert!(backward.is_err());
+        assert!(!gap_exceeded(
+            Duration::from_millis(10),
+            Ok(Duration::from_millis(10))
+        ));
+        assert!(!gap_exceeded(Duration::from_millis(10), backward));
+        assert!(gap_exceeded(
+            Duration::from_millis(800),
+            Ok(Duration::from_millis(10))
+        ));
+        assert!(gap_exceeded(
+            Duration::from_millis(10),
+            Ok(Duration::from_secs(2))
+        ));
     }
 }

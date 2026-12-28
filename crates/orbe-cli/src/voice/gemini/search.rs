@@ -14,7 +14,10 @@ const ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1beta/interac
 const MAX_REPLY: usize = 512 * 1024;
 const REDIRECT: &str = "vertexaisearch.cloud.google.com";
 
-pub(in crate::voice) struct Flash<'a>(pub(in crate::voice) &'a Client);
+pub(in crate::voice) struct Flash<'a>(
+    pub(in crate::voice) &'a Client,
+    pub(in crate::voice) &'a super::Credentials,
+);
 
 fn request(client: &Client, key: HeaderValue, question: &Question) -> RequestBuilder {
     // Deliberately omit the dialogue, project and any other tool's output.
@@ -37,9 +40,7 @@ fn request(client: &Client, key: HeaderValue, question: &Question) -> RequestBui
 
 impl Search for Flash<'_> {
     async fn lookup(&self, question: &Question) -> Result<Page, Failure> {
-        let key = super::credentials()
-            .await
-            .map_err(|_| Failure::Unavailable)?;
+        let key = self.1.get().await.map_err(|_| Failure::Unavailable)?;
         let response = request(self.0, key, question)
             .send()
             .await

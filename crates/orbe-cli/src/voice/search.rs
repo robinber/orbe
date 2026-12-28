@@ -142,6 +142,9 @@ pub(super) struct Lookup {
 
 impl Port {
     pub(super) fn lookup(&self, question: Question) -> bool {
+        if self.capsule.take_web_dismissed() {
+            self.search.announcement.take();
+        }
         if let Some(text) = self.search.announcement.take() {
             self.search.announcement.set(Some(text));
             self.search.notice.set(Some(

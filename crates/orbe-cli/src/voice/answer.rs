@@ -87,11 +87,23 @@ pub(super) async fn replay(client: &mut Client, local: &Local) -> Result<Answer>
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+pub(super) enum Outcome {
+    #[default]
+    Other,
+    Approval,
+    Refused,
+    Blocked,
+    Failed,
+}
+
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) struct Answer {
     pub(crate) message: String,
     pub(super) turn: Option<TurnId>,
     pub(super) speech: bool,
+    pub(super) outcome: Outcome,
 }
 
 impl Answer {
@@ -100,14 +112,20 @@ impl Answer {
             message: message.into(),
             turn,
             speech: true,
+            outcome: Outcome::Other,
         }
     }
 
     pub(super) fn notice(message: impl Into<String>) -> Self {
+        Self::outcome(message, Outcome::Other)
+    }
+
+    pub(super) fn outcome(message: impl Into<String>, outcome: Outcome) -> Self {
         Self {
             message: message.into(),
             turn: None,
             speech: false,
+            outcome,
         }
     }
 }
@@ -269,6 +287,7 @@ fn spoken(reply: &str, id: &TurnId) -> Answer {
         message,
         turn: Some(id.clone()),
         speech: false,
+        outcome: Outcome::Other,
     }
 }
 

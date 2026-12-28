@@ -1,11 +1,14 @@
 //! Gemini Live Interactions over a single WebSocket per physical press.
 
+use std::time::Duration;
+
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use security_framework::passwords::{PasswordOptions, generic_password};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
-use tokio::sync::Semaphore;
+use tokio::sync::{OnceCell, Semaphore};
+use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::{
     Message, client::IntoClientRequest, handshake::client::Request, http::HeaderValue,
     protocol::WebSocketConfig,
@@ -13,7 +16,7 @@ use tokio_tungstenite::tungstenite::{
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 
 use super::dialogue::Exchange;
-use super::session::{DuplicateCall, Response, Router};
+use super::session::{DuplicateCall, Fatal, Response, Router};
 use super::{Incoming, Outgoing, Provider};
 use crate::Result;
 
@@ -62,6 +65,13 @@ const MAX_TRANSCRIPT: usize = 64 * 1024;
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AudioStream {
+    Closed,
+    Open,
+    DrainingNarration,
+}
+
 pub(super) struct Gemini {
     socket: Socket,
     pending: std::vec::IntoIter<Value>,
@@ -70,6 +80,7 @@ pub(super) struct Gemini {
     replying: bool,
     responded: bool,
     called: bool,
+    audio: AudioStream,
 }
 
 struct Transcript {
@@ -80,7 +91,7 @@ struct Transcript {
 
 fn api_key(key: &[u8]) -> Result<HeaderValue> {
     if key.is_empty() || key.len() > 4096 || !key.iter().all(u8::is_ascii_graphic) {
-        return Err("invalid Gemini API key in Keychain".into());
+        return Err(Fatal("invalid Gemini API key in Keychain").into());
     }
     let mut header = HeaderValue::from_bytes(key)?;
     // This redacts HTTP Debug output. Keep tungstenite tracing disabled too,
@@ -95,19 +106,47 @@ fn request(header: HeaderValue) -> Result<Request> {
     Ok(request)
 }
 
-async fn credentials() -> Result<HeaderValue> {
+/// Lazily loads the Gemini API key once per active voice session and coalesces
+/// concurrent callers (PTT, Flash search and TTS) without stacking Keychain prompts.
+#[derive(Default)]
+pub(super) struct Credentials {
+    cached: OnceCell<HeaderValue>,
+}
+
+impl Credentials {
+    pub(super) async fn get(&self) -> Result<HeaderValue> {
+        self.get_with(keychain_lookup).await
+    }
+
+    async fn get_with<F, Fut>(&self, load: F) -> Result<HeaderValue>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<HeaderValue>>,
+    {
+        let header = self.cached.get_or_try_init(load).await?;
+        Ok(header.clone())
+    }
+}
+
+async fn keychain_lookup() -> Result<HeaderValue> {
     // A native Keychain prompt can outlive a canceled connect. Keep the permit
-    // inside the blocking operation so another press cannot stack prompts.
+    // inside the blocking operation so another press cannot stack prompts, while
+    // allowing brief concurrent overlap to wait instead of failing immediately.
     static LOOKUP: Semaphore = Semaphore::const_new(1);
-    let permit = LOOKUP.try_acquire().map_err(|_| "Keychain is still busy")?;
-    let key = tokio::task::spawn_blocking(move || {
+    let permit = timeout(Duration::from_secs(2), LOOKUP.acquire())
+        .await
+        .map_err(|_| Fatal("Keychain is still busy"))?
+        .map_err(|_| Fatal("Keychain lookup failed"))?;
+    let mut key = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         generic_password(PasswordOptions::new_generic_password("orbe", "gemini"))
     })
     .await
-    .map_err(|_| "Keychain lookup failed")?
-    .map_err(|_| "cannot read Gemini API key from Keychain (orbe / gemini)")?;
-    api_key(&key)
+    .map_err(|_| Fatal("Keychain lookup failed"))?
+    .map_err(|_| Fatal("cannot read Gemini API key from Keychain (orbe / gemini)"))?;
+    let header = api_key(&key);
+    key.fill(0);
+    header
 }
 
 fn setup(recent: &[Exchange]) -> Value {
@@ -173,7 +212,7 @@ fn call(event: &Value) -> Result<Incoming> {
     }
     let field = |key: &str, limit| {
         args.and_then(|args| args.get(key))
-            .filter(|value| key == "project" || *value != "")
+            .filter(|value| !value.is_null() && *value != "")
             .map(|v| {
                 v.as_str()
                     .filter(|s| {
@@ -194,12 +233,13 @@ fn call(event: &Value) -> Result<Incoming> {
 
 pub(super) async fn connect<'a>(
     client: &'a reqwest::Client,
+    credentials: &Credentials,
     recent: &[Exchange],
 ) -> Result<(Gemini, impl Router + use<'a>)> {
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_FRAME))
         .max_frame_size(Some(MAX_FRAME));
-    let key = credentials().await?;
+    let key = credentials.get().await?;
     let handshake = request(key.clone())?;
     // Handshake errors can contain arbitrary headers and response bodies.
     let (socket, _) = connect_async_with_config(handshake, Some(config), true)
@@ -221,10 +261,14 @@ impl Provider for Gemini {
             }
             Outgoing::End => json!({"event_type": "input.audio.activity_end"}),
             Outgoing::Reply { id, response } => {
-                // A trailing idle from narration must not end the answer before speech starts.
+                // A trailing narration stream or idle must not masquerade as the
+                // answer before the post-reply audio stream begins.
                 self.responded = false;
                 self.replying = true;
                 self.model = None;
+                if self.audio == AudioStream::Open {
+                    self.audio = AudioStream::DrainingNarration;
+                }
                 let result = match response {
                     Response::Conversation => json!({"mode":"conversation"}),
                     Response::Work(text) => json!({"mode":"work", "message":text}),
@@ -251,17 +295,27 @@ impl Provider for Gemini {
             let event = self.read().await?;
             match event["event_type"].as_str() {
                 Some("output.audio.append") => {
+                    if self.audio == AudioStream::DrainingNarration {
+                        continue;
+                    }
+                    let pcm = samples(&event)?;
                     self.responded = true;
-                    return samples(&event).map(Incoming::Samples);
+                    return Ok(Incoming::Samples(pcm));
                 }
-                Some("output.audio.start")
+                Some("output.audio.start") => {
                     if event
                         .get("mime_type")
-                        .is_some_and(|s| s != "audio/pcm;rate=24000") =>
-                {
-                    return Err("unsupported Gemini audio format".into());
+                        .is_some_and(|s| s != "audio/pcm;rate=24000")
+                    {
+                        return Err("unsupported Gemini audio format".into());
+                    }
+                    self.audio = AudioStream::Open;
                 }
-                Some("output.interrupted") => return Ok(Incoming::Interrupted),
+                Some("output.audio.stop") => self.audio = AudioStream::Closed,
+                Some("output.interrupted") => {
+                    self.audio = AudioStream::Closed;
+                    return Ok(Incoming::Interrupted);
+                }
                 Some("function_call") => {
                     // This connection serves one press, including the wait for Codex.
                     let request = call(&event)?;
@@ -312,6 +366,7 @@ impl Gemini {
             replying: false,
             responded: false,
             called: false,
+            audio: AudioStream::Closed,
         };
         session.write(setup(recent)).await?;
         if session.read().await?["event_type"] != "interaction.created" {
@@ -334,13 +389,13 @@ impl Gemini {
             if let Some(event) = self.pending.next() {
                 match event["event_type"].as_str().ok_or(INVALID)? {
                     "error" if event["error"]["code"] == "permission_denied" => {
-                        return Err("Gemini Live access denied. Check the API key and Generative Language API permissions".into());
+                        return Err(Fatal("Gemini Live access denied. Check the API key and Generative Language API permissions").into());
                     }
                     "error" if event["error"]["code"] == "payment_required" => {
-                        return Err(
-                            "Gemini Live requires payment. Check Gemini API billing in AI Studio"
-                                .into(),
-                        );
+                        return Err(Fatal(
+                            "Gemini Live requires payment. Check Gemini API billing in AI Studio",
+                        )
+                        .into());
                     }
                     "error" => return Err("Gemini Live rejected the request".into()),
                     "interaction.cancelled"

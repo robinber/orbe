@@ -10,7 +10,7 @@ use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::sync::oneshot;
 use tokio::time::{self, Interval, MissedTickBehavior, timeout};
 
-use super::answer::Answer;
+use super::answer::{Answer, Outcome};
 use super::dialogue::{self, Dialogue, Exchange};
 use super::search::{Question, Requirement};
 use super::{Intent, Port, View};
@@ -34,6 +34,9 @@ pub(super) trait Audio: Sized {
     fn can_buffer_speech(&self) -> bool;
     fn speaking(&self) -> bool;
     fn play(&mut self, pcm: &[i16]) -> Result<()>;
+    fn finish_speech(&mut self) -> Result<()> {
+        Ok(())
+    }
     fn flush(&mut self);
     fn finished(&mut self);
 }
@@ -97,6 +100,19 @@ pub(super) enum Response {
 #[error("unexpected second Gemini tool request")]
 pub(super) struct DuplicateCall;
 
+/// Fatal voice configuration, credential or billing error that disables voice mode.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(super) struct Fatal(pub(super) &'static str);
+
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+struct AudioFault(Box<dyn std::error::Error>);
+
+fn is_fatal(error: &(dyn std::error::Error + 'static)) -> bool {
+    error.is::<Fatal>() || error.is::<AudioFault>()
+}
+
 pub(super) enum Outgoing {
     Start,
     Samples(Vec<i16>),
@@ -144,6 +160,9 @@ impl Reading {
             }
             return Some(Self::Foreground(answer));
         }
+        if port.capsule.take_web_dismissed() {
+            port.search.announcement.take();
+        }
         port.search
             .announcement
             .take()
@@ -190,6 +209,14 @@ impl Reading {
             Self::Background(item) => port.capsule.defer(item),
         }
     }
+
+    fn defer_for_press(self, port: &Port) {
+        // A new physical press supersedes any unplayed foreground notice from
+        // the previous turn, while preserving unheard answers and reports.
+        if !matches!(self, Self::Notice(_)) {
+            self.defer(port);
+        }
+    }
 }
 
 pub(super) async fn listen<P: Provider, R: Router, S: Speech>(
@@ -223,14 +250,28 @@ pub(super) async fn listen<P: Provider, R: Router, S: Speech>(
                         reading.defer(port);
                         continue;
                     }
-                    End::Press { played: false, .. } => reading.defer(port),
+                    End::Press { played: false, .. } => reading.defer_for_press(port),
                     End::Press { played: true, .. } => {}
                 }
             }
             _ => continue,
         }
         audio.flush();
-        while press(&mut audio, &mut timer, &connect, port, &mut dialogue).await? {}
+        loop {
+            match press(&mut audio, &mut timer, &connect, port, &mut dialogue).await {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(error) if is_fatal(&*error) => return Err(error),
+                Err(error) => {
+                    audio.flush();
+                    let _ = writeln!(
+                        io::stderr(),
+                        "Voice press failed ({error}). Ready for the next request."
+                    );
+                    break;
+                }
+            }
+        }
         audio.finished();
     }
 }
@@ -316,11 +357,19 @@ async fn drive(
     let mut played = false;
     let announcement = capture.is_none();
     let mut done = false;
+    let mut finalized = false;
     let mut complete = None;
+    let mut speech_cap = None;
     let limit = time::sleep(HOLD_LIMIT);
     tokio::pin!(exchange, limit);
     // A socket can finish while the output device still has seconds of speech queued.
     while !done || !playback.is_empty() || audio.speaking() {
+        if done && playback.is_empty() && !finalized {
+            if played {
+                audio.finish_speech().map_err(AudioFault)?;
+            }
+            finalized = true;
+        }
         // poll() may flush the device as soon as it sees a press.
         let drained = playback.is_empty() && !audio.speaking();
         tokio::select! {
@@ -332,7 +381,7 @@ async fn drive(
             } else {
                 "voice response timed out"
             }.into()),
-            _ = timer.tick() => match audio.poll()? {
+            _ = timer.tick() => match audio.poll().map_err(AudioFault)? {
                 Some(Input::Press) if capture.is_none() => {
                     if drained && let Some(turn) = complete {
                         port.drained(turn);
@@ -356,19 +405,31 @@ async fn drive(
                 }
                 Some(Input::Press | Input::Release) | None => {}
             },
-            Some(output) = playback.recv(), if !announcement || audio.can_buffer_speech() => match output {
+            Some(output) = playback.recv(), if audio.can_buffer_speech() => match output {
                 Playback::Samples(pcm, turn) => {
                     if announcement && !played && turn.is_some() && port.capsule.awaiting_decision() {
                         return Ok(End::Deferred);
                     }
-                    audio.play(&pcm)?;
+                    audio.play(&pcm).map_err(AudioFault)?;
                     played = true;
+                    if !announcement {
+                        // Paced long Live replies need time to stream, bounded by ANNOUNCEMENT_LIMIT.
+                        let now = time::Instant::now();
+                        let cap = *speech_cap.get_or_insert(now + ANNOUNCEMENT_LIMIT);
+                        let target = (now + RESPONSE_LIMIT).min(cap);
+                        if target > limit.deadline() {
+                            limit.as_mut().reset(target);
+                        }
+                    }
                     if let Some(turn) = turn {
                         port.capsule.started(&turn);
                     }
                 }
                 Playback::Complete(turn) => complete = Some(turn),
-                Playback::Limit(duration) => limit.as_mut().reset(time::Instant::now() + duration),
+                Playback::Limit(duration) => {
+                    speech_cap = None;
+                    limit.as_mut().reset(time::Instant::now() + duration);
+                }
             },
             result = &mut exchange, if !done => {
                 result?;
@@ -593,7 +654,13 @@ async fn verify(
         .await?;
     let notice = match timeout(ANSWER_LIMIT, port.submit(intent, text)).await {
         Ok(Ok(reply)) if reply.turn.is_some() => None,
-        Ok(Ok(_)) => Some("Codex n’a pas pu confirmer cette réponse avec une source."),
+        Ok(Ok(reply)) => Some(match reply.outcome {
+            Outcome::Approval => "Codex attend ta décision dans la capsule Orbe.",
+            Outcome::Refused => "Codex a refusé la demande. Aucun tour n’a démarré.",
+            Outcome::Blocked => "Codex est occupé. La demande n’a pas été envoyée.",
+            Outcome::Failed => "Codex n’a pas terminé la demande.",
+            Outcome::Other => "Codex n’a pas pu confirmer cette réponse avec une source.",
+        }),
         Ok(Err(_)) => Some("Codex est occupé. La demande n’a pas été envoyée."),
         Err(_) => Some("Codex n’a pas encore donné de réponse vérifiée."),
     };
@@ -737,7 +804,9 @@ async fn respond(
             if answer.turn.is_some() {
                 turn = answer.turn;
                 Response::Work(answer.message)
-            } else if matches!(route, Some(Route::Offline { .. })) {
+            } else if matches!(route, Some(Route::Offline { .. }))
+                && answer.outcome == Outcome::Other
+            {
                 port.search.notice.set(Some(
                     "Je n’ai pas de réponse confirmée hors ligne de Codex.",
                 ));

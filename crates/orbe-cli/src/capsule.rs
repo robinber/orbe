@@ -61,6 +61,7 @@ pub(crate) struct State {
     review: RefCell<Option<Rc<Review>>>,
     error: RefCell<Option<String>>,
     web: RefCell<Option<Rc<Display>>>,
+    web_dismissed: Cell<bool>,
     codex_sources: RefCell<HashMap<TurnId, Rc<Display>>>,
 }
 
@@ -74,6 +75,9 @@ impl State {
     }
 
     pub(crate) fn show_web(&self, display: Option<Display>) {
+        if display.is_some() {
+            self.web_dismissed.set(false);
+        }
         self.web.replace(display.map(Rc::new));
     }
 
@@ -81,10 +85,21 @@ impl State {
         self.web.borrow().clone()
     }
 
-    fn dismiss_web(&self, displayed: &Rc<Display>) {
-        self.web.borrow_mut().take_if(|current| {
-            Rc::ptr_eq(displayed, current) && !matches!(current.as_ref(), Display::Pending)
-        });
+    pub(crate) fn take_web_dismissed(&self) -> bool {
+        self.web_dismissed.replace(false)
+    }
+
+    pub(crate) fn dismiss_web(&self, displayed: &Rc<Display>) {
+        if self
+            .web
+            .borrow_mut()
+            .take_if(|current| {
+                Rc::ptr_eq(displayed, current) && !matches!(current.as_ref(), Display::Pending)
+            })
+            .is_some()
+        {
+            self.web_dismissed.set(true);
+        }
         self.codex_sources
             .borrow_mut()
             .retain(|_, page| !Rc::ptr_eq(displayed, page));

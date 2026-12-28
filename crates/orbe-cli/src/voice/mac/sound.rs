@@ -2,7 +2,7 @@
 //! Conversion runs outside the callbacks at the native rates of the devices.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -16,6 +16,16 @@ use crate::Result;
 const MIC_RATE: u32 = 16_000;
 const SPEECH_RATE: u32 = 24_000;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
+// Keep the output stream briefly open after the ring empties so CoreAudio and
+// Bluetooth hardware buffers finish playing the final syllable before pause.
+const OUTPUT_TAIL: Duration = Duration::from_millis(300);
+
+enum OutputState {
+    Idle,
+    Playing,
+    Draining { empty_since: Option<Instant> },
+    Flushing,
+}
 
 pub(super) struct Devices {
     input: Stream,
@@ -23,10 +33,11 @@ pub(super) struct Devices {
     capture: Consumer<f32>,
     microphone: Converter,
     output: Stream,
-    last_play: Option<Instant>,
-    playback: Producer<f32>,
+    output_state: OutputState,
+    playback: Producer<(u32, f32)>,
     speaker: Converter,
-    discard: Arc<AtomicUsize>,
+    generation: u32,
+    active: Arc<AtomicU32>,
     failed: Arc<AtomicBool>,
 }
 
@@ -80,12 +91,14 @@ impl Devices {
         let target_rate = rate(&target)?;
         let (playback, mut reader) = RingBuffer::new(target_rate * 15);
         let channels = usize::from(target.channels);
-        let discard = Arc::new(AtomicUsize::new(0));
-        let skip = Arc::clone(&discard);
+        let active = Arc::new(AtomicU32::new(0));
+        let output_generation = Arc::clone(&active);
         let output = speaker
             .build_output_stream(
                 target,
-                move |frames: &mut [f32], _| render(frames, channels, &mut reader, &skip),
+                move |frames: &mut [f32], _| {
+                    render(frames, channels, &mut reader, &output_generation);
+                },
                 error(),
                 Some(OPEN_TIMEOUT),
             )
@@ -94,11 +107,12 @@ impl Devices {
             input,
             output,
             recording_since: None,
-            last_play: None,
+            output_state: OutputState::Idle,
             capture,
             playback,
             failed,
-            discard,
+            generation: 0,
+            active,
             microphone: Converter::new(source.sample_rate, MIC_RATE),
             speaker: Converter::new(SPEECH_RATE, target.sample_rate),
         })
@@ -112,14 +126,25 @@ impl Devices {
         {
             return Err("microphone stopped delivering samples".into());
         }
-        if let Some(last) = self.last_play {
-            if last.elapsed() > Duration::from_millis(300) && self.speaker.received != 0 {
-                let tail = self.speaker.convert(&[], true)?;
-                self.enqueue(&tail)?;
+        let empty = self.queued() == 0;
+        match &mut self.output_state {
+            OutputState::Idle | OutputState::Playing => {}
+            OutputState::Draining { empty_since } => {
+                if empty {
+                    let since = *empty_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= OUTPUT_TAIL {
+                        self.output.pause()?;
+                        self.output_state = OutputState::Idle;
+                    }
+                } else {
+                    *empty_since = None;
+                }
             }
-            if last.elapsed() > Duration::from_millis(600) && self.queued() == 0 {
-                self.output.pause()?;
-                self.last_play = None;
+            OutputState::Flushing => {
+                if empty {
+                    self.output.pause()?;
+                    self.output_state = OutputState::Idle;
+                }
             }
         }
         Ok(())
@@ -134,6 +159,8 @@ impl Devices {
 
     pub(super) fn start(&mut self) -> Result<()> {
         self.flush();
+        while self.capture.pop().is_ok() {}
+        self.microphone.clear();
         self.check_fault()?;
         self.input.play()?;
         self.recording_since = Some(Instant::now());
@@ -145,15 +172,28 @@ impl Devices {
     }
 
     pub(super) fn speaking(&self) -> bool {
-        // A temporarily empty ring can still have a resampler tail. check()
-        // clears last_play only after the output stream drains and pauses.
-        self.last_play.is_some()
+        matches!(
+            self.output_state,
+            OutputState::Playing | OutputState::Draining { .. }
+        )
     }
 
     pub(super) fn can_buffer_speech(&self) -> bool {
-        // Keep about three seconds ahead in the 15-second ring. After a
-        // flush the first write restarts the stream to discard the old tail.
-        self.last_play.is_none() || self.queued() < self.playback.buffer().capacity() / 5
+        // Keep about three seconds ahead in the 15-second ring, including while
+        // a flushed prefix is still draining out of the output callback.
+        self.queued() < self.playback.buffer().capacity() / 5
+    }
+
+    pub(super) fn finish_speech(&mut self) -> Result<()> {
+        if !matches!(self.output_state, OutputState::Playing) {
+            return Ok(());
+        }
+        if self.speaker.received != 0 {
+            let tail = self.speaker.convert(&[], true)?;
+            self.enqueue(&tail)?;
+        }
+        self.output_state = OutputState::Draining { empty_since: None };
+        Ok(())
     }
 
     pub(super) fn stop(&mut self) -> Result<()> {
@@ -188,31 +228,40 @@ impl Devices {
     }
 
     pub(super) fn flush(&mut self) {
-        if self.last_play.take().is_some() {
-            if self.output.pause().is_err() {
-                self.failed.store(true, Ordering::Relaxed);
-            }
-            // Only the paused stream can read. Publish the exact old prefix
-            // before any new samples are appended.
-            self.discard.store(self.queued(), Ordering::Release);
-            self.speaker.clear();
+        if !matches!(
+            self.output_state,
+            OutputState::Playing | OutputState::Draining { .. }
+        ) {
+            return;
         }
+        // Advance the active generation so the running callback drops every
+        // earlier frame without pausing or racing against an in-flight IOProc.
+        self.generation = self.generation.wrapping_add(1);
+        self.active.store(self.generation, Ordering::Release);
+        self.speaker.clear();
+        self.output_state = OutputState::Flushing;
     }
 
     fn enqueue(&mut self, frames: &[f32]) -> Result<()> {
-        self.playback
-            .push_entire_slice(frames)
-            .map_err(|_| "speech playback buffer full".into())
+        if self.playback.slots() < frames.len() {
+            return Err("speech playback buffer full".into());
+        }
+        for &sample in frames {
+            self.playback
+                .push((self.generation, sample))
+                .map_err(|_| "speech playback buffer full")?;
+        }
+        Ok(())
     }
 
     pub(super) fn play(&mut self, pcm: &[i16]) -> Result<()> {
         let samples: Vec<_> = pcm.iter().copied().map(f32::from_sample).collect();
         let frames = self.speaker.convert(&samples, false)?;
         self.enqueue(&frames)?;
-        if self.last_play.is_none() {
+        if matches!(self.output_state, OutputState::Idle) {
             self.output.play()?;
         }
-        self.last_play = Some(Instant::now());
+        self.output_state = OutputState::Playing;
         Ok(())
     }
 }
@@ -233,16 +282,32 @@ fn mix(frames: &[f32], channels: u16, writer: &mut Producer<f32>) -> bool {
     })
 }
 
-fn render(frames: &mut [f32], channels: usize, reader: &mut Consumer<f32>, discard: &AtomicUsize) {
-    // Acquire pairs with flush's publication before playback restarts.
-    let skip = discard.swap(0, Ordering::Acquire);
-    if skip != 0
-        && let Ok(old) = reader.read_chunk(skip)
-    {
-        old.commit_all();
-    }
+fn render(
+    frames: &mut [f32],
+    channels: usize,
+    reader: &mut Consumer<(u32, f32)>,
+    generation: &AtomicU32,
+) {
+    // Acquire pairs with flush's publication. If a flush+play happens after
+    // our initial load, the reload after popping synchronizes with it via the ring.
+    let mut active = generation.load(Ordering::Acquire);
     for frame in frames.chunks_exact_mut(channels) {
-        frame.fill(reader.pop().unwrap_or(0.0).clamp(-1.0, 1.0));
+        let sample = loop {
+            match reader.pop() {
+                Ok((id, value)) if id == active => break value,
+                Ok((id, value)) => {
+                    let latest = generation.load(Ordering::Acquire);
+                    if latest != active {
+                        active = latest;
+                        if id == active {
+                            break value;
+                        }
+                    }
+                }
+                Err(_) => break 0.0,
+            }
+        };
+        frame.fill(sample.clamp(-1.0, 1.0));
     }
 }
 
