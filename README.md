@@ -27,6 +27,8 @@ scripts/build-app.sh
 3. When the capsule expands, check the directory and reason for a change. **Allow for this turn** grants write access to that folder until the current turn ends. An Orca assignment instead offers **Allow once** for the displayed message. Use **Decline** to refuse. Each click applies only to the displayed request. If the assignment or its verified target changes before dispatch, review the new card. The old button no longer works.
 4. Click **×** to quit. An unanswered request gets no decision. Quitting stops the app’s private server and can interrupt unfinished Codex work. After your first request, reopen the app and ask for the last answer.
 
+Drag the bars or title to move the capsule between displays. Orbe saves the position in macOS preferences when you release it. On first use, or if the saved display is unavailable, the capsule opens near the bottom of the display under the pointer.
+
 If Codex refuses a request or a turn fails, the app stays open and the next request can be sent. The capsule shows **Turn failed** after a failed turn. If it shows **Delivery unconfirmed**, see [Local data and recovery](#local-data-and-recovery).
 
 An interrupted turn, a refused request or a result waiting for playback appears in the capsule. If a second task cannot start, Orbe tells you that it sent nothing. You can still ask a general question, check a public fact or ask whether a decision is pending.

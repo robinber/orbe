@@ -1,17 +1,20 @@
 //! A single nonactivating panel. `AppKit` events and hotkeys share the main run loop.
 
+mod placement;
+
 use std::{rc::Rc, sync::Once};
 
 use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSBezelStyle, NSBox,
     NSBoxType, NSButton, NSButtonType, NSColor, NSControlStateValueOff, NSControlStateValueOn,
-    NSEvent, NSEventMask, NSEventType, NSFont, NSPanel, NSScreen, NSStatusBar, NSStatusBarButton,
+    NSEvent, NSEventMask, NSEventType, NSFont, NSPanel, NSStatusBar, NSStatusBarButton,
     NSStatusItem, NSStatusWindowLevel, NSTextField, NSTextView, NSTitlePosition,
     NSVariableStatusItemLength, NSView, NSWindowAnimationBehavior, NSWindowCollectionBehavior,
     NSWindowStyleMask,
 };
 use objc2_foundation::{NSDate, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, ns_string};
+use placement::Placement;
 
 use super::{Display, Kind, Review, State, Voice};
 use crate::{Result, voice};
@@ -63,6 +66,7 @@ fn label(view: &NSView, frame: NSRect, title: bool) -> Retained<NSTextField> {
 }
 
 struct Details {
+    frame: NSRect,
     text: Retained<NSTextView>,
     hint: Retained<NSTextField>,
 }
@@ -88,7 +92,7 @@ fn details(view: &NSView, frame: NSRect, value: &str) -> Result<Details> {
     let hint = label(view, rect(21.0, 22.0, 150.0, 16.0), false);
     hint.setStringValue(ns_string!("Scroll for more ↓"));
     hint.setHidden(true);
-    Ok(Details { text, hint })
+    Ok(Details { frame, text, hint })
 }
 
 #[must_use = "dropping Panel removes the menu bar item and capsule"]
@@ -97,6 +101,7 @@ pub(super) struct Panel {
     item: Retained<NSStatusItem>,
     status: Retained<NSStatusBarButton>,
     window: Retained<NSPanel>,
+    placement: Placement,
     project: String,
     welcome: Option<String>,
     content: Option<Content>,
@@ -121,6 +126,7 @@ impl Panel {
     pub(super) fn open(project: Option<&str>) -> Result<Self> {
         let mtm = MainThreadMarker::new().ok_or("the capsule needs the macOS main thread")?;
         let app = application(mtm)?;
+        let placement = Placement::restore(mtm).ok_or("no display available")?;
         let window = NSPanel::initWithContentRect_styleMask_backing_defer(
             NSPanel::alloc(mtm),
             rect(0.0, 0.0, 228.0, 56.0),
@@ -163,6 +169,7 @@ impl Panel {
             item,
             status,
             window,
+            placement,
             project: project.unwrap_or("Orbe").escape_debug().take(18).collect(),
             welcome,
             content: None,
@@ -177,6 +184,7 @@ impl Panel {
             self.content = None;
         }
         let web = state.displayed_web();
+        self.placement.check_screen(&self.window);
         if self.content.as_ref().is_none_or(|old| {
             state.needs_refresh(old.review.as_ref(), old.error.as_deref())
                 || old.summary != *state.summary.borrow()
@@ -188,6 +196,7 @@ impl Panel {
         }) {
             self.content = Some(Content::show(
                 &self.window,
+                &mut self.placement,
                 state.review.borrow().clone(),
                 state.error.borrow().clone(),
                 self.welcome.as_deref(),
@@ -206,9 +215,15 @@ impl Panel {
                 ns_string!("kCFRunLoopDefaultMode"),
                 true,
             ) else {
+                // Move only once all mouse events relative to the old frame are drained.
+                if let Some(origin) = self.placement.pending.take() {
+                    self.window.setFrameOrigin(origin);
+                }
                 break;
             };
-            if event.windowNumber() != self.window.windowNumber() || !content.mouse(&event) {
+            if event.windowNumber() != self.window.windowNumber()
+                || !content.mouse(&event, &self.window, &mut self.placement)
+            {
                 self.app.sendEvent(&event);
             }
         }
@@ -250,6 +265,7 @@ impl Drop for Panel {
 impl Content {
     fn show(
         window: &NSPanel,
+        placement: &mut Placement,
         review: Option<Rc<Review>>,
         error: Option<String>,
         welcome: Option<&str>,
@@ -257,13 +273,7 @@ impl Content {
         summary: Rc<str>,
     ) -> Result<Self> {
         let mtm = window.mtm();
-        let mouse = NSEvent::mouseLocation();
-        let screen = NSScreen::screens(mtm)
-            .iter()
-            .find(|s| contains(s.frame(), mouse))
-            .or_else(|| NSScreen::mainScreen(mtm))
-            .ok_or("no display available")?;
-        let visible = screen.visibleFrame();
+        let visible = placement.visible;
         let (w, h) = if review.is_some() {
             (
                 520.0_f64.min(visible.size.width - 24.0),
@@ -315,10 +325,7 @@ impl Content {
             label: "",
         };
         content.populate(&view, welcome)?;
-        window.setFrame_display(
-            rect(visible.mid().x - w / 2.0, visible.min().y + 16.0, w, h),
-            false,
-        );
+        window.setFrame_display(placement.resize(window.frame(), frame.size), false);
         window.setContentView(Some(&view));
         window.orderFrontRegardless();
         content.shown = NSProcessInfo::processInfo().systemUptime();
@@ -409,7 +416,7 @@ impl Content {
     }
 
     fn update(&mut self, state: &State, status: &NSStatusBarButton, project: &str) {
-        if let Some(Details { text, hint }) = &self.details {
+        if let Some(Details { text, hint, .. }) = &self.details {
             hint.setHidden(text.visibleRect().max().y + 1.0 >= text.bounds().max().y);
         }
         let label = state.label();
@@ -471,30 +478,42 @@ impl Content {
 
     // Avoid NSButton's nested mouse-tracking loop. A held click must never
     // stall microphone release, server resolutions or a simultaneous decision.
-    fn mouse(&self, event: &NSEvent) -> bool {
+    fn mouse(&self, event: &NSEvent, window: &NSPanel, placement: &mut Placement) -> bool {
+        if placement.track(window, event) {
+            return true;
+        }
         let down = match event.r#type() {
             NSEventType::LeftMouseDown => true,
             NSEventType::LeftMouseUp => false,
             _ => return false,
         };
+        let point = event.locationInWindow();
+        let current = down && event.clickCount() == 1 && event.timestamp() >= self.shown;
         let mut handled = false;
         for (button, _) in &self.buttons {
-            let inside = contains(button.frame(), event.locationInWindow());
+            let inside = contains(button.frame(), point);
             let held = button.isHighlighted();
             handled |= inside || held;
             if down {
-                button.highlight(
-                    inside
-                        && button.isEnabled()
-                        && event.clickCount() == 1
-                        && event.timestamp() >= self.shown,
-                );
+                button.highlight(inside && button.isEnabled() && current);
             } else if held {
                 button.highlight(false);
                 if inside && button.isEnabled() {
                     button.setState(NSControlStateValueOn);
                 }
             }
+        }
+        if down
+            && !handled
+            && !self
+                .details
+                .as_ref()
+                .is_some_and(|d| contains(d.frame, point))
+        {
+            if current {
+                placement.grab(point, window.frame().size);
+            }
+            return true;
         }
         handled
     }
