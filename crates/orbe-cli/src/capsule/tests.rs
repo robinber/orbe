@@ -890,3 +890,109 @@ fn announcement_identity_is_independent_of_text_and_restored_results_stay_silent
     assert!(restored.take_announcement().is_none());
     Ok(())
 }
+
+#[test]
+fn pending_click_is_retained_while_channel_is_full_and_detach_preempts() {
+    let (tx, mut rx) = mpsc::channel(1);
+    tx.try_send("occupied".into()).unwrap();
+    let mut pending = None;
+
+    assert_eq!(
+        dispatch_action(&tx, &mut pending, Some("/voice on".into())),
+        Dispatch::Continue
+    );
+    assert_eq!(pending.as_deref(), Some("/voice on"));
+
+    assert_eq!(
+        dispatch_action(&tx, &mut pending, Some("/detach".into())),
+        Dispatch::Stop
+    );
+
+    assert_eq!(rx.try_recv().as_deref(), Ok("occupied"));
+    assert_eq!(
+        dispatch_action(&tx, &mut pending, None),
+        Dispatch::Sent { retry: true }
+    );
+    assert!(pending.is_none());
+    assert_eq!(rx.try_recv().as_deref(), Ok("/voice on"));
+
+    drop(rx);
+    assert_eq!(
+        dispatch_action(&tx, &mut pending, Some("/approve 1".into())),
+        Dispatch::Stop
+    );
+}
+
+#[test]
+fn dismissing_codex_source_does_not_suppress_flash_search_announcement() {
+    let state = State::default();
+    let codex = Citation {
+        title: "example.org".into(),
+        url: crate::voice::search::HttpsUrl::parse("https://example.org").unwrap(),
+    };
+    state.show_web(Some(Display::Codex(codex)));
+    let displayed = state.displayed_web().unwrap();
+    state.dismiss_web(&displayed);
+    assert!(state.displayed_web().is_none());
+    assert!(!state.take_web_dismissed());
+
+    state.show_web(Some(Display::Found(crate::voice::search::Page {
+        answer: "Réponse.".into(),
+        sources: Vec::new(),
+        suggestions: Vec::new(),
+    })));
+    let displayed = state.displayed_web().unwrap();
+    state.dismiss_web(&displayed);
+    assert!(state.take_web_dismissed());
+}
+
+#[tokio::test]
+async fn finder_abandon_restores_late_completed_or_failed_receipt() -> Result<()> {
+    for (status, expected_label) in [("failed", "Turn failed"), ("completed", "Reply ready")] {
+        let finder = Finder::new()?;
+        let store = SqliteStore::open(&finder.directory).await?;
+        let main = Conversation::new(ThreadId::new("session")?, finder.cwd.clone());
+        let (_, request) = store.for_dispatch(false).record_intent(&main).await?;
+        finder
+            .run(async |port, clicks, mut enabled| {
+                let mut server =
+                    Server::connect(&finder.listener, &finder.cwd, true, "on-request").await?;
+                server.answer("other", "Unrelated").await?;
+                enabled.changed().await?;
+                port.capsule.set_voice(Voice::Ready);
+                let card = review(&port.capsule, "could not confirm").await;
+                clicks.send(card.action(true).unwrap()).await?;
+                let lookup = server.frame().await?;
+                assert_eq!(lookup["method"], "thread/turns/list");
+                server
+                    .send(json!({"id": lookup["id"], "result": {
+                        "data": [{
+                            "id": "late",
+                            "status": status,
+                            "itemsView": "full",
+                            "items": [
+                                {"type": "userMessage", "clientId": request.as_str()},
+                                {"type": "agentMessage", "text": "Late reply."}
+                            ]
+                        }],
+                        "nextCursor": null
+                    }}))
+                    .await?;
+                if status == "completed" {
+                    server.answer("late", "Late reply.").await?;
+                }
+                while port.capsule.review.borrow().is_some() {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(port.capsule.label(), expected_label);
+                clicks.send("/detach".into()).await?;
+                clicks.closed().await;
+                Ok(())
+            })
+            .await?;
+        let saved = store.load(&finder.cwd).await?.unwrap();
+        assert_eq!(saved.pending, None);
+        assert_eq!(saved.last_displayed, Some(TurnId::new("late")?));
+    }
+    Ok(())
+}

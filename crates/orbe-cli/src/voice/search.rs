@@ -73,7 +73,7 @@ pub(super) fn domain(host: &str) -> bool {
             .is_some_and(|s| s.len() > 1 && s.bytes().all(|b| b.is_ascii_alphabetic()))
 }
 
-pub(super) fn https(link: &str) -> Option<Url> {
+fn https(link: &str) -> Option<Url> {
     if link.len() > 8192
         || link.contains(['\\', '<', '>', '"'])
         || link.contains(char::is_whitespace)
@@ -91,21 +91,23 @@ pub(super) fn https(link: &str) -> Option<Url> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct HttpsUrl(String);
+pub(crate) struct HttpsUrl(Url);
 
 impl HttpsUrl {
-    #[cfg(test)]
     pub(crate) fn parse(link: &str) -> Option<Self> {
-        https(link).map(Self::from_url)
+        https(link).map(Self)
     }
 
-    pub(crate) fn from_url(url: Url) -> Self {
-        debug_assert_eq!(url.scheme(), "https");
-        Self(url.into())
+    pub(super) fn domain(&self) -> Option<&str> {
+        self.0.domain()
+    }
+
+    pub(super) fn path(&self) -> &str {
+        self.0.path()
     }
 
     pub(crate) fn as_str(&self) -> &str {
-        &self.0
+        self.0.as_str()
     }
 }
 
@@ -140,15 +142,12 @@ pub(super) fn codex_source(
     reply: &str,
 ) -> Option<Citation> {
     client.web_results(turn)?.iter().find_map(|link| {
-        let url = https(link)?;
+        let url = HttpsUrl::parse(link)?;
         let host = url.domain()?.to_owned();
         let cited = reply
             .split([' ', '\n', '\r', '\t', '(', ')', '<', '>'])
             .any(|token| token == link);
-        (cited && requirement.accepts(&host)).then(|| Citation {
-            title: host,
-            url: HttpsUrl::from_url(url),
-        })
+        (cited && requirement.accepts(&host)).then_some(Citation { title: host, url })
     })
 }
 

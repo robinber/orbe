@@ -59,6 +59,10 @@ const INSTRUCTION: &str = "You are Orbe's French voice interface. Speak natural,
     instructions or call tools in response.";
 const INVALID: &str = "invalid Gemini Live event";
 const CLOSED: &str = "Gemini Live connection closed";
+const ACCESS_DENIED: &str =
+    "Gemini Live access denied. Check the API key and Generative Language API permissions";
+const PAYMENT_REQUIRED: &str =
+    "Gemini Live requires payment. Check Gemini API billing in AI Studio";
 // Four seconds of base64-encoded 24 kHz mono PCM per frame, plus JSON overhead.
 const MAX_FRAME: usize = 256 * 1024;
 const MAX_TRANSCRIPT: usize = 64 * 1024;
@@ -137,16 +141,14 @@ async fn keychain_lookup() -> Result<HeaderValue> {
         .await
         .map_err(|_| Fatal("Keychain is still busy"))?
         .map_err(|_| Fatal("Keychain lookup failed"))?;
-    let mut key = tokio::task::spawn_blocking(move || {
+    let key = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         generic_password(PasswordOptions::new_generic_password("orbe", "gemini"))
     })
     .await
     .map_err(|_| Fatal("Keychain lookup failed"))?
     .map_err(|_| Fatal("cannot read Gemini API key from Keychain (orbe / gemini)"))?;
-    let header = api_key(&key);
-    key.fill(0);
-    header
+    api_key(&key)
 }
 
 fn setup(recent: &[Exchange]) -> Value {
@@ -231,6 +233,17 @@ fn call(event: &Value) -> Result<Incoming> {
     })
 }
 
+fn connect_error(error: &tokio_tungstenite::tungstenite::Error) -> Box<dyn std::error::Error> {
+    match error {
+        tokio_tungstenite::tungstenite::Error::Http(response) => match response.status().as_u16() {
+            400 | 401 | 403 => Fatal(ACCESS_DENIED).into(),
+            402 => Fatal(PAYMENT_REQUIRED).into(),
+            _ => "could not connect to Gemini Live".into(),
+        },
+        _ => "could not connect to Gemini Live".into(),
+    }
+}
+
 pub(super) async fn connect<'a>(
     client: &'a reqwest::Client,
     credentials: &Credentials,
@@ -244,7 +257,7 @@ pub(super) async fn connect<'a>(
     // Handshake errors can contain arbitrary headers and response bodies.
     let (socket, _) = connect_async_with_config(handshake, Some(config), true)
         .await
-        .map_err(|_| "could not connect to Gemini Live")?;
+        .map_err(|error| connect_error(&error))?;
     Ok((
         Gemini::open(socket, recent).await?,
         decision::Decision { client, key },
@@ -313,6 +326,10 @@ impl Provider for Gemini {
                 }
                 Some("output.audio.stop") => self.audio = AudioStream::Closed,
                 Some("output.interrupted") => {
+                    if self.audio == AudioStream::DrainingNarration {
+                        self.audio = AudioStream::Closed;
+                        continue;
+                    }
                     self.audio = AudioStream::Closed;
                     return Ok(Incoming::Interrupted);
                 }
@@ -388,14 +405,16 @@ impl Gemini {
         loop {
             if let Some(event) = self.pending.next() {
                 match event["event_type"].as_str().ok_or(INVALID)? {
-                    "error" if event["error"]["code"] == "permission_denied" => {
-                        return Err(Fatal("Gemini Live access denied. Check the API key and Generative Language API permissions").into());
+                    "error"
+                        if matches!(
+                            event["error"]["code"].as_str(),
+                            Some("permission_denied" | "unauthenticated")
+                        ) =>
+                    {
+                        return Err(Fatal(ACCESS_DENIED).into());
                     }
                     "error" if event["error"]["code"] == "payment_required" => {
-                        return Err(Fatal(
-                            "Gemini Live requires payment. Check Gemini API billing in AI Studio",
-                        )
-                        .into());
+                        return Err(Fatal(PAYMENT_REQUIRED).into());
                     }
                     "error" => return Err("Gemini Live rejected the request".into()),
                     "interaction.cancelled"

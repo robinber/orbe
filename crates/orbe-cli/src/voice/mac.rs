@@ -83,7 +83,10 @@ impl Audio for Mac<'_> {
             // A press that began before the devices were ready is never replayed.
             return Ok(None);
         };
-        devices.check()?;
+        if devices.check()? {
+            self.last_poll = Instant::now();
+            self.last_wall = SystemTime::now();
+        }
         if gap_exceeded(monotonic, wall) {
             return Err("voice paused after a gap in keyboard events".into());
         }
@@ -165,6 +168,7 @@ impl Audio for Mac<'_> {
 
     fn flush(&mut self) {
         self.thinking = false;
+        self.release_due = false;
         if let Some(devices) = &mut self.devices {
             devices.flush();
         }
@@ -172,6 +176,7 @@ impl Audio for Mac<'_> {
 
     fn finished(&mut self) {
         self.thinking = false;
+        self.release_due = false;
         if let Some(devices) = &mut self.devices
             && devices.recording()
         {

@@ -22,7 +22,7 @@ const OUTPUT_TAIL: Duration = Duration::from_millis(300);
 
 enum OutputState {
     Idle,
-    Playing,
+    Playing { empty_since: Option<Instant> },
     Draining { empty_since: Option<Instant> },
     Flushing,
 }
@@ -118,7 +118,7 @@ impl Devices {
         })
     }
 
-    pub(super) fn check(&mut self) -> Result<()> {
+    pub(super) fn check(&mut self) -> Result<bool> {
         self.check_fault()?;
         if self
             .recording_since
@@ -127,14 +127,31 @@ impl Devices {
             return Err("microphone stopped delivering samples".into());
         }
         let empty = self.queued() == 0;
+        let mut paused = false;
         match &mut self.output_state {
-            OutputState::Idle | OutputState::Playing => {}
+            OutputState::Idle => {}
+            OutputState::Playing { empty_since } => {
+                if !empty {
+                    *empty_since = None;
+                } else if empty_since.get_or_insert_with(Instant::now).elapsed() >= OUTPUT_TAIL {
+                    if self.speaker.received != 0 {
+                        let tail = self.speaker.convert(&[], true)?;
+                        self.enqueue(&tail)?;
+                        self.output_state = OutputState::Draining { empty_since: None };
+                    } else {
+                        self.output.pause()?;
+                        self.output_state = OutputState::Idle;
+                        paused = true;
+                    }
+                }
+            }
             OutputState::Draining { empty_since } => {
                 if empty {
                     let since = *empty_since.get_or_insert_with(Instant::now);
                     if since.elapsed() >= OUTPUT_TAIL {
                         self.output.pause()?;
                         self.output_state = OutputState::Idle;
+                        paused = true;
                     }
                 } else {
                     *empty_since = None;
@@ -144,10 +161,11 @@ impl Devices {
                 if empty {
                     self.output.pause()?;
                     self.output_state = OutputState::Idle;
+                    paused = true;
                 }
             }
         }
-        Ok(())
+        Ok(paused)
     }
 
     fn check_fault(&self) -> Result<()> {
@@ -174,7 +192,7 @@ impl Devices {
     pub(super) fn speaking(&self) -> bool {
         matches!(
             self.output_state,
-            OutputState::Playing | OutputState::Draining { .. }
+            OutputState::Playing { .. } | OutputState::Draining { .. }
         )
     }
 
@@ -185,7 +203,7 @@ impl Devices {
     }
 
     pub(super) fn finish_speech(&mut self) -> Result<()> {
-        if !matches!(self.output_state, OutputState::Playing) {
+        if !matches!(self.output_state, OutputState::Playing { .. }) {
             return Ok(());
         }
         if self.speaker.received != 0 {
@@ -197,8 +215,11 @@ impl Devices {
     }
 
     pub(super) fn stop(&mut self) -> Result<()> {
-        if self.recording_since.take().is_some() {
-            self.input.pause()?;
+        if self.recording_since.take().is_some()
+            && let Err(error) = self.input.pause()
+        {
+            self.failed.store(true, Ordering::Relaxed);
+            return Err(error.into());
         }
         self.check_fault()
     }
@@ -230,7 +251,7 @@ impl Devices {
     pub(super) fn flush(&mut self) {
         if !matches!(
             self.output_state,
-            OutputState::Playing | OutputState::Draining { .. }
+            OutputState::Playing { .. } | OutputState::Draining { .. }
         ) {
             return;
         }
@@ -243,14 +264,15 @@ impl Devices {
     }
 
     fn enqueue(&mut self, frames: &[f32]) -> Result<()> {
-        if self.playback.slots() < frames.len() {
-            return Err("speech playback buffer full".into());
+        if frames.is_empty() {
+            return Ok(());
         }
-        for &sample in frames {
-            self.playback
-                .push((self.generation, sample))
-                .map_err(|_| "speech playback buffer full")?;
-        }
+        let chunk = self
+            .playback
+            .write_chunk_uninit(frames.len())
+            .map_err(|_| "speech playback buffer full")?;
+        let generation = self.generation;
+        let _ = chunk.fill_from_iter(frames.iter().map(|&sample| (generation, sample)));
         Ok(())
     }
 
@@ -261,7 +283,7 @@ impl Devices {
         if matches!(self.output_state, OutputState::Idle) {
             self.output.play()?;
         }
-        self.output_state = OutputState::Playing;
+        self.output_state = OutputState::Playing { empty_since: None };
         Ok(())
     }
 }
@@ -291,17 +313,22 @@ fn render(
     // Acquire pairs with flush's publication. If a flush+play happens after
     // our initial load, the reload after popping synchronizes with it via the ring.
     let mut active = generation.load(Ordering::Acquire);
+    let mut stale = None;
     for frame in frames.chunks_exact_mut(channels) {
         let sample = loop {
             match reader.pop() {
                 Ok((id, value)) if id == active => break value,
                 Ok((id, value)) => {
-                    let latest = generation.load(Ordering::Acquire);
-                    if latest != active {
-                        active = latest;
-                        if id == active {
-                            break value;
+                    if stale != Some(id) {
+                        let latest = generation.load(Ordering::Acquire);
+                        if latest != active {
+                            active = latest;
+                            if id == active {
+                                stale = None;
+                                break value;
+                            }
                         }
+                        stale = Some(id);
                     }
                 }
                 Err(_) => break 0.0,

@@ -1,5 +1,5 @@
 //! The native panel shows only the publisher. Display the full Google answer,
-//! citations and original suggestions together, on demand, in the default browser.
+//! citations and Google search suggestions together, on demand, in the default browser.
 
 use std::{
     fs::{OpenOptions, Permissions},
@@ -95,13 +95,8 @@ impl Display {
                     .join("sources.html");
                 NSURL::fileURLWithPath(&NSString::from_str(path.to_str().ok_or("invalid path")?))
             }
-            Self::Codex(source) => {
-                let raw = source.url.as_str();
-                if !raw.starts_with("https://") {
-                    return Err("invalid source link".into());
-                }
-                NSURL::URLWithString(&NSString::from_str(raw)).ok_or("invalid source link")?
-            }
+            Self::Codex(source) => NSURL::URLWithString(&NSString::from_str(source.url.as_str()))
+                .ok_or("invalid source link")?,
             Self::Pending | Self::Failed(_) => return Ok(()),
         };
         if !NSWorkspace::sharedWorkspace().openURL(&url) {

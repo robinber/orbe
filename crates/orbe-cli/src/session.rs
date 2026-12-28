@@ -36,6 +36,12 @@ pub(super) fn data_directory(home: &Path, workspace: &Path) -> Result<PathBuf> {
     Ok(directory)
 }
 
+pub(super) enum Abandon {
+    Released,
+    Incomplete,
+    Recovered(History),
+}
+
 pub(super) struct Local {
     pub(super) assistant_home: Option<PathBuf>,
     store: SqliteStore,
@@ -129,7 +135,10 @@ impl Local {
                 orbe_codex::Error::AmbiguousHistory
                 | orbe_codex::Error::IncompleteHistory
                 | orbe_codex::Error::Rejected(..)
-                | orbe_codex::Error::Conversation(orbe_core::ConversationError::TurnInProgress),
+                | orbe_codex::Error::Conversation(
+                    orbe_core::ConversationError::TurnInProgress
+                    | orbe_core::ConversationError::StaleTurn,
+                ),
             ) if finder => {
                 self.incomplete = true;
                 return Ok(None);
@@ -260,7 +269,7 @@ impl Local {
         client: &mut Client,
         id: &str,
         finder: bool,
-    ) -> Result<bool> {
+    ) -> Result<Abandon> {
         let Some(Session {
             id: session,
             pending: Some(request),
@@ -277,10 +286,13 @@ impl Local {
                 orbe_codex::Error::AmbiguousHistory
                 | orbe_codex::Error::IncompleteHistory
                 | orbe_codex::Error::Rejected(..)
-                | orbe_codex::Error::Conversation(orbe_core::ConversationError::TurnInProgress),
+                | orbe_codex::Error::Conversation(
+                    orbe_core::ConversationError::TurnInProgress
+                    | orbe_core::ConversationError::StaleTurn,
+                ),
             ) if finder => {
                 self.incomplete = true;
-                return Ok(false);
+                return Ok(Abandon::Incomplete);
             }
             result => result?,
         };
@@ -294,8 +306,7 @@ impl Local {
                 {
                     pending.turn = Some(found.id.clone());
                 }
-                let _ = self.displayed(&found.id, found.status).await?;
-                return Ok(false);
+                return Ok(Abandon::Recovered(found));
             }
             return Err("the send now appears in history, reconnect to recover it".into());
         }
@@ -307,7 +318,7 @@ impl Local {
             io::stderr(),
             "Request released. Reconnect to send another message."
         )?;
-        Ok(true)
+        Ok(Abandon::Released)
     }
 
     // Only a matching pending request completes here. Other history is informational.

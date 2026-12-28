@@ -8,13 +8,12 @@ pub use work::{Completion, Issue, Work};
 
 use orbe_core::storage::{PendingRequest, RequestId, Session, SessionId, Storage};
 use orbe_core::{Conversation, ConversationError, ThreadId, TurnId};
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteQueryResult};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteQueryResult};
 use sqlx::{Row, SqlitePool};
 use std::io;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
 use tokio::fs;
 
 /// Failures opening the store or applying a session transition.
@@ -63,13 +62,9 @@ impl SqliteStore {
     ///
     /// Fails for insecure files, inaccessible storage or unsupported schema versions.
     pub async fn open(directory: &Path) -> Result<Self, Error> {
-        // Keep rollback-journal mode explicit (matching single-writer crash
-        // semantics and the integration fixtures) with an explicit busy timeout.
         let options = SqliteConnectOptions::new()
             .filename(private_database(directory).await?)
-            .foreign_keys(true)
-            .journal_mode(SqliteJournalMode::Delete)
-            .busy_timeout(Duration::from_secs(5));
+            .foreign_keys(true);
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(options)
@@ -160,6 +155,9 @@ impl SqliteStore {
 }
 
 fn normalize_storage_dir(directory: &Path) -> Result<PathBuf, Error> {
+    if !directory.is_absolute() {
+        return Err(Error::InsecurePath);
+    }
     let mut clean = PathBuf::new();
     for component in directory.components() {
         match component {
@@ -168,30 +166,26 @@ fn normalize_storage_dir(directory: &Path) -> Result<PathBuf, Error> {
             other => clean.push(other),
         }
     }
-    if clean.as_os_str().is_empty() || clean == Path::new("/") {
+    if clean == Path::new("/") {
         return Err(Error::InsecurePath);
     }
     Ok(clean)
 }
 
-async fn reject_ancestor_symlinks(clean: &Path) -> Result<(), Error> {
-    for ancestor in clean.ancestors().skip(1) {
-        if ancestor.as_os_str().is_empty() || ancestor == Path::new("/") {
-            break;
+fn verify_dir_component(
+    prefix: &Path,
+    clean: &Path,
+    meta: &std::fs::Metadata,
+) -> Result<(), Error> {
+    if meta.file_type().is_symlink() {
+        // macOS mounts /var and /tmp as root-owned top-level symlinks.
+        let os_root_link =
+            prefix != clean && prefix.parent() == Some(Path::new("/")) && meta.uid() == 0;
+        if !os_root_link {
+            return Err(Error::InsecurePath);
         }
-        match fs::symlink_metadata(ancestor).await {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                // macOS mounts /var and /tmp as root-owned top-level symlinks.
-                let os_root_link = ancestor.parent() == Some(Path::new("/")) && meta.uid() == 0;
-                if !os_root_link {
-                    return Err(Error::InsecurePath);
-                }
-            }
-            Ok(meta) if !meta.is_dir() => return Err(Error::InsecurePath),
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+    } else if !meta.is_dir() {
+        return Err(Error::InsecurePath);
     }
     Ok(())
 }
@@ -204,23 +198,15 @@ async fn create_private_dir(clean: &Path) -> Result<(), Error> {
             continue;
         }
         match fs::symlink_metadata(&prefix).await {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    let os_root_link = prefix != clean
-                        && prefix.parent() == Some(Path::new("/"))
-                        && meta.uid() == 0;
-                    if !os_root_link {
-                        return Err(Error::InsecurePath);
-                    }
-                } else if !meta.is_dir() {
-                    return Err(Error::InsecurePath);
-                }
-            }
+            Ok(meta) => verify_dir_component(&prefix, clean, &meta)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if let Err(create) = fs::DirBuilder::new().mode(0o700).create(&prefix).await
-                    && create.kind() != io::ErrorKind::AlreadyExists
-                {
-                    return Err(create.into());
+                match fs::DirBuilder::new().mode(0o700).create(&prefix).await {
+                    Ok(()) => {}
+                    Err(create) if create.kind() == io::ErrorKind::AlreadyExists => {
+                        let meta = fs::symlink_metadata(&prefix).await?;
+                        verify_dir_component(&prefix, clean, &meta)?;
+                    }
+                    Err(create) => return Err(create.into()),
                 }
             }
             Err(error) => return Err(error.into()),
@@ -231,7 +217,6 @@ async fn create_private_dir(clean: &Path) -> Result<(), Error> {
 
 async fn private_database(directory: &Path) -> Result<PathBuf, Error> {
     let clean = normalize_storage_dir(directory)?;
-    reject_ancestor_symlinks(&clean).await?;
     create_private_dir(&clean).await?;
 
     let dir = fs::symlink_metadata(&clean).await?;

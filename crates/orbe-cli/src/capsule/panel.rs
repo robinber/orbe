@@ -240,7 +240,7 @@ impl Panel {
         self.content = None;
     }
 
-    pub(super) fn pump(&mut self, state: &State) -> Result<Option<String>> {
+    pub(super) fn pump(&mut self, state: &State, allow_action: bool) -> Result<Option<String>> {
         if state.voice.get() == Voice::Listening
             && self.welcome.take().is_some()
             && self.content.as_ref().is_some_and(|c| c.review.is_none())
@@ -300,7 +300,7 @@ impl Panel {
             }
         }
         self.app.updateWindows();
-        let click = content.take_click();
+        let click = content.take_click(allow_action);
         if let Some(web) = &content.web {
             match click.as_deref() {
                 Some("sources") => {
@@ -599,10 +599,13 @@ impl Content {
         handled
     }
 
-    fn take_click(&self) -> Option<String> {
+    fn take_click(&self, allow_action: bool) -> Option<String> {
         let mut click = None;
         for (button, action) in &self.buttons {
             if button.state() == NSControlStateValueOn {
+                if !allow_action && action != "/detach" {
+                    continue;
+                }
                 button.setState(NSControlStateValueOff);
                 if button.isEnabled() {
                     if click.is_some() {

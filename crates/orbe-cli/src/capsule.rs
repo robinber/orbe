@@ -90,13 +90,9 @@ impl State {
     }
 
     pub(crate) fn dismiss_web(&self, displayed: &Rc<Display>) {
-        if self
-            .web
-            .borrow_mut()
-            .take_if(|current| {
-                Rc::ptr_eq(displayed, current) && !matches!(current.as_ref(), Display::Pending)
-            })
-            .is_some()
+        if let Some(removed) = self.web.borrow_mut().take_if(|current| {
+            Rc::ptr_eq(displayed, current) && !matches!(current.as_ref(), Display::Pending)
+        }) && !matches!(removed.as_ref(), Display::Codex(_))
         {
             self.web_dismissed.set(true);
         }
@@ -291,6 +287,15 @@ impl State {
 
     pub(crate) fn turn_failed(&self) {
         self.notice.set(Some("Turn failed"));
+    }
+
+    pub(crate) fn voice_failed(&self) {
+        self.notice.set(Some("Voice failed"));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn label_for_test(&self) -> &'static str {
+        self.label()
     }
 
     pub(crate) fn reply_unavailable(&self) {
@@ -538,6 +543,38 @@ impl Review {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Dispatch {
+    Continue,
+    Sent { retry: bool },
+    Stop,
+}
+
+fn dispatch_action(
+    actions: &Sender<String>,
+    pending: &mut Option<String>,
+    incoming: Option<String>,
+) -> Dispatch {
+    if incoming.as_deref() == Some("/detach") {
+        return Dispatch::Stop;
+    }
+    if let Some(action) = incoming {
+        *pending = Some(action);
+    }
+    let Some(action) = pending.take() else {
+        return Dispatch::Continue;
+    };
+    let retry = action == "/voice on";
+    match actions.try_send(action) {
+        Ok(()) => Dispatch::Sent { retry },
+        Err(tokio::sync::mpsc::error::TrySendError::Full(action)) => {
+            *pending = Some(action);
+            Dispatch::Continue
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Dispatch::Stop,
+    }
+}
+
 pub(super) async fn run(
     project: Option<&Path>,
     state: &State,
@@ -551,22 +588,18 @@ pub(super) async fn run(
     let mut panel = autoreleasepool(|_| panel::Panel::open(name.as_deref()))?;
     let mut timer = time::interval(Duration::from_millis(16));
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut pending = None;
     loop {
         timer.tick().await;
-        if let Some(action) = autoreleasepool(|_| panel.pump(state))? {
-            if action == "/detach" {
-                return Ok(());
-            }
-            let retry = action == "/voice on";
-            match actions.try_send(action) {
-                Ok(()) => {
-                    if retry {
-                        panel.reset_for_retry();
-                    }
+        let incoming = autoreleasepool(|_| panel.pump(state, pending.is_none()))?;
+        match dispatch_action(&actions, &mut pending, incoming) {
+            Dispatch::Continue => {}
+            Dispatch::Sent { retry } => {
+                if retry {
+                    panel.reset_for_retry();
                 }
-                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return Ok(()),
             }
+            Dispatch::Stop => return Ok(()),
         }
     }
 }

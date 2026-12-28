@@ -67,7 +67,7 @@ impl DelegationStore for SqliteStore {
             "UPDATE delegations SET status = 'not_sent', tracked = 0, report = NULL,
                     observed_at = unixepoch()
              WHERE call_id = ? AND status = 'unconfirmed'
-               AND parent_id IN (SELECT id FROM requests WHERE session_id = ? AND state = 'pending')",
+               AND parent_id IN (SELECT id FROM requests WHERE session_id = ?)",
         )
         .bind(call.as_str())
         .bind(session.as_str())
@@ -85,7 +85,7 @@ impl DelegationStore for SqliteStore {
         let result = sqlx::query(
             "UPDATE delegations SET chat_id = ?1, observed_at = unixepoch()
              WHERE call_id = ?2 AND chat_id IS NULL AND status = 'unconfirmed'
-               AND parent_id IN (SELECT id FROM requests WHERE session_id = ?3 AND state = 'pending')
+               AND parent_id IN (SELECT id FROM requests WHERE session_id = ?3)
                AND NOT EXISTS (SELECT 1 FROM delegations WHERE chat_id = ?1)",
         )
         .bind(chat.as_str())
@@ -106,7 +106,7 @@ impl DelegationStore for SqliteStore {
         let result = sqlx::query(
             "UPDATE delegations SET receipt_id = ?, status = 'accepted', observed_at = unixepoch()
              WHERE call_id = ? AND chat_id = ? AND status = 'unconfirmed'
-               AND parent_id IN (SELECT id FROM requests WHERE session_id = ? AND state = 'pending')",
+               AND parent_id IN (SELECT id FROM requests WHERE session_id = ?)",
         )
         .bind(receipt.as_str())
         .bind(call.as_str())

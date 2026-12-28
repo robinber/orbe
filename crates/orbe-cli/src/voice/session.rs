@@ -7,7 +7,7 @@ use std::time::Duration;
 use futures_util::future::{Fuse, FutureExt};
 use orbe_core::TurnId;
 use tokio::sync::mpsc::{self, Receiver, Sender};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::time::{self, Interval, MissedTickBehavior, timeout};
 
 use super::answer::{Answer, Outcome};
@@ -50,7 +50,6 @@ pub(super) enum Input {
 
 enum Playback {
     Samples(Vec<i16>, Option<TurnId>),
-    Limit(Duration),
     Complete(TurnId),
 }
 
@@ -264,6 +263,7 @@ pub(super) async fn listen<P: Provider, R: Router, S: Speech>(
                 Err(error) if is_fatal(&*error) => return Err(error),
                 Err(error) => {
                     audio.flush();
+                    port.capsule.voice_failed();
                     let _ = writeln!(
                         io::stderr(),
                         "Voice press failed ({error}). Ready for the next request."
@@ -288,10 +288,28 @@ async fn press<P: Provider, R: Router>(
     // The uploader owns the first block while connecting.
     let (capture, mic) = mpsc::channel(INPUT_BLOCKS - 1);
     let (speaker, playback) = mpsc::channel(2);
+    let (deadline_tx, deadline_rx) = watch::channel(None::<Duration>);
     let mut pending = None;
     let recent = dialogue.recent();
-    let exchange = exchange(connect(recent), mic, speaker, port, recent, &mut pending);
-    let end = drive(audio, timer, Some(capture), playback, exchange, port).await?;
+    let exchange = exchange(
+        connect(recent),
+        mic,
+        speaker,
+        deadline_tx,
+        port,
+        recent,
+        &mut pending,
+    );
+    let end = drive(
+        audio,
+        timer,
+        Some(capture),
+        playback,
+        Some(deadline_rx),
+        exchange,
+        port,
+    )
+    .await?;
     if let Some(mut entry) = pending
         && !matches!(end, End::Press { played: false, .. })
     {
@@ -343,7 +361,19 @@ async fn announce<S: Speech>(
         }
         Ok(())
     };
-    drive(audio, timer, None, playback, exchange, port).await
+    drive(audio, timer, None, playback, None, exchange, port).await
+}
+
+async fn next_deadline(
+    deadline: &mut Option<watch::Receiver<Option<Duration>>>,
+) -> Option<Duration> {
+    let rx = deadline.as_mut()?;
+    if rx.changed().await.is_ok() {
+        *rx.borrow_and_update()
+    } else {
+        *deadline = None;
+        None
+    }
 }
 
 async fn drive(
@@ -351,6 +381,7 @@ async fn drive(
     timer: &mut Interval,
     mut capture: Option<Sender<Vec<i16>>>,
     mut playback: Receiver<Playback>,
+    mut deadline: Option<watch::Receiver<Option<Duration>>>,
     exchange: impl Future<Output = Result<()>>,
     port: &Port,
 ) -> Result<End> {
@@ -375,12 +406,18 @@ async fn drive(
         tokio::select! {
             biased;
             () = &mut limit => return Err(if done {
-                "voice playback did not drain"
+                AudioFault("voice playback did not drain".into()).into()
             } else if capture.is_some() {
-                "voice hold limit reached"
+                "voice hold limit reached".into()
             } else {
-                "voice response timed out"
-            }.into()),
+                "voice response timed out".into()
+            }),
+            duration = next_deadline(&mut deadline), if deadline.is_some() => {
+                if let Some(duration) = duration {
+                    speech_cap = None;
+                    limit.as_mut().reset(time::Instant::now() + duration);
+                }
+            }
             _ = timer.tick() => match audio.poll().map_err(AudioFault)? {
                 Some(Input::Press) if capture.is_none() => {
                     if drained && let Some(turn) = complete {
@@ -412,7 +449,7 @@ async fn drive(
                     }
                     audio.play(&pcm).map_err(AudioFault)?;
                     played = true;
-                    if !announcement {
+                    if !announcement && !done {
                         // Paced long Live replies need time to stream, bounded by ANNOUNCEMENT_LIMIT.
                         let now = time::Instant::now();
                         let cap = *speech_cap.get_or_insert(now + ANNOUNCEMENT_LIMIT);
@@ -426,10 +463,6 @@ async fn drive(
                     }
                 }
                 Playback::Complete(turn) => complete = Some(turn),
-                Playback::Limit(duration) => {
-                    speech_cap = None;
-                    limit.as_mut().reset(time::Instant::now() + duration);
-                }
             },
             result = &mut exchange, if !done => {
                 result?;
@@ -448,6 +481,7 @@ async fn exchange<P: Provider, R: Router>(
     connect: impl Future<Output = Result<(P, R)>>,
     mut mic: Receiver<Vec<i16>>,
     speaker: Sender<Playback>,
+    deadline: watch::Sender<Option<Duration>>,
     port: &Port,
     recent: &[Exchange],
     pending: &mut Option<Exchange>,
@@ -465,7 +499,17 @@ async fn exchange<P: Provider, R: Router>(
         provider.send(Outgoing::Samples(pcm)).await?;
     }
     provider.send(Outgoing::End).await?;
-    match respond(&mut provider, router, &speaker, port, recent, pending).await {
+    match respond(
+        &mut provider,
+        router,
+        &speaker,
+        &deadline,
+        port,
+        recent,
+        pending,
+    )
+    .await
+    {
         Ok(false) => return Ok(()),
         Ok(true) => {}
         Err(error) if error.is::<DuplicateCall>() => {
@@ -482,7 +526,7 @@ async fn exchange<P: Provider, R: Router>(
         Err(error) => return Err(error),
     }
     // Closing the socket and draining queued audio must not race the response deadline.
-    speaker.send(Playback::Limit(DRAIN_LIMIT)).await?;
+    deadline.send_replace(Some(DRAIN_LIMIT));
     finish(&mut provider).await
 }
 
@@ -633,25 +677,23 @@ fn lookup(port: &Port, mut question: Question, linked: bool, recent: &[Exchange]
 // A separate speech request reads the verified excerpt. Ignore all Live output.
 async fn verify(
     port: &Port,
-    speaker: &Sender<Playback>,
+    deadline: &watch::Sender<Option<Duration>>,
     text: String,
     source: Requirement,
     linked: bool,
     recent: &[Exchange],
-) -> Result<()> {
+) {
     if linked && recent.is_empty() {
         port.search
             .notice
             .set(Some("Quel sujet dois-je demander à Codex de vérifier ?"));
-        return Ok(());
+        return;
     }
     let intent = Intent::Verify(
         linked.then(|| dialogue::context(recent).to_string()),
         source,
     );
-    speaker
-        .send(Playback::Limit(ANSWER_LIMIT + RESPONSE_LIMIT))
-        .await?;
+    deadline.send_replace(Some(ANSWER_LIMIT + RESPONSE_LIMIT));
     let notice = match timeout(ANSWER_LIMIT, port.submit(intent, text)).await {
         Ok(Ok(reply)) if reply.turn.is_some() => None,
         Ok(Ok(reply)) => Some(match reply.outcome {
@@ -659,7 +701,9 @@ async fn verify(
             Outcome::Refused => "Codex a refusé la demande. Aucun tour n’a démarré.",
             Outcome::Blocked => "Codex est occupé. La demande n’a pas été envoyée.",
             Outcome::Failed => "Codex n’a pas terminé la demande.",
-            Outcome::Other => "Codex n’a pas pu confirmer cette réponse avec une source.",
+            Outcome::Unverified | Outcome::Other => {
+                "Codex n’a pas pu confirmer cette réponse avec une source."
+            }
         }),
         Ok(Err(_)) => Some("Codex est occupé. La demande n’a pas été envoyée."),
         Err(_) => Some("Codex n’a pas encore donné de réponse vérifiée."),
@@ -667,7 +711,6 @@ async fn verify(
     if notice.is_some() {
         port.search.notice.set(notice);
     }
-    Ok(())
 }
 
 // Foreground notices remain audible while a decision pauses background speech.
@@ -735,6 +778,7 @@ async fn respond(
     provider: &mut impl Provider,
     router: impl Router,
     speaker: &Sender<Playback>,
+    deadline: &watch::Sender<Option<Duration>>,
     port: &Port,
     recent: &[Exchange],
     pending: &mut Option<Exchange>,
@@ -759,7 +803,7 @@ async fn respond(
     let narrate = !matches!(route, Some(Route::Replay | Route::Offline { .. }));
     let mut submit = async |intent, text| {
         let reply = port.submit(intent, text);
-        local_answer(provider, reply, speaker, narrate).await
+        local_answer(provider, reply, speaker, deadline, narrate).await
     };
     let mut turn = None;
     let response = match route {
@@ -774,7 +818,7 @@ async fn respond(
         }
         Some(Route::Verify { linked, named }) => {
             let source = Requirement::new(named, source.as_deref());
-            verify(port, speaker, text, source, linked, recent).await?;
+            verify(port, deadline, text, source, linked, recent).await;
             return Ok(false);
         }
         Some(Route::Status) if id.is_none() && !port.capsule.has_results() => {
@@ -805,7 +849,7 @@ async fn respond(
                 turn = answer.turn;
                 Response::Work(answer.message)
             } else if matches!(route, Some(Route::Offline { .. }))
-                && answer.outcome == Outcome::Other
+                && answer.outcome == Outcome::Unverified
             {
                 port.search.notice.set(Some(
                     "Je n’ai pas de réponse confirmée hors ligne de Codex.",
@@ -863,11 +907,10 @@ async fn local_answer(
     provider: &mut impl Provider,
     reply: oneshot::Receiver<Answer>,
     speaker: &Sender<Playback>,
+    deadline: &watch::Sender<Option<Duration>>,
     narrate: bool,
 ) -> Result<Answer> {
-    speaker
-        .send(Playback::Limit(ANSWER_LIMIT + RESPONSE_LIMIT))
-        .await?;
+    deadline.send_replace(Some(ANSWER_LIMIT + RESPONSE_LIMIT));
     let result = match timeout(
         ANSWER_LIMIT,
         wait(provider, reply, narrate.then_some(speaker)),
@@ -882,7 +925,7 @@ async fn local_answer(
             You can ask for progress.",
         ),
     };
-    speaker.send(Playback::Limit(RESPONSE_LIMIT)).await?;
+    deadline.send_replace(Some(RESPONSE_LIMIT));
     Ok(result)
 }
 

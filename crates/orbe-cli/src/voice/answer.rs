@@ -96,6 +96,8 @@ pub(super) enum Outcome {
     Refused,
     Blocked,
     Failed,
+    #[cfg(target_os = "macos")]
+    Unverified,
 }
 
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
@@ -172,22 +174,25 @@ pub(super) async fn read(
     if local.needs_web_proof(id).await? {
         if let Some(searched) = client.offline_search(id) {
             if searched {
-                return Ok(Answer::notice(
+                return Ok(Answer::outcome(
                     "Codex used web search despite the prohibition.",
+                    Outcome::Unverified,
                 ));
             }
         } else {
             let Some((_, requirement)) = local.verification.as_ref().filter(|(turn, _)| turn == id)
             else {
-                return Ok(Answer::notice(
+                return Ok(Answer::outcome(
                     "No verified source is available for this reply.",
+                    Outcome::Unverified,
                 ));
             };
             let Some(source) =
                 super::search::codex_source(client, id, requirement, reply.unwrap_or_default())
             else {
-                return Ok(Answer::notice(
+                return Ok(Answer::outcome(
                     "Codex did not supply a matching verified source.",
+                    Outcome::Unverified,
                 ));
             };
             if let Some(port) = notify {

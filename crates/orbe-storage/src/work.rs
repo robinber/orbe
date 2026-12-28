@@ -119,6 +119,7 @@ impl SqliteStore {
     /// Fails for invalid stored references or a database error.
     pub async fn work(&self, session: &SessionId) -> Result<Work, Error> {
         let mut work = Work::default();
+        let mut tx = self.pool.begin().await?;
         if let Some(row) = sqlx::query(
             "SELECT r.outcome, r.web_verified IS 0 AS unverified, d.status
              FROM requests r LEFT JOIN delegations d ON r.id = d.parent_id
@@ -126,7 +127,7 @@ impl SqliteStore {
              ORDER BY r.rowid DESC LIMIT 1",
         )
         .bind(session.as_str())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?
         {
             let outcome = row.try_get::<Option<&str>, _>("outcome")?;
@@ -153,7 +154,7 @@ impl SqliteStore {
              ORDER BY r.rowid DESC LIMIT 257",
         )
         .bind(session.as_str())
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
         work.truncated |= reply_rows.len() > 256;
 
@@ -164,8 +165,9 @@ impl SqliteStore {
              ORDER BY r.rowid DESC LIMIT 257",
         )
         .bind(session.as_str())
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
+        tx.commit().await?;
         work.truncated |= assignment_rows.len() > 256;
 
         let mut replies: Vec<(i64, TurnId)> = Vec::new();

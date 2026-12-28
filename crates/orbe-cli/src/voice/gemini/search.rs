@@ -9,7 +9,7 @@ use reqwest::{
 use serde_json::{Value, json};
 
 use super::super::search::{
-    Citation, Failure, HttpsUrl, Page, Question, Requirement, Search, domain, https,
+    Citation, Failure, HttpsUrl, Page, Question, Requirement, Search, domain,
 };
 
 const ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1beta/interactions";
@@ -70,18 +70,10 @@ fn decode_entities(text: &str) -> String {
     text.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
+        .replace("&apos;", "'")
         .replace("&#39;", "'")
         .replace("&#x27;", "'")
         .replace("&amp;", "&")
-}
-
-fn css_safe(body: &str) -> bool {
-    let lower = body.to_ascii_lowercase();
-    !lower.contains("@import")
-        && !lower.contains("url(")
-        && !lower.contains("expression(")
-        && !lower.contains("behavior:")
-        && !lower.contains("-moz-binding")
 }
 
 // Validate the provider's static chip markup and extract only verified Google
@@ -96,9 +88,6 @@ fn parse_suggestions(html: &str) -> Option<Vec<Citation>> {
     let mut links = Vec::new();
     for fragment in parts {
         let (raw_tag, text_after) = fragment.split_once('>')?;
-        if raw_tag.contains('<') || text_after.contains('>') {
-            return None;
-        }
         let trimmed = raw_tag.trim();
         let closing = trimmed.starts_with('/');
         let self_closing = !closing && trimmed.ends_with('/');
@@ -111,7 +100,7 @@ fn parse_suggestions(html: &str) -> Option<Vec<Citation>> {
             return None;
         }
         if in_style {
-            if !closing || name != "style" {
+            if !closing || name != "style" || text_after.contains('>') {
                 return None;
             }
             in_style = false;
@@ -122,21 +111,32 @@ fn parse_suggestions(html: &str) -> Option<Vec<Citation>> {
                 return None;
             }
             if !self_closing {
-                if !css_safe(text_after) {
-                    return None;
-                }
                 in_style = true;
+            } else if text_after.contains('>') {
+                return None;
             }
             continue;
         }
+        if text_after.contains('>') {
+            return None;
+        }
         if closing {
             if name == "a" {
-                let (url, label) = open_link.take()?;
-                let label = decode_entities(label.trim());
-                if label.is_empty() || label.len() > 256 || label.chars().any(char::is_control) {
+                let (url, raw_label) = open_link.take()?;
+                let decoded = decode_entities(&raw_label);
+                if decoded
+                    .chars()
+                    .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+                {
+                    return None;
+                }
+                let label = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
+                if label.is_empty() || label.chars().count() > 256 {
                     return None;
                 }
                 links.push(Citation { title: label, url });
+            } else if let Some((_, label)) = &mut open_link {
+                label.push_str(text_after);
             }
             continue;
         }
@@ -148,9 +148,9 @@ fn parse_suggestions(html: &str) -> Option<Vec<Citation>> {
             match key {
                 "href" if name == "a" && href.is_none() => {
                     let decoded = decode_entities(value);
-                    let url =
-                        https(&decoded).filter(|url| url.domain() == Some("www.google.com"))?;
-                    href = Some(HttpsUrl::from_url(url));
+                    let url = HttpsUrl::parse(&decoded)
+                        .filter(|url| url.domain() == Some("www.google.com"))?;
+                    href = Some(url);
                 }
                 "class" | "clip-rule" | "cx" | "cy" | "d" | "fill" | "fill-rule" | "height"
                 | "r" | "viewBox" | "width" | "xmlns" => {}
@@ -234,7 +234,7 @@ fn evidence(data: &Value, required: &Requirement) -> Option<Page> {
             return None;
         }
         let link = annotation["url"].as_str()?;
-        let url = https(link)?;
+        let url = HttpsUrl::parse(link)?;
         let title = annotation["title"].as_str()?;
         let host = url.domain()?;
         // Google supplies the publisher as the title on opaque grounding links.
@@ -260,7 +260,7 @@ fn evidence(data: &Value, required: &Requirement) -> Option<Page> {
         }
         sources.push(Citation {
             title: title.into(),
-            url: HttpsUrl::from_url(url),
+            url,
         });
     }
     sources.swap(0, supporting?);
@@ -399,14 +399,36 @@ mod tests {
             parsed[0].url.as_str(),
             "https://www.google.com/search?q=star"
         );
+        // Provider CSS (including child combinators and data URLs) is discarded,
+        // and text following nested <svg> icons inside <a> is preserved and normalized.
+        let rich = concat!(
+            r#"<style>.container > .chip { background: url(data:image/svg+xml,foo); }</style>"#,
+            r#"<div class="container">"#,
+            r#"<a class="chip" href="https://www.google.com/search?q=star&amp;hl=fr">"#,
+            r#"<svg width="12"><path d="M1 1"/></svg>l&apos;étoile"#,
+            "\n  Alpha</a>",
+            r#"<a class="chip" href="https://www.google.com/search?q=sun">Soleil</a>"#,
+            r#"</div>"#
+        );
+        let parsed = parse_suggestions(rich).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].title, "l'étoile Alpha");
+        assert_eq!(
+            parsed[0].url.as_str(),
+            "https://www.google.com/search?q=star&hl=fr"
+        );
+        assert_eq!(parsed[1].title, "Soleil");
+        assert_eq!(
+            parsed[1].url.as_str(),
+            "https://www.google.com/search?q=sun"
+        );
         for other in [
             "<script>run()</script>",
             "<meta http-equiv=\"refresh\">",
             "<img src=\"https://example.org\">",
             "<div onload=\"run()\">",
-            "<style>body{background:url(https://evil.example)}</style>",
-            "<style>@import 'https://evil.example/a.css';</style>",
             "<style>body{display:none}",
+            "<a href=\"https://www.google.com/search?q=x\">bad\x07label</a>",
         ] {
             assert!(
                 parse_suggestions(&format!("{CHIP}{other}")).is_none(),

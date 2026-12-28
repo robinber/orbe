@@ -349,6 +349,10 @@ async fn rejected_setup_only_exposes_safe_guidance() -> Result<()> {
             "Gemini Live access denied. Check the API key and Generative Language API permissions",
         ),
         (
+            "unauthenticated",
+            "Gemini Live access denied. Check the API key and Generative Language API permissions",
+        ),
+        (
             "payment_required",
             "Gemini Live requires payment. Check Gemini API billing in AI Studio",
         ),
@@ -615,6 +619,78 @@ async fn trailing_narration_audio_after_reply_cannot_end_the_real_answer() -> Re
                 {"event_type":"output.audio.append","data":"AgD+/w=="},
                 {"event_type":"output.audio.stop"},
                 {"event_type":"interaction.status_update","status":"idle"},
+                {"event_type":"output.audio.start","mime_type":"audio/pcm;rate=24000"},
+                {"event_type":"output.audio.append","data":"AwD9/w=="},
+                {"event_type":"output.audio.stop"},
+                {"event_type":"interaction.status_update","status":"idle"}
+            ]})
+            .to_string(),
+        ))
+        .await?;
+    assert!(matches!(
+        receive(&mut client).await?,
+        Incoming::Samples(samples) if samples == [3, -3]
+    ));
+    assert!(matches!(receive(&mut client).await?, Incoming::Idle));
+    Ok(())
+}
+
+#[test]
+fn handshake_auth_and_billing_rejections_are_fatal_and_redacted() -> Result<()> {
+    use tokio_tungstenite::tungstenite::{Error as WsError, http};
+
+    for (status, fatal, expected) in [
+        (400, true, ACCESS_DENIED),
+        (401, true, ACCESS_DENIED),
+        (403, true, ACCESS_DENIED),
+        (402, true, PAYMENT_REQUIRED),
+        (503, false, "could not connect to Gemini Live"),
+    ] {
+        let response = http::Response::builder()
+            .status(status)
+            .header("x-secret", "secret-header")
+            .body(Some(b"secret body".to_vec()))?;
+        let error = connect_error(&WsError::Http(Box::new(response)));
+        assert_eq!(error.is::<Fatal>(), fatal);
+        assert_eq!(error.to_string(), expected);
+        assert!(!format!("{error:?}").contains("secret"));
+    }
+    let transient = connect_error(&WsError::ConnectionClosed);
+    assert!(!transient.is::<Fatal>());
+    assert_eq!(transient.to_string(), "could not connect to Gemini Live");
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_narration_after_reply_does_not_abort_the_real_answer() -> Result<()> {
+    let (mut client, mut server) = with_event(json!({
+        "event_type": "function_call",
+        "name": "route_request",
+        "call_id": "c"
+    }))
+    .await?;
+    assert!(matches!(receive(&mut client).await?, Incoming::Call { .. }));
+    server
+        .send(Message::text(
+            json!({"events":[
+                {"event_type":"output.audio.start","mime_type":"audio/pcm;rate=24000"},
+                {"event_type":"output.audio.append","data":"AQD//w=="}
+            ]})
+            .to_string(),
+        ))
+        .await?;
+    assert!(matches!(receive(&mut client).await?, Incoming::Samples(_)));
+    client
+        .send(Outgoing::Reply {
+            id: "c".into(),
+            response: Response::Work("Réponse.".into()),
+        })
+        .await?;
+    assert_eq!(read(&mut server).await?["event_type"], "function_result");
+    server
+        .send(Message::text(
+            json!({"events":[
+                {"event_type":"output.interrupted"},
                 {"event_type":"output.audio.start","mime_type":"audio/pcm;rate=24000"},
                 {"event_type":"output.audio.append","data":"AwD9/w=="},
                 {"event_type":"output.audio.stop"},
