@@ -19,6 +19,14 @@ pub(crate) fn ask(port: &Port, text: &str) -> oneshot::Receiver<String> {
     port.submit(Intent::Ask, text.into())
 }
 
+pub(crate) fn status(port: &Port) -> oneshot::Receiver<String> {
+    port.submit(Intent::Inspect(View::Status, None), "Où en es-tu ?".into())
+}
+
+pub(crate) fn replay(port: &Port) -> oneshot::Receiver<String> {
+    port.submit(Intent::Inspect(View::LastAnswer, None), "Répète".into())
+}
+
 fn check_discovery(guidance: &Value) {
     let text = guidance.as_str().unwrap_or_default();
     assert!(text.contains("main assistant") && text.contains("orbe_orca"));
@@ -140,8 +148,8 @@ impl Server {
 
     async fn result(&mut self, port: &Port, turn: &str, text: &str) -> Result<String> {
         let reply = port.submit(
-            Intent::Inspect(View::Result, None),
-            "Quels résultats ?".into(),
+            Intent::Inspect(View::LastAnswer, None),
+            "Répète la dernière réponse.".into(),
         );
         self.answer(turn, text).await?;
         Ok(reply.await?)
@@ -180,7 +188,7 @@ async fn a_lost_assignment_receipt_survives_restart_without_hiding_a_later_answe
         enabled.changed().await?;
         let state = inspect(&port, Intent::Inspect(View::Status, None), "Quel état ?").await?;
         assert!(state.starts_with("Codex is idle.") && state.contains("unconfirmed"));
-        for view in [View::Status, View::Result] {
+        for view in [View::Status, View::LastAnswer] {
             let other = Intent::Inspect(view, Some("Boreal".into()));
             let state = inspect(&port, other, "What about Boreal?").await?;
             assert!(state.contains("different project"));
@@ -216,8 +224,8 @@ async fn a_lost_assignment_receipt_survives_restart_without_hiding_a_later_answe
         let summary = "Le test vérifie les limites.";
         server.answer("second", summary).await?;
         assert_eq!(reply.await?, summary);
-        let current = Intent::Inspect(View::Result, Some("ATLAS".into()));
-        let answer = port.submit(current, "Result for Atlas?".into());
+        let current = Intent::Inspect(View::LastAnswer, Some("ATLAS".into()));
+        let answer = port.submit(current, "Repeat the last answer.".into());
         server.answer("second", summary).await?;
         assert_eq!(answer.await?, summary);
         input.send("/detach".into()).await?;
@@ -356,7 +364,7 @@ async fn durable_turn(home: &Path, cwd: &Path) -> Result<()> {
             let idle = inspect(&port, Intent::Inspect(View::Status, None), "Quel état ?").await?;
             assert!(idle.contains("idle"));
             if resume {
-                let reply = port.submit(Intent::Inspect(View::Result, None), "Répète".into());
+                let reply = port.submit(Intent::Inspect(View::LastAnswer, None), "Répète".into());
                 server.history().await?;
                 assert_eq!(reply.await?, "Le test passe.");
                 let mut follow = port.submit(Intent::Ask, "Quels projets ?".into());
@@ -474,7 +482,7 @@ async fn voice_never_approves_steers_or_queues_another_task() -> Result<()> {
             inspect(&port, Intent::Inspect(View::Status, None), "Quel état ?").await?,
             APPROVAL
         );
-        let result = inspect(&port, Intent::Inspect(View::Result, None), "Répète").await?;
+        let result = inspect(&port, Intent::Inspect(View::LastAnswer, None), "Répète").await?;
         assert!(result.starts_with(APPROVAL));
         for text in [
             "/approve 9",

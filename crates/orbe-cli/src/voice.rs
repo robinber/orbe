@@ -25,7 +25,7 @@ use session::{Audio, Incoming, Input, Outgoing, Provider};
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) mod tests;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 enum Intent {
     Ask,
     Inspect(View, Option<String>),
@@ -34,7 +34,6 @@ enum Intent {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
     Status,
-    Result,
     LastAnswer,
 }
 
@@ -70,10 +69,14 @@ impl Port {
         self.capsule.turn_failed();
     }
 
+    fn reply_ready(&self) {
+        #[cfg(target_os = "macos")]
+        self.capsule.reply_ready();
+    }
+
     #[cfg(target_os = "macos")]
     fn submit(&self, intent: Intent, transcript: String) -> oneshot::Receiver<String> {
         let (reply, receive) = oneshot::channel();
-        self.superseded.set(false);
         if let Some(slot) = self.slot.take() {
             let _ = slot.send(Request {
                 intent,
@@ -178,16 +181,25 @@ impl Delivery {
         local: &Local,
         id: &TurnId,
         status: Status,
+        notify: Option<&Port>,
     ) -> Result<()> {
-        if let Some((_, reply)) = self.0.take_if(|(pending, _)| pending == id)
+        let pending = self.0.take_if(|(pending, _)| pending == id);
+        if notify.is_none() && pending.as_ref().is_none_or(|(_, reply)| reply.is_closed()) {
+            return Ok(());
+        }
+        let answer = if status == Status::Completed {
+            answer::read(client, local, Some(id)).await?
+        } else {
+            answer::Answer::notice("Codex did not complete the request.")
+        };
+        if let Some((_, reply)) = pending
             && !reply.is_closed()
         {
-            let message = if status == Status::Completed {
-                answer::read(client, local, Some(id)).await?
-            } else {
-                "Codex did not complete the request.".into()
-            };
-            let _ = reply.send(message);
+            let _ = reply.send(answer.message);
+        } else if answer.replayable
+            && let Some(port) = notify
+        {
+            port.reply_ready();
         }
         Ok(())
     }
@@ -260,7 +272,8 @@ async fn listen(port: &Port) -> Result<()> {
         io::stderr(),
         "Hold {shortcut:?} to speak. Use /voice off to stop."
     )?;
-    session::listen::<gemini::Gemini>(audio, port).await
+    let client = gemini::client()?;
+    session::listen(audio, port, || gemini::connect(&client)).await
 }
 
 #[cfg(not(target_os = "macos"))]
