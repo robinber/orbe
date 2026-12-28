@@ -150,6 +150,12 @@ impl Devices {
         self.last_play.is_some()
     }
 
+    pub(super) fn can_buffer_speech(&self) -> bool {
+        // Keep about three seconds ahead in the 15-second ring. After a
+        // flush the first write restarts the stream to discard the old tail.
+        self.last_play.is_none() || self.queued() < self.playback.buffer().capacity() / 5
+    }
+
     pub(super) fn stop(&mut self) -> Result<()> {
         if self.recording_since.take().is_some() {
             self.input.pause()?;

@@ -19,12 +19,13 @@ const HOLD_LIMIT: Duration = Duration::from_secs(120);
 const RESPONSE_LIMIT: Duration = Duration::from_secs(30);
 const ANSWER_LIMIT: Duration = Duration::from_secs(120);
 // A 280-character excerpt with numbers can take more than 30 seconds to read.
-const ANNOUNCEMENT_LIMIT: Duration = Duration::from_secs(90);
+pub(super) const ANNOUNCEMENT_LIMIT: Duration = Duration::from_secs(90);
 // One mono 16 kHz block per tick. Bound startup buffering to five seconds.
 const INPUT_BLOCKS: usize = 500;
 
 pub(super) trait Audio: Sized {
     fn poll(&mut self) -> Result<Option<Input>>;
+    fn can_buffer_speech(&self) -> bool;
     fn play(&mut self, pcm: &[i16]) -> Result<()>;
     fn flush(&mut self);
     fn finished(&mut self);
@@ -50,6 +51,10 @@ enum End {
 pub(super) trait Provider {
     async fn send(&mut self, message: Outgoing) -> Result<()>;
     async fn next(&mut self) -> Result<Incoming>;
+}
+
+pub(super) trait Speech {
+    async fn stream(self, emit: impl AsyncFnMut(Vec<i16>) -> Result<()>) -> Result<()>;
 }
 
 pub(super) trait Router {
@@ -91,11 +96,11 @@ pub(super) enum Incoming {
     Idle,
 }
 
-pub(super) async fn listen<P: Provider, R: Router>(
+pub(super) async fn listen<P: Provider, R: Router, S: Speech>(
     mut audio: impl Audio,
     port: &Port,
     connect: impl AsyncFn() -> Result<(P, R)>,
-    read_aloud: impl AsyncFn(&str) -> Result<P>,
+    read_aloud: impl AsyncFn(&str) -> Result<S>,
 ) -> Result<()> {
     let mut timer = time::interval(POLL);
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -142,17 +147,21 @@ async fn press<P: Provider, R: Router>(
 }
 
 // An announcement has no microphone, router or path to submit a request.
-async fn announce<P: Provider>(
+async fn announce<S: Speech>(
     audio: &mut impl Audio,
     timer: &mut Interval,
-    connect: impl Future<Output = Result<P>>,
+    connect: impl Future<Output = Result<S>>,
     port: &Port,
 ) -> Result<End> {
     let (speaker, playback) = mpsc::channel(2);
     let speech = async {
-        let mut provider = timeout(CONNECT_LIMIT, connect).await??;
-        play(&mut provider, &speaker, None).await?;
-        finish(&mut provider).await
+        let provider = timeout(CONNECT_LIMIT, connect).await??;
+        provider
+            .stream(async |pcm| {
+                speaker.send(Playback::Samples(pcm, None)).await?;
+                Ok(())
+            })
+            .await
     };
     let exchange = async {
         if !matches!(timeout(ANNOUNCEMENT_LIMIT, speech).await, Ok(Ok(()))) {
@@ -174,6 +183,7 @@ async fn drive(
     port: &Port,
 ) -> Result<End> {
     let mut played = false;
+    let announcement = capture.is_none();
     let mut done = false;
     let limit = time::sleep(HOLD_LIMIT);
     tokio::pin!(exchange, limit);
@@ -206,7 +216,7 @@ async fn drive(
                 }
                 Some(Input::Press | Input::Release) | None => {}
             },
-            Some(output) = playback.recv() => match output {
+            Some(output) = playback.recv(), if !announcement || audio.can_buffer_speech() => match output {
                 Playback::Samples(pcm, turn) => {
                     audio.play(&pcm)?;
                     played = true;

@@ -124,6 +124,12 @@ impl Audio for Mac<'_> {
         self.devices.as_mut().ok_or("audio unavailable")?.play(pcm)
     }
 
+    fn can_buffer_speech(&self) -> bool {
+        self.devices
+            .as_ref()
+            .is_some_and(Devices::can_buffer_speech)
+    }
+
     fn flush(&mut self) {
         self.thinking = false;
         if let Some(devices) = &mut self.devices {

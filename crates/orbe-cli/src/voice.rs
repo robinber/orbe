@@ -290,7 +290,7 @@ async fn listen(port: &Port) -> Result<()> {
         audio,
         port,
         || gemini::connect(&client),
-        gemini::read_aloud,
+        async |text| gemini::read_aloud(&client, text).await,
     ))
     .await
 }

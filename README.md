@@ -61,7 +61,7 @@ Replies go to stdout. Status, diagnostics and permission prompts go to stderr. E
 
 ## Try voice on macOS
 
-**Voice shares data with Google.** Each press starts a separate Gemini Live exchange with `store: false`. Live receives the audio, brief status messages and short, unfiltered excerpts of Codex replies. These may contain sensitive text. The app also sends a verified excerpt to Live for automatic background announcements in a separate exchange with `store: false`, no microphone input and no tools. Orbe sends only the current final transcript and fixed routing rules to Gemini Decision 2. Both services can consume API quota. Orbe keeps no separate recording or transcript and sends no conversation history to either service. See [Google’s retention guidance](https://aistudio.google.com/docs/zdr).
+**Voice shares data with Google.** Gemini Live receives held-key audio, brief status messages and short, unfiltered excerpts of Codex replies. These may contain sensitive text. Gemini Decision 2 receives the current final transcript and fixed routing rules. For automatic announcements the app sends a verified excerpt to Gemini 3.8 Flash TTS, with no microphone input or tools. Live and TTS use `store: false`. All three services can consume API quota. Orbe keeps no separate recording or transcript and sends no conversation history to Google. See [Google’s retention guidance](https://aistudio.google.com/docs/zdr).
 
 Use a personal [Gemini API key](https://aistudio.google.com/apikey) with access to the Generative Language API. Store it once as a generic password in the macOS login Keychain, with service `orbe` and account `gemini`. The app and CLI read the same entry. For CLI setup, leave `-w` last so the command prompts for the value without putting it in your shell history.
 
@@ -85,7 +85,7 @@ The CLI shows the transcript and the full Codex reply. The app keeps both out of
 
 Orbe keeps one Gemini Live tool call open for up to two minutes while Codex works. Click in the capsule to review permissions. Press again to ask a general question or check progress. Codex continues the current turn and Orbe queues no work.
 
-- The app announces a verified background reply once, after you and Orbe finish speaking. The announcement starts with “Réponse de Codex.” Pressing the shortcut before playback defers the announcement. Pressing it during playback stops it. A replay, a new task or closing the app clears a waiting announcement.
+- The app announces a verified background reply once, after you and Orbe finish speaking. The announcement starts with “Réponse de Codex.” Pressing the shortcut before playback defers the announcement. Pressing it during playback stops it. Hearing the reply, starting a new task or closing the app clears a waiting announcement.
 - If an announcement fails, the app shows **Reply ready**. Ask for the last Codex answer to hear it. The CLI always requires an explicit replay for background replies.
 - To hear a reply again, reopen voice and ask for the last answer. Orbe checks that the latest turn matches the saved result. It sends up to 280 characters from the first nonempty line without content filtering. That line can contain several sentences. Use the CLI to read full replies.
 - Review folder permissions and assignments in the capsule. The CLI also offers controls for commands. Voice cannot approve, decline, steer, interrupt or abandon work.

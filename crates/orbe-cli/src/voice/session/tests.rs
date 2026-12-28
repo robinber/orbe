@@ -9,12 +9,19 @@ struct Device {
     idle_polls: usize,
     played: Vec<i16>,
     playback_started: bool,
+    queued: usize,
+    peak: usize,
 }
 
 impl Audio for Device {
     fn finished(&mut self) {}
 
+    fn can_buffer_speech(&self) -> bool {
+        self.queued < 3 * 24_000
+    }
+
     fn poll(&mut self) -> Result<Option<Input>> {
+        self.queued = self.queued.saturating_sub(240);
         if self.idle_polls > 0 {
             self.idle_polls -= 1;
             return Ok(None);
@@ -23,12 +30,15 @@ impl Audio for Device {
     }
 
     fn play(&mut self, pcm: &[i16]) -> Result<()> {
+        self.queued += pcm.len();
+        self.peak = self.peak.max(self.queued);
         self.playback_started = true;
         self.played.extend_from_slice(pcm);
         Ok(())
     }
 
     fn flush(&mut self) {
+        self.queued = 0;
         self.played.clear();
     }
 }
@@ -57,6 +67,22 @@ struct Script {
     stall: bool,
     duplicate: Option<Duplicate>,
     close: Close,
+    spoken: bool,
+}
+
+impl Speech for &mut Script {
+    async fn stream(mut self, mut emit: impl AsyncFnMut(Vec<i16>) -> Result<()>) -> Result<()> {
+        loop {
+            match self.next().await? {
+                Incoming::Samples(pcm) => emit(pcm).await?,
+                Incoming::Idle => {
+                    self.spoken = true;
+                    return Ok(());
+                }
+                _ => return Err("invalid speech stream".into()),
+            }
+        }
+    }
 }
 
 impl Provider for &mut Script {
@@ -181,10 +207,7 @@ async fn a_press_takes_priority_and_only_an_unheard_reply_waits_for_another_chan
         ));
         assert!(matches!(question.sent.last(), Some(Outgoing::Finish)));
         assert!(first.sent.is_empty());
-        assert_eq!(
-            matches!(second.sent.as_slice(), [Outgoing::Finish]),
-            deferred
-        );
+        assert_eq!(second.spoken, deferred);
     }
 }
 
@@ -246,6 +269,23 @@ async fn only_playback_of_the_matching_result_consumes_a_pending_announcement() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn fast_synthesis_cannot_overfill_the_fifteen_second_speaker_buffer() -> Result<()> {
+    let port = Port::default();
+    let mut timer = time::interval(POLL);
+    let mut audio = Device::default();
+    let mut script = Script::default();
+    for _ in 0..350 {
+        script.events.push_back(Incoming::Samples(vec![1; 2400]));
+    }
+    script.events.push_back(Incoming::Idle);
+    let end = announce(&mut audio, &mut timer, ready(Ok(&mut script)), &port).await?;
+    assert!(matches!(end, End::Finished));
+    assert_eq!(audio.played.len(), 35 * 24_000);
+    assert!(audio.peak < 15 * 24_000);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_long_announcement_finishes_and_a_stalled_connection_is_not_retried() -> Result<()> {
     let port = Port::default();
     port.capsule.set_voice(crate::capsule::Voice::Ready);
@@ -258,7 +298,7 @@ async fn a_long_announcement_finishes_and_a_stalled_connection_is_not_retried() 
     };
     let end = announce(&mut audio, &mut timer, ready(Ok(&mut script)), &port).await?;
     assert!(matches!(end, End::Finished));
-    assert!(matches!(script.sent.as_slice(), [Outgoing::Finish]));
+    assert!(script.spoken);
     assert_eq!(audio.played, [1]);
 
     let slow = pending::<Result<&mut Script>>();
