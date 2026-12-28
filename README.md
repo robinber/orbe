@@ -61,7 +61,7 @@ Replies go to stdout. Status, diagnostics and permission prompts go to stderr. E
 
 ## Try voice on macOS
 
-**Voice shares data with Google.** Each press starts a separate Gemini Live exchange with `store: false`. Live receives the audio, brief status messages and short, unfiltered excerpts of Codex replies. These may contain sensitive text. Orbe sends only the current final transcript and fixed routing rules to Gemini Decision 2. Both services can consume API quota. Orbe keeps no separate recording or transcript and sends no conversation history to either service. See [Google’s retention guidance](https://aistudio.google.com/docs/zdr).
+**Voice shares data with Google.** Each press starts a separate Gemini Live exchange with `store: false`. Live receives the audio, brief status messages and short, unfiltered excerpts of Codex replies. These may contain sensitive text. The app also sends a verified excerpt to Live for automatic background announcements in a separate exchange with `store: false`, no microphone input and no tools. Orbe sends only the current final transcript and fixed routing rules to Gemini Decision 2. Both services can consume API quota. Orbe keeps no separate recording or transcript and sends no conversation history to either service. See [Google’s retention guidance](https://aistudio.google.com/docs/zdr).
 
 Use a personal [Gemini API key](https://aistudio.google.com/apikey) with access to the Generative Language API. Store it once as a generic password in the macOS login Keychain, with service `orbe` and account `gemini`. The app and CLI read the same entry. For CLI setup, leave `-w` last so the command prompts for the value without putting it in your shell history.
 
@@ -83,9 +83,10 @@ Orbe starts Decision as soon as the transcript is final, while waiting for Live'
 
 The CLI shows the transcript and the full Codex reply. The app keeps both out of its standard streams. Use text only for projects whose replies must stay out of Gemini. On new threads, Orbe asks Codex to start replies with a short plain sentence when the requested format allows it.
 
-Orbe keeps one Gemini Live tool call open for up to two minutes while Codex works. For a folder permission, click in the capsule and keep the voice exchange open to hear the answer. For other decisions, Orbe asks you to review the request. If the exchange ends before the work finishes, ask for the last answer later.
+Orbe keeps one Gemini Live tool call open for up to two minutes while Codex works. Click in the capsule to review permissions. Press again to ask a general question or check progress. Codex continues the current turn and Orbe queues no work.
 
-- Press again to ask a general question or check progress while Codex works. Orbe keeps the current turn running and queues no work. When a matching Codex reply becomes available in the background, the app shows **Reply ready** after the current speech ends. It waits for you to ask for a replay.
+- The app announces a verified background reply once, after you and Orbe finish speaking. The announcement starts with “Réponse de Codex.” Pressing the shortcut before playback defers the announcement. Pressing it during playback stops it. A replay, a new task or closing the app clears a waiting announcement.
+- If an announcement fails, the app shows **Reply ready**. Ask for the last Codex answer to hear it. The CLI always requires an explicit replay for background replies.
 - To hear a reply again, reopen voice and ask for the last answer. Orbe checks that the latest turn matches the saved result. It sends up to 280 characters from the first nonempty line without content filtering. That line can contain several sentences. Use the CLI to read full replies.
 - Review folder permissions and assignments in the capsule. The CLI also offers controls for commands. Voice cannot approve, decline, steer, interrupt or abandon work.
 
@@ -119,7 +120,7 @@ Ask “Fix the calculation in Atlas and run its tests.” Orbe asks Codex to che
 
 Before granting write access, read the full path and reason in the capsule. The grant covers the folder and its contents, including changes made by tests during that turn. It adds no network access. The app declines requests to bypass the sandbox with a command or a separate file approval. A later turn needs fresh consent.
 
-Keep the voice exchange open to hear the final answer after your click. If you interrupt playback or the answer takes more than two minutes, ask for the last answer when the work finishes.
+The app reads the answer when the turn finishes, even if you ask a general question after your click. If you interrupt playback, ask for the last answer to hear it again.
 
 ## Delegate a review to Orca
 

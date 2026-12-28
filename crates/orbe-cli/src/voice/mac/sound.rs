@@ -145,7 +145,9 @@ impl Devices {
     }
 
     pub(super) fn speaking(&self) -> bool {
-        self.last_play.is_some() && self.queued() > self.discard.load(Ordering::Acquire)
+        // A temporarily empty ring can still have a resampler tail. check()
+        // clears last_play only after the output stream drains and pauses.
+        self.last_play.is_some()
     }
 
     pub(super) fn stop(&mut self) -> Result<()> {

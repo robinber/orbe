@@ -69,9 +69,11 @@ impl Port {
         self.capsule.turn_failed();
     }
 
-    fn reply_ready(&self) {
+    fn reply_ready(&self, announcement: Option<(TurnId, String)>) {
         #[cfg(target_os = "macos")]
-        self.capsule.reply_ready();
+        self.capsule.reply_ready(announcement);
+        #[cfg(not(target_os = "macos"))]
+        drop(announcement);
     }
 
     #[cfg(target_os = "macos")]
@@ -104,17 +106,20 @@ fn busy(client: &Client, local: &Local) -> Option<&'static str> {
     }
 }
 
-// One result per press. Hold the reply until the matching turn finishes
-// or needs a decision. Commands, approval handles and IDs never reach voice.
+// A later press can drop the reply channel without ending this turn.
+// Only work accepted in this session can trigger an announcement.
 #[derive(Default)]
-pub(super) struct Delivery(Option<(TurnId, oneshot::Sender<String>)>);
+pub(super) struct Delivery {
+    turn: Option<TurnId>,
+    reply: Option<oneshot::Sender<String>>,
+}
 
 impl Delivery {
     // Supersede even an answer already queued for playback.
     pub(super) fn typed(&mut self, port: &Port, line: &str) {
         if !matches!(line.trim(), "" | "/status" | "/history") {
             port.superseded.set(true);
-            self.0 = None;
+            *self = Self::default();
         }
     }
 
@@ -124,7 +129,7 @@ impl Delivery {
         client: &mut Client,
         local: &mut Local,
     ) -> Result<()> {
-        self.0 = None;
+        self.reply = None;
         let Request {
             intent,
             transcript,
@@ -145,7 +150,8 @@ impl Delivery {
             Intent::Ask => match controls::message(client, local, text).await? {
                 Sent::Started(id) => {
                     writeln!(io::stderr(), "Voice submitted {text:?}")?;
-                    self.0 = Some((id, reply));
+                    self.turn = Some(id);
+                    self.reply = Some(reply);
                     return Ok(());
                 }
                 Sent::Refused => {
@@ -169,7 +175,8 @@ impl Delivery {
             .current_approval()
             .is_some_and(|request| request.project_write().is_none())
             && let Some(id) = client.conversation().active_turn()
-            && let Some((_, reply)) = self.0.take_if(|(pending, _)| pending == id)
+            && self.turn.as_ref() == Some(id)
+            && let Some(reply) = self.reply.take()
         {
             let _ = reply.send(APPROVAL.into());
         }
@@ -183,8 +190,13 @@ impl Delivery {
         status: Status,
         notify: Option<&Port>,
     ) -> Result<()> {
-        let pending = self.0.take_if(|(pending, _)| pending == id);
-        if notify.is_none() && pending.as_ref().is_none_or(|(_, reply)| reply.is_closed()) {
+        let started_here = self.turn.take_if(|pending| pending == id).is_some();
+        let pending = if started_here {
+            self.reply.take()
+        } else {
+            None
+        };
+        if notify.is_none() && pending.as_ref().is_none_or(oneshot::Sender::is_closed) {
             return Ok(());
         }
         let answer = if status == Status::Completed {
@@ -192,14 +204,15 @@ impl Delivery {
         } else {
             answer::Answer::notice("Codex did not complete the request.")
         };
-        if let Some((_, reply)) = pending
-            && !reply.is_closed()
-        {
-            let _ = reply.send(answer.message);
-        } else if answer.replayable
+        // The socket can be interrupted between the function result and
+        // the first audio sample. Keep the excerpt until playback starts.
+        if answer.replayable
             && let Some(port) = notify
         {
-            port.reply_ready();
+            port.reply_ready(started_here.then(|| (id.clone(), answer.message.clone())));
+        }
+        if let Some(reply) = pending {
+            let _ = reply.send(answer.message);
         }
         Ok(())
     }
@@ -273,7 +286,13 @@ async fn listen(port: &Port) -> Result<()> {
         "Hold {shortcut:?} to speak. Use /voice off to stop."
     )?;
     let client = gemini::client()?;
-    session::listen(audio, port, || gemini::connect(&client)).await
+    Box::pin(session::listen(
+        audio,
+        port,
+        || gemini::connect(&client),
+        gemini::read_aloud,
+    ))
+    .await
 }
 
 #[cfg(not(target_os = "macos"))]

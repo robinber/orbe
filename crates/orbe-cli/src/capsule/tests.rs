@@ -81,13 +81,15 @@ impl Finder {
 }
 
 #[tokio::test]
-async fn background_work_leaves_voice_free_until_explicit_replay() -> Result<()> {
-    for (history, notice, expected) in [
-        ("first", "Reply ready", "Tests passed."),
+async fn background_work_announces_only_a_verified_reply_unless_replayed_first() -> Result<()> {
+    for (history, notice, expected, replay_first) in [
+        ("first", "Reply ready", "Tests passed.", false),
+        ("first", "Reply ready", "Tests passed.", true),
         (
             "unrelated",
             "Ready",
             "No matching recent answer is available.",
+            false,
         ),
     ] {
         let finder = Finder::new()?;
@@ -120,14 +122,24 @@ async fn background_work_leaves_voice_free_until_explicit_replay() -> Result<()>
                     tokio::task::yield_now().await;
                 }
                 assert_eq!(state.label(), "Speaking");
+                assert!(state.take_announcement().is_none());
                 state.set_voice(Voice::Ready);
                 assert_eq!(state.label(), notice);
+                if !replay_first {
+                    let announcement = state.take_announcement().map(|(_, text)| text);
+                    assert_eq!(announcement.as_deref(), (history == "first").then_some(expected));
+                    assert!(state.take_announcement().is_none());
+                }
                 state.set_voice(Voice::Listening);
                 let replay = crate::voice::tests::replay(port);
                 server.answer(history, "Tests passed.").await?;
                 assert_eq!(replay.await?, expected);
+                if replay_first {
+                    state.heard(&state.matching_reply(expected).unwrap());
+                }
                 state.set_voice(Voice::Ready);
                 assert_eq!(state.label(), "Ready");
+                assert!(state.take_announcement().is_none());
                 clicks.send("/detach".into()).await?;
                 clicks.closed().await;
                 Ok(())
@@ -135,6 +147,55 @@ async fn background_work_leaves_voice_free_until_explicit_replay() -> Result<()>
             .await?;
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn a_turn_joined_after_restart_stays_silent_and_can_be_replayed() -> Result<()> {
+    let finder = Finder::new()?;
+    let store = SqliteStore::open(&finder.directory).await?;
+    let main = Conversation::new(ThreadId::new("session")?, finder.cwd.clone());
+    let (session, request) = store.record_intent(&main).await?;
+    store
+        .acknowledge(&session, &request, &TurnId::new("second")?)
+        .await?;
+    finder
+        .run(async |port, clicks, mut enabled| {
+            let mut server =
+                Server::connect(&finder.listener, &finder.cwd, true, "on-request").await?;
+            server
+                .reply(
+                    "thread/turns/list",
+                    json!({
+                        "data":[{"id":"second","status":"inProgress","itemsView":"full","items":[]}],
+                        "nextCursor":null
+                    }),
+                )
+                .await?;
+            enabled.changed().await?;
+            port.capsule.set_voice(Voice::Ready);
+            assert!(port.capsule.working.get());
+            server
+                .send(json!({"method":"item/completed","params":{
+                    "threadId":"session","turnId":"second",
+                    "item":{"id":"a","type":"agentMessage","text":"Done."}}}))
+                .await?;
+            server
+                .send(json!({"method":"turn/completed",
+                    "params":{"threadId":"session","turn":{"id":"second","status":"completed"}}}))
+                .await?;
+            server.answer("second", "Done.").await?;
+            while port.capsule.working.get() {
+                tokio::task::yield_now().await;
+            }
+            assert!(port.capsule.take_announcement().is_none());
+            let replay = crate::voice::tests::replay(port);
+            server.answer("second", "Done.").await?;
+            assert_eq!(replay.await?, "Done.");
+            clicks.send("/detach".into()).await?;
+            clicks.closed().await;
+            Ok(())
+        })
+        .await
 }
 
 #[tokio::test]
@@ -164,6 +225,7 @@ async fn finder_stays_open_after_a_failed_or_refused_request() -> Result<()> {
                 .await?;
             assert!(failed.await?.contains("did not complete"));
             assert_eq!(port.capsule.label(), "Turn failed");
+            assert!(port.capsule.take_announcement().is_none());
 
             let answer = crate::voice::tests::ask(port, "Try again");
             start_direct(&mut server, "second", false).await?;
@@ -180,6 +242,10 @@ async fn finder_stays_open_after_a_failed_or_refused_request() -> Result<()> {
                 .await?;
             server.answer("second", "Done").await?;
             assert_eq!(answer.await?, "Done");
+            let turn = port.capsule.matching_reply("Done").unwrap();
+            assert_eq!(turn.as_str(), "second");
+            port.capsule.heard(&turn);
+            assert!(port.capsule.take_announcement().is_none());
             clicks.send("/detach".into()).await?;
             clicks.closed().await;
             Ok(())

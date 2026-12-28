@@ -1,10 +1,12 @@
 use super::*;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::future::{pending, ready};
 
 #[derive(Default)]
 struct Device {
     events: VecDeque<Input>,
+    idle_polls: usize,
     played: Vec<i16>,
     playback_started: bool,
 }
@@ -13,6 +15,10 @@ impl Audio for Device {
     fn finished(&mut self) {}
 
     fn poll(&mut self) -> Result<Option<Input>> {
+        if self.idle_polls > 0 {
+            self.idle_polls -= 1;
+            return Ok(None);
+        }
         Ok(self.events.pop_front())
     }
 
@@ -45,6 +51,7 @@ enum Close {
 struct Script {
     events: VecDeque<Incoming>,
     call_at: Option<time::Instant>,
+    idle_at: Option<time::Instant>,
     reply: Vec<Incoming>,
     sent: Vec<Outgoing>,
     stall: bool,
@@ -68,6 +75,11 @@ impl Provider for &mut Script {
     }
 
     async fn next(&mut self) -> Result<Incoming> {
+        if matches!(self.events.front(), Some(Incoming::Idle))
+            && let Some(at) = self.idle_at
+        {
+            time::sleep_until(at).await;
+        }
         if matches!(self.events.front(), Some(Incoming::Call { .. }))
             && let Some(at) = self.call_at
         {
@@ -122,6 +134,142 @@ fn microphone() -> Device {
         .into(),
         ..Device::default()
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_press_takes_priority_and_only_an_unheard_reply_waits_for_another_chance() {
+    for (event, deferred) in [
+        (None, true),
+        (Some(Incoming::Samples(vec![7])), false),
+        (Some(call()), false),
+    ] {
+        let port = Port::default();
+        let mut unused = port.ready();
+        port.capsule.set_voice(crate::capsule::Voice::Ready);
+        port.reply_ready(Some((TurnId::new("one").unwrap(), "Tests passed.".into())));
+        let mut first = Script {
+            events: event.into_iter().collect(),
+            ..Script::default()
+        };
+        let mut second = Script {
+            events: [Incoming::Samples(vec![8]), Incoming::Idle].into(),
+            ..Script::default()
+        };
+        let mut question = Script {
+            events: [call(), transcript()].into(),
+            reply: vec![Incoming::Idle],
+            ..Script::default()
+        };
+        let mut audio = microphone();
+        audio.idle_polls = 1;
+        audio.events.push_front(Input::Press);
+        let speech = RefCell::new(VecDeque::from([&mut first, &mut second]));
+        let next = Cell::new(Some(&mut question));
+        let listen = listen(
+            audio,
+            &port,
+            || ready(Ok((next.take().unwrap(), Route::Live))),
+            |text: &str| {
+                assert_eq!(text, "Tests passed.");
+                ready(Ok(speech.borrow_mut().pop_front().unwrap()))
+            },
+        );
+        assert!(timeout(Duration::from_millis(150), listen).await.is_err());
+        assert!(matches!(
+            unused.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(question.sent.last(), Some(Outgoing::Finish)));
+        assert!(first.sent.is_empty());
+        assert_eq!(
+            matches!(second.sent.as_slice(), [Outgoing::Finish]),
+            deferred
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_playback_of_the_matching_result_consumes_a_pending_announcement() -> Result<()> {
+    for (route, result, played, pending) in [
+        (Route::Work, "Done.", false, true),
+        (Route::Work, "Done.", true, false),
+        (Route::Replay, "Done.", false, true),
+        (Route::Replay, "Done.", true, false),
+        (Route::Replay, "No matching answer.", true, true),
+        (Route::Status, "Done.", true, true),
+    ] {
+        let port = Port::default();
+        port.capsule.set_voice(crate::capsule::Voice::Ready);
+        let request = port.ready();
+        let id = TurnId::new("one")?;
+        if route != Route::Work {
+            port.reply_ready(Some((id.clone(), "Done.".into())));
+        }
+        let mut script = Script {
+            // Speech before the function result cannot acknowledge the answer.
+            events: [call(), transcript(), Incoming::Samples(vec![1])].into(),
+            reply: if played {
+                vec![Incoming::Samples(vec![2])]
+            } else {
+                Vec::new()
+            },
+            ..Script::default()
+        };
+        let terminal = async {
+            let request = request.await?;
+            if route == Route::Work {
+                port.reply_ready(Some((id.clone(), "Done.".into())));
+            }
+            request.reply.send(result.into())?;
+            Result::Ok(())
+        };
+        let mut timer = time::interval(POLL);
+        let mut audio = microphone();
+        audio.events.push_back(Input::Press);
+        let (restart, ()) = tokio::try_join!(
+            press(
+                &mut audio,
+                &mut timer,
+                ready(Ok((&mut script, route))),
+                &port
+            ),
+            terminal
+        )?;
+        assert!(restart && audio.playback_started);
+        assert!(matches!(script.sent.last(), Some(Outgoing::Reply { .. })));
+        assert_eq!(
+            port.capsule.take_announcement(),
+            pending.then_some((id, "Done.".into()))
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_long_announcement_finishes_and_a_stalled_connection_is_not_retried() -> Result<()> {
+    let port = Port::default();
+    port.capsule.set_voice(crate::capsule::Voice::Ready);
+    let mut audio = Device::default();
+    let mut timer = time::interval(POLL);
+    let mut script = Script {
+        events: [Incoming::Samples(vec![1]), Incoming::Idle].into(),
+        idle_at: Some(time::Instant::now() + RESPONSE_LIMIT + Duration::from_secs(1)),
+        ..Script::default()
+    };
+    let end = announce(&mut audio, &mut timer, ready(Ok(&mut script)), &port).await?;
+    assert!(matches!(end, End::Finished));
+    assert!(matches!(script.sent.as_slice(), [Outgoing::Finish]));
+    assert_eq!(audio.played, [1]);
+
+    let slow = pending::<Result<&mut Script>>();
+    let end = timeout(
+        CONNECT_LIMIT + POLL,
+        announce(&mut audio, &mut timer, slow, &port),
+    )
+    .await??;
+    assert!(matches!(end, End::Finished));
+    assert!(port.capsule.take_announcement().is_none());
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]
@@ -442,7 +590,7 @@ async fn a_long_turn_yields_one_timeout_result_and_discards_late_speech() -> Res
         Outgoing::Start, Outgoing::Samples(_), Outgoing::Samples(_),
         Outgoing::End, Outgoing::Reply {id, response:Response::Work(result)}, Outgoing::Finish
     ] if id == "c" && result == "The two-minute voice wait expired. No final answer yet. \
-        No automatic follow-up. You can ask for progress."));
+        You can ask for progress."));
     assert_eq!(audio.played, [7]);
     Ok(())
 }
