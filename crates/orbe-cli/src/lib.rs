@@ -347,6 +347,24 @@ async fn foreground(
     Ok(())
 }
 
+async fn shutdown_signal() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        let mut hup = signal(SignalKind::hangup())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = term.recv() => Ok(()),
+            _ = hup.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await
+    }
+}
+
 async fn run_session(
     options: &Options,
     cwd: &Path,
@@ -379,7 +397,7 @@ async fn run_session(
         result = session => result,
         result = voice::run(enabled, &port) => result,
         result = ui => result,
-        signal = tokio::signal::ctrl_c() => Ok(signal?),
+        signal = shutdown_signal() => Ok(signal?),
     }
 }
 

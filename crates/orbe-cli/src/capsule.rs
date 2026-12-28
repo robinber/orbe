@@ -557,7 +557,16 @@ pub(super) async fn run(
             if action == "/detach" {
                 return Ok(());
             }
-            actions.send(action).await?;
+            let retry = action == "/voice on";
+            match actions.try_send(action) {
+                Ok(()) => {
+                    if retry {
+                        panel.reset_for_retry();
+                    }
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return Ok(()),
+            }
         }
     }
 }

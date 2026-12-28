@@ -90,15 +90,34 @@ pub(super) fn https(link: &str) -> Option<Url> {
     .then_some(url)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HttpsUrl(String);
+
+impl HttpsUrl {
+    #[cfg(test)]
+    pub(crate) fn parse(link: &str) -> Option<Self> {
+        https(link).map(Self::from_url)
+    }
+
+    pub(crate) fn from_url(url: Url) -> Self {
+        debug_assert_eq!(url.scheme(), "https");
+        Self(url.into())
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 pub(crate) struct Citation {
     pub(crate) title: String,
-    pub(crate) url: String,
+    pub(crate) url: HttpsUrl,
 }
 
 pub(crate) struct Page {
     pub(crate) answer: String,
     pub(crate) sources: Vec<Citation>,
-    pub(crate) suggestions: Vec<String>,
+    pub(crate) suggestions: Vec<Citation>,
 }
 
 pub(crate) enum Display {
@@ -122,13 +141,13 @@ pub(super) fn codex_source(
 ) -> Option<Citation> {
     client.web_results(turn)?.iter().find_map(|link| {
         let url = https(link)?;
-        let host = url.domain()?;
+        let host = url.domain()?.to_owned();
         let cited = reply
             .split([' ', '\n', '\r', '\t', '(', ')', '<', '>'])
             .any(|token| token == link);
-        (cited && requirement.accepts(host)).then(|| Citation {
-            title: host.into(),
-            url: link.clone(),
+        (cited && requirement.accepts(&host)).then(|| Citation {
+            title: host,
+            url: HttpsUrl::from_url(url),
         })
     })
 }

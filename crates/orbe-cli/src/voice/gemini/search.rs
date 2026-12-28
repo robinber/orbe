@@ -8,7 +8,9 @@ use reqwest::{
 };
 use serde_json::{Value, json};
 
-use super::super::search::{Citation, Failure, Page, Question, Requirement, Search, domain, https};
+use super::super::search::{
+    Citation, Failure, HttpsUrl, Page, Question, Requirement, Search, domain, https,
+};
 
 const ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1beta/interactions";
 const MAX_REPLY: usize = 512 * 1024;
@@ -64,51 +66,108 @@ async fn read(mut response: Response, required: &Requirement) -> Result<Page, Fa
     evidence(&data, required).ok_or(Failure::Inconclusive)
 }
 
-// Accept the provider's static chip markup unchanged. Reject new active
-// elements or navigation targets, even in a browser that ignores the CSP.
-fn suggestions_safe(html: &str) -> bool {
-    let mut link = false;
-    for fragment in html.split('<').skip(1) {
-        let Some((tag, _)) = fragment.split_once('>') else {
-            return false;
-        };
-        let tag = tag.trim_end_matches('/').trim();
-        let (name, mut attributes) = tag.split_once(char::is_whitespace).unwrap_or((tag, ""));
-        if !matches!(
-            name.trim_start_matches('/'),
-            "style" | "div" | "svg" | "path" | "circle" | "a"
-        ) {
-            return false;
+fn decode_entities(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&amp;", "&")
+}
+
+fn css_safe(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    !lower.contains("@import")
+        && !lower.contains("url(")
+        && !lower.contains("expression(")
+        && !lower.contains("behavior:")
+        && !lower.contains("-moz-binding")
+}
+
+// Validate the provider's static chip markup and extract only verified Google
+// suggestion links. Never forward provider HTML or <style> rules to sources.html.
+fn parse_suggestions(html: &str) -> Option<Vec<Citation>> {
+    let mut parts = html.split('<');
+    if !parts.next().unwrap_or_default().trim().is_empty() {
+        return None;
+    }
+    let mut in_style = false;
+    let mut open_link: Option<(HttpsUrl, String)> = None;
+    let mut links = Vec::new();
+    for fragment in parts {
+        let (raw_tag, text_after) = fragment.split_once('>')?;
+        if raw_tag.contains('<') || text_after.contains('>') {
+            return None;
         }
-        let mut href = false;
+        let trimmed = raw_tag.trim();
+        let closing = trimmed.starts_with('/');
+        let self_closing = !closing && trimmed.ends_with('/');
+        let inner = trimmed.trim_start_matches('/').trim_end_matches('/').trim();
+        let (name, mut attributes) = inner.split_once(char::is_whitespace).unwrap_or((inner, ""));
+        if !matches!(name, "style" | "div" | "svg" | "path" | "circle" | "a") {
+            return None;
+        }
+        if closing && !attributes.trim().is_empty() {
+            return None;
+        }
+        if in_style {
+            if !closing || name != "style" {
+                return None;
+            }
+            in_style = false;
+            continue;
+        }
+        if !closing && name == "style" {
+            if !attributes.trim().is_empty() {
+                return None;
+            }
+            if !self_closing {
+                if !css_safe(text_after) {
+                    return None;
+                }
+                in_style = true;
+            }
+            continue;
+        }
+        if closing {
+            if name == "a" {
+                let (url, label) = open_link.take()?;
+                let label = decode_entities(label.trim());
+                if label.is_empty() || label.len() > 256 || label.chars().any(char::is_control) {
+                    return None;
+                }
+                links.push(Citation { title: label, url });
+            }
+            continue;
+        }
+        let mut href = None;
         while !attributes.trim().is_empty() {
-            let Some((key, value)) = attributes.trim_start().split_once("=\"") else {
-                return false;
-            };
-            let Some((value, tail)) = value.split_once('"') else {
-                return false;
-            };
+            let (key, value) = attributes.trim_start().split_once("=\"")?;
+            let (value, tail) = value.split_once('"')?;
             attributes = tail;
             match key {
-                "href"
-                    if name == "a"
-                        && !href
-                        && https(value)
-                            .is_some_and(|url| url.domain() == Some("www.google.com")) =>
-                {
-                    href = true;
-                    link = true;
+                "href" if name == "a" && href.is_none() => {
+                    let decoded = decode_entities(value);
+                    let url =
+                        https(&decoded).filter(|url| url.domain() == Some("www.google.com"))?;
+                    href = Some(HttpsUrl::from_url(url));
                 }
                 "class" | "clip-rule" | "cx" | "cy" | "d" | "fill" | "fill-rule" | "height"
                 | "r" | "viewBox" | "width" | "xmlns" => {}
-                _ => return false,
+                _ => return None,
             }
         }
-        if name == "a" && !href {
-            return false;
+        if name == "a" {
+            let url = href?;
+            if self_closing || open_link.is_some() {
+                return None;
+            }
+            open_link = Some((url, text_after.to_owned()));
+        } else if let Some((_, label)) = &mut open_link {
+            label.push_str(text_after);
         }
     }
-    link
+    (!in_style && open_link.is_none() && !links.is_empty()).then_some(links)
 }
 
 fn evidence(data: &Value, required: &Requirement) -> Option<Page> {
@@ -141,10 +200,7 @@ fn evidence(data: &Value, required: &Requirement) -> Option<Page> {
                 }
                 for result in step["result"].as_array()? {
                     let html = result["search_suggestions"].as_str()?;
-                    if !suggestions_safe(html) {
-                        return None;
-                    }
-                    suggestions.push(html.to_owned());
+                    suggestions.extend(parse_suggestions(html)?);
                 }
             }
             "model_output" if output.is_none() && !suggestions.is_empty() && calls.is_empty() => {
@@ -204,7 +260,7 @@ fn evidence(data: &Value, required: &Requirement) -> Option<Page> {
         }
         sources.push(Citation {
             title: title.into(),
-            url: link.into(),
+            url: HttpsUrl::from_url(url),
         });
     }
     sources.swap(0, supporting?);
@@ -270,8 +326,13 @@ mod tests {
         let data = response();
         let page = evidence(&data, &required).unwrap();
         assert_eq!(page.answer, TEXT);
-        assert_eq!(page.sources[0].url, LINK);
-        assert_eq!(page.suggestions, [CHIP]);
+        assert_eq!(page.sources[0].url.as_str(), LINK);
+        assert_eq!(page.suggestions.len(), 1);
+        assert_eq!(page.suggestions[0].title, "star");
+        assert_eq!(
+            page.suggestions[0].url.as_str(),
+            "https://www.google.com/search?q=star"
+        );
         assert!(evidence(&data, &Requirement::new(true, None)).is_none());
         assert!(evidence(&data, &Requirement::new(false, Some("wrong.org"))).is_some());
         for path in [
@@ -331,21 +392,33 @@ mod tests {
 
     #[test]
     fn only_static_google_suggestions_are_accepted() {
-        assert!(suggestions_safe(CHIP));
+        let parsed = parse_suggestions(CHIP).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].title, "star");
+        assert_eq!(
+            parsed[0].url.as_str(),
+            "https://www.google.com/search?q=star"
+        );
         for other in [
             "<script>run()</script>",
             "<meta http-equiv=\"refresh\">",
             "<img src=\"https://example.org\">",
             "<div onload=\"run()\">",
+            "<style>body{background:url(https://evil.example)}</style>",
+            "<style>@import 'https://evil.example/a.css';</style>",
+            "<style>body{display:none}",
         ] {
-            assert!(!suggestions_safe(&format!("{CHIP}{other}")));
+            assert!(
+                parse_suggestions(&format!("{CHIP}{other}")).is_none(),
+                "{other}"
+            );
         }
         for host in [
             "www.google.com.example.org",
             "other.net",
             "user@www.google.com",
         ] {
-            assert!(!suggestions_safe(&CHIP.replace("www.google.com", host)));
+            assert!(parse_suggestions(&CHIP.replace("www.google.com", host)).is_none());
         }
     }
 

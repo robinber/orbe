@@ -13,7 +13,7 @@ use objc2::{MainThreadMarker, rc::autoreleasepool};
 use objc2_app_kit::NSAlert;
 use objc2_foundation::{NSString, ns_string};
 use rustix::fs::{Mode, OFlags, fstat, mkdirat, open, openat};
-use rustix::process::{Pid, Signal, geteuid, kill_process};
+use rustix::process::{Pid, Signal, geteuid, kill_process, kill_process_group};
 use tokio::process::Child;
 use tokio::time::{sleep, timeout};
 
@@ -27,9 +27,11 @@ pub(super) fn run() -> Result<()> {
     let result = launch(mtm);
     if let Err(error) = &result {
         autoreleasepool(|_| {
+            let _ = capsule::application(mtm);
             let alert = NSAlert::new(mtm);
             alert.setMessageText(ns_string!("Orbe could not continue"));
             alert.setInformativeText(&NSString::from_str(&error.to_string()));
+            alert.window().orderFrontRegardless();
             alert.runModal();
         });
     }
@@ -78,6 +80,7 @@ fn launch(mtm: MainThreadMarker) -> Result<()> {
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
+                .process_group(0)
                 .kill_on_drop(true)
                 .spawn()
                 .map_err(|error| {
@@ -138,10 +141,12 @@ async fn stop(server: &mut Child) -> Result<()> {
             }
         }
         Err(error) => {
+            let _ = kill_process_group(pid, Signal::KILL);
             server.kill().await?;
             return Err(error.into());
         }
     }
+    let _ = kill_process_group(pid, Signal::KILL);
     Ok(server.kill().await?)
 }
 
@@ -245,6 +250,7 @@ mod tests {
         let mut child = tokio::process::Command::new("/bin/sh")
             .args(["-c", "trap '' INT; printf x; exec /bin/sleep 120"])
             .stdout(Stdio::piped())
+            .process_group(0)
             .kill_on_drop(true)
             .spawn()?;
         assert_eq!(child.stdout.take().unwrap().read_u8().await?, b'x');

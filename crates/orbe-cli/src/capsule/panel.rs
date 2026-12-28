@@ -105,12 +105,12 @@ pub(super) struct Panel {
     project: String,
     welcome: Option<String>,
     content: Option<Content>,
+    sources: Option<(Rc<Display>, tempfile::TempDir)>,
 }
 
 struct Content {
     review: Option<Rc<Review>>,
     web: Option<Rc<Display>>,
-    directory: Option<tempfile::TempDir>,
     summary: Rc<str>,
     error: Option<String>,
     title: Retained<NSTextField>,
@@ -120,6 +120,64 @@ struct Content {
     details: Option<Details>,
     shown: f64,
     label: &'static str,
+}
+
+fn same_display(left: Option<&Rc<Display>>, right: Option<&Rc<Display>>) -> bool {
+    match (left, right) {
+        (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn should_rebuild(
+    state: &State,
+    old_review: Option<&Rc<Review>>,
+    old_error: Option<&str>,
+    old_summary: &str,
+    old_web: Option<&Rc<Display>>,
+    web: Option<&Rc<Display>>,
+) -> bool {
+    if state.needs_refresh(old_review, old_error) {
+        return true;
+    }
+    // Never tear down an active approval card for unrelated summary/web updates,
+    // which would re-enable clicked buttons and reset scroll position.
+    if old_review.is_some() {
+        return false;
+    }
+    old_summary != state.summary.borrow().as_ref() || !same_display(old_web, web)
+}
+
+fn clamped_size(desired: (f64, f64), visible: NSSize) -> (f64, f64) {
+    let max_w = (visible.width - 24.0)
+        .max(228.0)
+        .min(visible.width.max(1.0));
+    let max_h = (visible.height - 32.0)
+        .max(56.0)
+        .min(visible.height.max(1.0));
+    (desired.0.min(max_w), desired.1.min(max_h))
+}
+
+fn subtitle_text(
+    project: &str,
+    label: &str,
+    has_review: bool,
+    web_label: Option<&str>,
+    summary: &str,
+) -> String {
+    let base = if has_review {
+        format!("{label} · {project}")
+    } else if let Some(web) = web_label {
+        format!("{project} · {web}")
+    } else {
+        project.to_owned()
+    };
+    if summary.is_empty() {
+        base
+    } else {
+        format!("{base} · {summary}")
+    }
 }
 
 impl Panel {
@@ -173,7 +231,13 @@ impl Panel {
             project: project.unwrap_or("Orbe").escape_debug().take(18).collect(),
             welcome,
             content: None,
+            sources: None,
         })
+    }
+
+    pub(super) fn reset_for_retry(&mut self) {
+        // A retry can fail with the very same message before the next tick.
+        self.content = None;
     }
 
     pub(super) fn pump(&mut self, state: &State) -> Result<Option<String>> {
@@ -185,14 +249,22 @@ impl Panel {
         }
         let web = state.displayed_web();
         self.placement.check_screen(&self.window);
+        if !self
+            .sources
+            .as_ref()
+            .is_some_and(|(active, _)| same_display(Some(active), web.as_ref()))
+        {
+            self.sources = None;
+        }
         if self.content.as_ref().is_none_or(|old| {
-            state.needs_refresh(old.review.as_ref(), old.error.as_deref())
-                || old.summary != *state.summary.borrow()
-                || match (&old.web, &web) {
-                    (Some(previous), Some(current)) => !Rc::ptr_eq(previous, current),
-                    (None, None) => false,
-                    _ => true,
-                }
+            should_rebuild(
+                state,
+                old.review.as_ref(),
+                old.error.as_deref(),
+                &old.summary,
+                old.web.as_ref(),
+                web.as_ref(),
+            )
         }) {
             self.content = Some(Content::show(
                 &self.window,
@@ -204,10 +276,10 @@ impl Panel {
                 state.summary.borrow().clone(),
             )?);
         }
-        let content = self.content.as_mut().ok_or("capsule unavailable")?;
-        content.update(state, &self.status, &self.project);
         // A bounded batch leaves time for audio, terminal and network events.
         let past = NSDate::distantPast();
+        let content = self.content.as_mut().ok_or("capsule unavailable")?;
+        content.update(state, &self.status, &self.project);
         for _ in 0..32 {
             let Some(event) = self.app.nextEventMatchingMask_untilDate_inMode_dequeue(
                 NSEventMask(u64::MAX),
@@ -232,23 +304,29 @@ impl Panel {
         if let Some(web) = &content.web {
             match click.as_deref() {
                 Some("sources") => {
-                    if web.open(&mut content.directory).is_err() {
-                        content
-                            .subtitle
-                            .setStringValue(ns_string!("Could not open web sources"));
+                    let mut directory = self
+                        .sources
+                        .take()
+                        .filter(|(active, _)| Rc::ptr_eq(active, web))
+                        .map(|(_, dir)| dir);
+                    let opened = web.open(&mut directory);
+                    if let Some(dir) = directory {
+                        self.sources = Some((Rc::clone(web), dir));
+                    }
+                    if opened.is_err() {
+                        let text = ns_string!("Could not open web sources");
+                        content.subtitle.setStringValue(text);
+                        content.subtitle.setToolTip(Some(text));
                     }
                     return Ok(None);
                 }
                 Some("dismiss") => {
                     state.dismiss_web(web);
+                    self.sources = None;
                     return Ok(None);
                 }
                 _ => {}
             }
-        }
-        // A retry can fail with the very same message before the next tick.
-        if click.as_deref() == Some("/voice on") {
-            self.content = None;
         }
         Ok(click)
     }
@@ -274,11 +352,8 @@ impl Content {
     ) -> Result<Self> {
         let mtm = window.mtm();
         let visible = placement.visible;
-        let (w, h) = if review.is_some() {
-            (
-                520.0_f64.min(visible.size.width - 24.0),
-                300.0_f64.min(visible.size.height - 32.0),
-            )
+        let desired = if review.is_some() {
+            (520.0, 300.0)
         } else if error.is_some() {
             (440.0, 190.0)
         } else if let Some(web) = web.as_deref() {
@@ -301,6 +376,7 @@ impl Content {
         } else {
             (228.0, 56.0)
         };
+        let (w, h) = clamped_size(desired, visible.size);
         let frame = rect(0.0, 0.0, w, h);
         let view = NSView::initWithFrame(NSView::alloc(mtm), frame);
         let background = NSColor::colorWithSRGBRed_green_blue_alpha(0.07, 0.07, 0.085, 0.97);
@@ -311,15 +387,22 @@ impl Content {
             &background,
         );
         let mut content = Self {
-            title: label(&view, rect(86.0, h - 28.0, w - 130.0, 18.0), true),
-            subtitle: label(&view, rect(86.0, h - 44.0, w - 130.0, 16.0), false),
+            title: label(
+                &view,
+                rect(86.0, h - 28.0, (w - 130.0).max(1.0), 18.0),
+                true,
+            ),
+            subtitle: label(
+                &view,
+                rect(86.0, h - 44.0, (w - 130.0).max(1.0), 16.0),
+                false,
+            ),
             bars: std::array::from_fn(|_| rounded(&view, frame, 2.0, &NSColor::whiteColor())),
             buttons: Vec::new(),
             details: None,
             shown: 0.0,
             review,
             web,
-            directory: None,
             summary,
             error,
             label: "",
@@ -421,26 +504,24 @@ impl Content {
         }
         let label = state.label();
         let listening = state.voice.get() == Voice::Listening;
-        if self.label == label && !listening {
+        let current_summary = state.summary.borrow().clone();
+        let summary_changed = self.summary != current_summary;
+        if self.label == label && !summary_changed && !listening {
             return;
         }
-        if self.label != label {
+        if self.label != label || summary_changed {
             self.label = label;
+            self.summary = current_summary;
             status.setTitle(&NSString::from_str(&format!("{label} · {project}")));
             let title = self.review.as_ref().map_or(label, |r| r.title);
             self.title.setStringValue(&NSString::from_str(title));
-            let subtitle = if let Some(web) = &self.web {
-                format!("{project} · {}", web.label())
-            } else if self.review.is_some() {
-                format!("{label} · {project}")
-            } else {
-                project.to_owned()
-            };
-            let subtitle = if self.summary.is_empty() {
-                subtitle
-            } else {
-                format!("{subtitle} · {}", self.summary)
-            };
+            let subtitle = subtitle_text(
+                project,
+                label,
+                self.review.is_some(),
+                self.web.as_deref().map(Display::label),
+                &self.summary,
+            );
             let text = NSString::from_str(&subtitle);
             self.subtitle.setStringValue(&text);
             let hint = if state.has_results() {
@@ -542,5 +623,45 @@ impl Content {
             }
         }
         click
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_review_card_is_not_rebuilt_by_summary_or_web_changes() {
+        let state = State::default();
+        let review = Rc::new(Review::unconfirmed("req-1"));
+        state.review.replace(Some(Rc::clone(&review)));
+        let web = Rc::new(Display::Pending);
+        assert!(!should_rebuild(
+            &state,
+            Some(&review),
+            None,
+            "old summary",
+            None,
+            Some(&web),
+        ));
+        assert!(should_rebuild(&state, None, None, "", None, Some(&web),));
+    }
+
+    #[test]
+    fn subtitle_prefers_review_over_web_and_clamped_size_stays_positive() {
+        assert_eq!(
+            subtitle_text("Orbe", "Review", true, Some("example.org"), "1 reply ready"),
+            "Review · Orbe · 1 reply ready"
+        );
+        assert_eq!(
+            subtitle_text("Orbe", "Ready", false, Some("example.org"), ""),
+            "Orbe · example.org"
+        );
+        assert_eq!(
+            clamped_size((520.0, 300.0), NSSize::new(400.0, 250.0)),
+            (376.0, 218.0)
+        );
+        let (w, h) = clamped_size((520.0, 300.0), NSSize::new(10.0, 0.0));
+        assert!(w > 0.0 && h > 0.0);
     }
 }

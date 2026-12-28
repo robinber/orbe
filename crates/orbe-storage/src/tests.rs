@@ -211,6 +211,21 @@ async fn reject_public_or_redirected_storage() -> Result<(), Error> {
         SqliteStore::open(&alias).await,
         Err(Error::InsecurePath)
     ));
+    let trailing = PathBuf::from(format!("{}/", alias.display()));
+    assert!(matches!(
+        SqliteStore::open(&trailing).await,
+        Err(Error::InsecurePath)
+    ));
+    let nested = alias.join("child");
+    assert!(matches!(
+        SqliteStore::open(&nested).await,
+        Err(Error::InsecurePath)
+    ));
+    assert!(!data.join("child").exists());
+    assert!(matches!(
+        SqliteStore::open(&data.join("..").join("data")).await,
+        Err(Error::InsecurePath)
+    ));
     fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).await?;
     assert!(matches!(
         SqliteStore::open(&data).await,

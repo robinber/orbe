@@ -670,14 +670,14 @@ fn web_sources_follow_the_announced_turn_and_failed_speech_preserves_a_newer_rep
     state.set_voice(Voice::Ready);
     let source = || Citation {
         title: "example.org".into(),
-        url: "https://example.org/news".into(),
+        url: crate::voice::search::HttpsUrl::parse("https://example.org/news").unwrap(),
     };
     state.set_voice(Voice::Thinking);
     state.show_web(Some(Display::Found(crate::voice::search::Page {
         answer: "First answer.".into(),
         sources: vec![Citation {
             title: "previous.org".into(),
-            url: "https://previous.org".into(),
+            url: crate::voice::search::HttpsUrl::parse("https://previous.org").unwrap(),
         }],
         suggestions: Vec::new(),
     })));
