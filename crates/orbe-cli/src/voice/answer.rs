@@ -15,7 +15,7 @@ pub(super) async fn inspect(
     view: View,
     selector: Option<&str>,
     text: &str,
-) -> Result<String> {
+) -> Result<Answer> {
     if local.assistant_home.is_none()
         && let Some(name) = selector
     {
@@ -26,7 +26,9 @@ pub(super) async fn inspect(
                 .and_then(|n| n.to_str())
                 .is_none_or(|n| n.to_lowercase() != name.to_lowercase())
         {
-            return Ok("This CLI conversation belongs to a different project.".into());
+            return Ok(Answer::notice(
+                "This CLI conversation belongs to a different project.",
+            ));
         }
     }
     let turn = busy(client, local);
@@ -40,26 +42,32 @@ pub(super) async fn inspect(
         .await
     {
         Err(reason) => {
-            return Ok(turn.map_or_else(|| reason.into(), |status| format!("{status} {reason}")));
+            return Ok(Answer::notice(turn.map_or_else(
+                || reason.into(),
+                |status| format!("{status} {reason}"),
+            )));
         }
-        Ok(Some(state)) => return Ok(delegation(state)),
+        Ok(Some(state)) => return Ok(Answer::notice(delegation(state))),
         Ok(None) => {}
     }
     if view != View::Status {
         return match turn {
-            Some(state) => Ok(format!("{state} No confirmed answer is available yet.")),
-            None => Ok(read(client, local, local.last_displayed()).await?.message),
+            Some(state) => Ok(Answer::notice(format!(
+                "{state} No confirmed answer is available yet."
+            ))),
+            None => read(client, local, local.last_displayed()).await,
         };
     }
     let turn = turn.unwrap_or("Codex is idle.");
-    Ok(match local.delegation_status(None).await {
+    Ok(Answer::notice(match local.delegation_status(None).await {
         Some(state) => format!("{turn} {}", delegation(state)),
         None => turn.into(),
-    })
+    }))
 }
 
-pub(super) struct Answer {
-    pub(super) message: String,
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+pub(crate) struct Answer {
+    pub(crate) message: String,
     pub(super) replayable: bool,
 }
 

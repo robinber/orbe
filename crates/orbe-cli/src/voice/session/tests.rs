@@ -16,6 +16,10 @@ struct Device {
 impl Audio for Device {
     fn finished(&mut self) {}
 
+    fn speaking(&self) -> bool {
+        self.queued > 0
+    }
+
     fn can_buffer_speech(&self) -> bool {
         self.queued < 3 * 24_000
     }
@@ -125,7 +129,7 @@ impl Provider for &mut Script {
 }
 
 impl Router for Route {
-    fn decide(self, _: &str) -> impl Future<Output = Option<Route>> {
+    fn decide(self, _: &str, _: &[Exchange]) -> impl Future<Output = Option<Route>> {
         ready(Some(self))
     }
 }
@@ -133,9 +137,32 @@ impl Router for Route {
 struct Deferred(oneshot::Sender<String>, oneshot::Receiver<Option<Route>>);
 
 impl Router for Deferred {
-    async fn decide(self, text: &str) -> Option<Route> {
+    async fn decide(self, text: &str, _: &[Exchange]) -> Option<Route> {
         self.0.send(text.to_owned()).unwrap();
         self.1.await.unwrap()
+    }
+}
+
+async fn press<P: Provider, R: Router>(
+    audio: &mut Device,
+    timer: &mut Interval,
+    connect: impl Future<Output = Result<(P, R)>>,
+    port: &Port,
+) -> Result<bool> {
+    super::press(
+        audio,
+        timer,
+        |_: &[Exchange]| connect,
+        port,
+        &mut Dialogue::default(),
+    )
+    .await
+}
+
+fn answer(message: &str) -> Answer {
+    Answer {
+        message: message.into(),
+        replayable: true,
     }
 }
 
@@ -194,7 +221,7 @@ async fn a_press_takes_priority_and_only_an_unheard_reply_waits_for_another_chan
         let listen = listen(
             audio,
             &port,
-            || ready(Ok((next.take().unwrap(), Route::Live))),
+            |_: &[Exchange]| ready(Ok((next.take().unwrap(), Route::Live))),
             |text: &str| {
                 assert_eq!(text, "Tests passed.");
                 ready(Ok(speech.borrow_mut().pop_front().unwrap()))
@@ -243,7 +270,7 @@ async fn only_playback_of_the_matching_result_consumes_a_pending_announcement() 
             if route == Route::Work {
                 port.reply_ready(Some((id.clone(), "Done.".into())));
             }
-            request.reply.send(result.into())?;
+            request.reply.send(answer(result)).map_err(|_| "closed")?;
             Result::Ok(())
         };
         let mut timer = time::interval(POLL);
@@ -415,7 +442,10 @@ async fn only_status_uses_the_project_supplied_by_the_voice_provider() -> Result
             let request = request.await?;
             assert!(request.intent == expected);
             assert_eq!(request.transcript, "Épelle Orbe");
-            request.reply.send("message".into())?;
+            request
+                .reply
+                .send(answer("message"))
+                .map_err(|_| "closed")?;
             Result::Ok(())
         };
         let mut audio = microphone();
@@ -497,7 +527,7 @@ async fn a_conversation_never_submits_or_inherits_an_answer_from_an_earlier_pres
         &port,
     )
     .await?;
-    assert!(late.send("previous answer".into()).is_err());
+    assert!(late.send(answer("previous answer")).is_err());
     assert!(matches!(
         unused.try_recv(),
         Err(oneshot::error::TryRecvError::Empty)
@@ -539,7 +569,7 @@ async fn preserves_early_syllables_and_accepts_either_event_order() -> Result<()
             assert!(request.intent == Intent::Ask);
             assert_eq!(request.transcript, "Épelle Orbe");
             time::sleep(Duration::from_secs(40)).await;
-            request.reply.send("answer".into())?;
+            request.reply.send(answer("answer")).map_err(|_| "closed")?;
             Result::Ok(())
         };
         let mut timer = time::interval(POLL);
@@ -575,7 +605,7 @@ async fn a_duplicate_before_or_after_the_result_ends_only_this_press() -> Result
             if duplicate == Some(Duplicate::Waiting) {
                 assert!(reply.is_closed());
             } else {
-                reply.send("answer".into())?;
+                reply.send(answer("answer")).map_err(|_| "closed")?;
             }
             Result::Ok(())
         };
@@ -625,10 +655,10 @@ async fn a_long_turn_yields_one_timeout_result_and_discards_late_speech() -> Res
     )
     .await?;
     assert!((ANSWER_LIMIT..ANSWER_LIMIT + Duration::from_secs(1)).contains(&started.elapsed()));
-    assert!(request.await?.reply.send("late answer".into()).is_err());
+    assert!(request.await?.reply.send(answer("late answer")).is_err());
     assert!(matches!(script.sent.as_slice(), [
         Outgoing::Start, Outgoing::Samples(_), Outgoing::Samples(_),
-        Outgoing::End, Outgoing::Reply {id, response:Response::Work(result)}, Outgoing::Finish
+        Outgoing::End, Outgoing::Reply {id, response:Response::Status(result)}, Outgoing::Finish
     ] if id == "c" && result == "The two-minute voice wait expired. No final answer yet. \
         You can ask for progress."));
     assert_eq!(audio.played, [7]);
@@ -646,7 +676,10 @@ async fn typed_work_supersedes_an_already_queued_answer() -> Result<()> {
     };
     let terminal = async {
         let request = request.await?;
-        request.reply.send("old answer".into())?;
+        request
+            .reply
+            .send(answer("old answer"))
+            .map_err(|_| "closed")?;
         crate::voice::Delivery::default().typed(&port, "Next question");
         Result::Ok(())
     };
@@ -682,7 +715,7 @@ async fn a_result_cannot_trigger_another_call() -> Result<()> {
     };
     let terminal = async {
         let request = request.await?;
-        request.reply.send("answer".into())?;
+        request.reply.send(answer("answer")).map_err(|_| "closed")?;
         Result::Ok(())
     };
     let mut timer = time::interval(POLL);
@@ -873,7 +906,11 @@ async fn a_failed_close_keeps_the_whole_answer_and_the_next_press() -> Result<()
             ..Script::default()
         };
         let terminal = async {
-            request.await?.reply.send("answer".into())?;
+            request
+                .await?
+                .reply
+                .send(answer("answer"))
+                .map_err(|_| "closed")?;
             Result::Ok(())
         };
         let mut timer = time::interval(POLL);
@@ -894,3 +931,5 @@ async fn a_failed_close_keeps_the_whole_answer_and_the_next_press() -> Result<()
     }
     Ok(())
 }
+
+mod follow_up;

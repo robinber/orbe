@@ -29,7 +29,7 @@ async fn with_event(event: Value) -> Result<(Gemini, Server)> {
     let messages =
         json!({"events":[{"event_type":"interaction.created","interaction_id":"test"},event]});
     server.send(Message::text(messages.to_string())).await?;
-    let client = timeout(Duration::from_secs(1), Gemini::open(socket)).await??;
+    let client = timeout(Duration::from_secs(1), Gemini::open(socket, &[])).await??;
     assert_eq!(read(&mut server).await?["event_type"], "interaction.create");
     Ok((client, server))
 }
@@ -146,7 +146,7 @@ async fn scripted_turn(mut server: Server) -> Result<()> {
 async fn french_manual_turn_round_trips_on_a_local_socket() -> Result<()> {
     let (socket, server) = pair().await?;
     let application = async {
-        let mut client = Gemini::open(socket).await?;
+        let mut client = Gemini::open(socket, &[]).await?;
         client.send(Outgoing::Start).await?;
         client.send(Outgoing::Samples(vec![1, -1])).await?;
         client.send(Outgoing::End).await?;
@@ -348,7 +348,7 @@ async fn rejected_setup_only_exposes_safe_guidance() -> Result<()> {
             "error": {"code": code, "message": "secret API key redaction-fixture https://secret.invalid/project/secret-id"}
         });
         server.send(Message::text(failure.to_string())).await?;
-        let Err(error) = timeout(Duration::from_secs(1), Gemini::open(socket)).await? else {
+        let Err(error) = timeout(Duration::from_secs(1), Gemini::open(socket, &[])).await? else {
             panic!("accepted a rejected voice session")
         };
         assert_eq!(error.to_string(), expected);
@@ -391,11 +391,11 @@ fn a_closed_transcript_rejects_late_deltas_and_repeated_stops() -> Result<()> {
     let start = json!({"event_type":"output.transcript.start","source":"user","transcript_id":"a"});
     let delta = json!({"event_type":"output.transcript.delta","transcript_id":"a","text":"ok"});
     let stop = json!({"event_type":"output.transcript.stop","transcript_id":"a"});
-    transcript(&mut user, &start)?;
-    transcript(&mut user, &delta)?;
-    assert_eq!(transcript(&mut user, &stop)?.as_deref(), Some("ok"));
-    assert!(transcript(&mut user, &delta).is_err());
-    assert!(transcript(&mut user, &stop).is_err());
+    transcript(&mut user, &start, "user")?;
+    transcript(&mut user, &delta, "user")?;
+    assert_eq!(transcript(&mut user, &stop, "user")?.as_deref(), Some("ok"));
+    assert!(transcript(&mut user, &delta, "user").is_err());
+    assert!(transcript(&mut user, &stop, "user").is_err());
     Ok(())
 }
 
@@ -403,11 +403,114 @@ fn a_closed_transcript_rejects_late_deltas_and_repeated_stops() -> Result<()> {
 fn rejects_ambiguous_and_oversized_transcripts() -> Result<()> {
     let mut active = None;
     let start = json!({"event_type":"output.transcript.start","transcript_id":"t","source":"user"});
-    transcript(&mut active, &start)?;
-    assert!(transcript(&mut active, &start).is_err());
+    transcript(&mut active, &start, "user")?;
+    assert!(transcript(&mut active, &start, "user").is_err());
     let mut delta = json!({"event_type":"output.transcript.delta","transcript_id":"t","text":"é".repeat(MAX_TRANSCRIPT / 2)});
-    transcript(&mut active, &delta)?;
+    transcript(&mut active, &delta, "user")?;
     delta["text"] = json!("!");
-    assert!(transcript(&mut active, &delta).is_err());
+    assert!(transcript(&mut active, &delta, "user").is_err());
+    Ok(())
+}
+
+#[test]
+fn silent_history_separates_roles_and_omits_interrupted_replies() {
+    let empty = setup(&[]);
+    assert!(empty.get("input_mode").is_none() && empty.get("input").is_none());
+    let mut previous = Exchange::new("Donne-moi la capitale du Japon.");
+    previous.spoken("Tokyo.");
+    let setup = setup(&[previous, Exchange::new("Et la population ?")]);
+    assert_eq!(setup["input_mode"], "silent");
+    assert_eq!(setup["store"], false);
+    assert_eq!(setup["system_instruction"], empty["system_instruction"]);
+    assert_eq!(
+        setup["input"],
+        json!([
+            {"type":"user_input","content":[{"type":"text","text":"Donne-moi la capitale du Japon."}]},
+            {"type":"model_output","content":[{"type":"text","text":"Tokyo."}]},
+            {"type":"user_input","content":[{"type":"text","text":json!({"closed_turn":{"past_user_transcript":"Et la population ?","partial":true}}).to_string()}]}
+        ])
+    );
+}
+
+#[tokio::test]
+async fn only_committed_speech_is_returned_with_or_without_a_call() -> Result<()> {
+    for routed in [false, true] {
+        let (mut client, mut server) = with_event(json!({
+            "event_type": "output.transcript.start", "source":"user","transcript_id":"u"
+        }))
+        .await?;
+        let mut events = vec![
+            json!({"event_type":"output.transcript.delta","transcript_id":"u","text":"user"}),
+            json!({"event_type":"output.transcript.stop","transcript_id":"u"}),
+        ];
+        if routed {
+            events.push(json!({"event_type":"function_call","name":"route_request","call_id":"c"}));
+            events.push(json!({"event_type":"output.transcript.start","source":"model","transcript_id":"early"}));
+            events.push(json!({"event_type":"output.transcript.delta","transcript_id":"early","text":"narration"}));
+            events.push(json!({"event_type":"output.transcript.stop","transcript_id":"early"}));
+            events.push(json!({"event_type":"interaction.status_update","status":"idle"}));
+        }
+        server
+            .send(Message::text(json!({"events":events}).to_string()))
+            .await?;
+        assert!(
+            matches!(receive(&mut client).await?, Incoming::Transcript(text) if text == "user")
+        );
+        if routed {
+            assert!(matches!(receive(&mut client).await?, Incoming::Call { .. }));
+            assert!(matches!(receive(&mut client).await?, Incoming::Idle));
+            client
+                .send(Outgoing::Reply {
+                    id: "c".into(),
+                    response: Response::Conversation,
+                })
+                .await?;
+            assert_eq!(read(&mut server).await?["event_type"], "function_result");
+        }
+        let output = json!({"events":[
+            {"event_type":"output.text.delta","text":"hidden"},
+            {"event_type":"output.transcript.start","source":"model","transcript_id":"m"},
+            {"event_type":"output.transcript.delta","transcript_id":"m","text":"wrong","transcription_type":"interim"},
+            {"event_type":"output.transcript.delta","transcript_id":"m","text":"Dix-","transcription_type":"final"},
+            {"event_type":"output.audio.append","data":"AQD//w=="},
+            {"event_type":"output.transcript.delta","transcript_id":"m","text":"sept."},
+            {"event_type":"output.transcript.stop","transcript_id":"m"},
+            {"event_type":"output.audio.stop"},
+            {"event_type":"interaction.status_update","status":"idle"}
+        ]});
+        server.send(Message::text(output.to_string())).await?;
+        assert!(matches!(receive(&mut client).await?, Incoming::Samples(_)));
+        assert!(
+            matches!(receive(&mut client).await?, Incoming::Spoken(text) if text == "Dix-sept.")
+        );
+        assert!(matches!(receive(&mut client).await?, Incoming::Idle));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_final_transcript_without_audio_ends_the_press_but_an_early_idle_cannot() -> Result<()> {
+    let (mut client, mut server) = with_event(json!({
+        "event_type":"function_call","name":"route_request","call_id":"c"
+    }))
+    .await?;
+    assert!(matches!(receive(&mut client).await?, Incoming::Call { .. }));
+    client
+        .send(Outgoing::Reply {
+            id: "c".into(),
+            response: Response::Conversation,
+        })
+        .await?;
+    assert_eq!(read(&mut server).await?["event_type"], "function_result");
+    let events = json!({"events":[
+        {"event_type":"interaction.status_update","status":"idle"},
+        {"event_type":"output.transcript.start","source":"model","transcript_id":"m"},
+        {"event_type":"output.transcript.delta","transcript_id":"m","text":"Never played."},
+        {"event_type":"output.transcript.stop","transcript_id":"m"},
+        {"event_type":"interaction.status_update","status":"idle"}
+    ]});
+    server.send(Message::text(events.to_string())).await?;
+    assert!(matches!(receive(&mut client).await?, Incoming::Spoken(_)));
+    assert!(matches!(receive(&mut client).await?, Incoming::Idle));
     Ok(())
 }

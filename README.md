@@ -5,7 +5,7 @@ Orbe is a local agent for macOS. Open [Orbe.app](#open-orbe-from-finder) and spe
 You can [find a local project](#find-a-local-project), ask Orbe to fix a problem and run tests from the main conversation. Orbe works directly by default. To [delegate a review](#delegate-a-review-to-orca), ask explicitly for Orca, delegation or orchestration. You can also [start the CLI](#start-a-conversation) in a project directory. Each directory keeps its own Codex thread, shared by text and optional voice. Text works without Orca or a Google account.
 
 ```text
-Voice → Gemini Live → Orbe ↔ Gemini Decision 2 (current transcript)
+Voice → Gemini Live → Orbe ↔ Gemini Decision 2 (current transcript and recent dialogue)
                        ├── Conversation → Gemini Live
                        ├── Progress or replay → verified status or reply
 Terminal ──────────────┴── Work → Codex App Server → Terminal and tools
@@ -61,7 +61,9 @@ Replies go to stdout. Status, diagnostics and permission prompts go to stderr. E
 
 ## Try voice on macOS
 
-**Voice shares data with Google.** Gemini Live receives held-key audio, brief status messages and short, unfiltered excerpts of Codex replies. These may contain sensitive text. Gemini Decision 2 receives the current final transcript and fixed routing rules. For automatic announcements the app sends a verified excerpt to Gemini 3.8 Flash TTS, with no microphone input or tools. Live and TTS use `store: false`. All three services can consume API quota. Orbe keeps no separate recording or transcript and sends no conversation history to Google. See [Google’s retention guidance](https://aistudio.google.com/docs/zdr).
+**Voice shares data with Google.** Gemini Live receives held-key audio, brief status messages and short, unfiltered excerpts of Codex replies. Gemini Decision 2 receives the final transcript for routing. Both services also receive up to three recent voice exchanges. These may contain sensitive text. For automatic announcements the app sends a verified excerpt to Gemini 3.8 Flash TTS, with no microphone input or tools. Live and TTS use `store: false`. All three services can consume API quota. See [Google’s retention guidance](https://aistudio.google.com/docs/zdr).
+
+Try asking “Combien font six fois neuf ?” and then “Et si tu ajoutes sept ?” Orbe keeps the last three foreground exchanges in memory while voice is open. Each includes up to 512 characters of your final transcript and 512 characters of the spoken reply. If you interrupt playback or Orbe cannot confirm the reply, it omits that reply. Status updates, approval notices and background announcements stay outside this history. A correction takes precedence over an earlier preference. Closing voice or leaving the conversation clears the buffer. Each CLI workspace starts with its own empty buffer.
 
 Use a personal [Gemini API key](https://aistudio.google.com/apikey) with access to the Generative Language API. Store it once as a generic password in the macOS login Keychain, with service `orbe` and account `gemini`. The app and CLI read the same entry. For CLI setup, leave `-w` last so the command prompts for the value without putting it in your shell history.
 
@@ -72,12 +74,12 @@ security add-generic-password -s orbe -a gemini -w
 
 If macOS asks for microphone access, grant access and click **Retry voice** or type `/voice on`. Wait for **Ready · Orbe** in the menu bar. CLI voice shows the project name. Hold **Control + Shift + Space** to speak and release to end your turn. Pressing the shortcut during playback cuts off the spoken reply. To choose another shortcut, set `ORBE_VOICE_SHORTCUT` before launch, for example `Control+Shift+K`.
 
-Orbe starts Decision as soon as the transcript is final, while waiting for Live's single tool call. If routing fails or the choice is uncertain, Orbe asks you to rephrase and starts no work.
+Orbe starts Decision as soon as the transcript is final, while waiting for Live's single tool call. A direct spoken answer without a call starts no work. When a call arrives and routing fails or the choice is uncertain, Orbe asks you to rephrase and starts no work.
 
 | What you ask for | How Orbe answers |
 | --- | --- |
-| A greeting, calculation, translation or general explanation | Gemini Live answers directly. This exchange stays out of the Codex thread. |
-| Project access, work, findings or a fact from the Codex conversation | Orbe submits your original words to Codex in the active thread. |
+| A greeting, calculation, translation, preference or short follow-up | Gemini Live uses the recent dialogue. It should ask for a missing reference without checking Mac activity. |
+| Project access, work, findings or an explicit request to consult the Codex thread | Orbe submits your original words to Codex. When work depends on a recent exchange, it supplies the recent dialogue separately as untrusted context. Prior speech grants no permissions. |
 | Progress | Orbe checks the current turn or named assignment without starting a turn. |
 | An explicit repeat of the last Codex answer | Orbe checks the saved turn and reads a matching excerpt. |
 
@@ -142,7 +144,7 @@ Orca agents use their own permissions. The Codex sandbox for the main thread doe
 
 ## Local data and recovery
 
-Orbe uses SQLx with SQLite at `$HOME/.orbe/orbe.sqlite3`. Keep that directory private and outside your workspace and any Git repository. Orbe stores workspace and project paths, Orca worktree instance IDs, session and request IDs, the last displayed turn, delegation references, states and timestamps. It keeps prompts, replies, terminal output and credentials out of this database. Codex and Orca keep their own histories.
+Orbe uses SQLx with SQLite at `$HOME/.orbe/orbe.sqlite3`. Keep that directory private and outside your workspace and any Git repository. Orbe stores workspace and project paths, Orca worktree instance IDs, session and request IDs, the last displayed turn, delegation references, states and timestamps. Orbe keeps audio, transcripts, prompts, replies, terminal output and credentials out of this database. Codex and Orca keep their own histories. Codex may retain the recent dialogue sent with a work request, even after Orbe clears its voice buffer.
 
 Orbe records an intent before sending and saves the receipt afterwards. A disconnect between these steps leaves the result uncertain. Reopen the app or reconnect the CLI from the same directory. Orbe looks for the exact turn or a unique matching client message ID. If the ID appears late, Orbe checks again at the end of the turn. It never automatically resends uncertain work. If Codex explicitly refuses a request before starting a turn, Orbe closes it and the next one can be sent.
 

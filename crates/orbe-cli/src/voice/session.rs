@@ -10,6 +10,8 @@ use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::sync::oneshot;
 use tokio::time::{self, Interval, MissedTickBehavior, timeout};
 
+use super::answer::Answer;
+use super::dialogue::{self, Dialogue, Exchange};
 use super::{Intent, Port, View};
 use crate::Result;
 
@@ -18,6 +20,8 @@ const CONNECT_LIMIT: Duration = Duration::from_secs(10);
 const HOLD_LIMIT: Duration = Duration::from_secs(120);
 const RESPONSE_LIMIT: Duration = Duration::from_secs(30);
 const ANSWER_LIMIT: Duration = Duration::from_secs(120);
+// Allow the full 15-second output ring and the device tail to drain.
+const DRAIN_LIMIT: Duration = Duration::from_secs(20);
 // A 280-character excerpt with numbers can take more than 30 seconds to read.
 pub(super) const ANNOUNCEMENT_LIMIT: Duration = Duration::from_secs(90);
 // One mono 16 kHz block per tick. Bound startup buffering to five seconds.
@@ -26,6 +30,7 @@ const INPUT_BLOCKS: usize = 500;
 pub(super) trait Audio: Sized {
     fn poll(&mut self) -> Result<Option<Input>>;
     fn can_buffer_speech(&self) -> bool;
+    fn speaking(&self) -> bool;
     fn play(&mut self, pcm: &[i16]) -> Result<()>;
     fn flush(&mut self);
     fn finished(&mut self);
@@ -45,7 +50,8 @@ enum Playback {
 
 enum End {
     Finished,
-    Press { played: bool },
+    Cancelled,
+    Press { played: bool, drained: bool },
 }
 
 pub(super) trait Provider {
@@ -58,13 +64,14 @@ pub(super) trait Speech {
 }
 
 pub(super) trait Router {
-    async fn decide(self, transcript: &str) -> Option<Route>;
+    async fn decide(self, transcript: &str, recent: &[Exchange]) -> Option<Route>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Route {
     Live,
     Work,
+    FollowUp,
     Status,
     Replay,
 }
@@ -91,6 +98,7 @@ pub(super) enum Outgoing {
 pub(super) enum Incoming {
     Samples(Vec<i16>),
     Transcript(String),
+    Spoken(String),
     Call { id: String, project: Option<String> },
     Interrupted,
     Idle,
@@ -99,9 +107,10 @@ pub(super) enum Incoming {
 pub(super) async fn listen<P: Provider, R: Router, S: Speech>(
     mut audio: impl Audio,
     port: &Port,
-    connect: impl AsyncFn() -> Result<(P, R)>,
+    connect: impl AsyncFn(&[Exchange]) -> Result<(P, R)>,
     read_aloud: impl AsyncFn(&str) -> Result<S>,
 ) -> Result<()> {
+    let mut dialogue = Dialogue::default();
     let mut timer = time::interval(POLL);
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
@@ -117,15 +126,15 @@ pub(super) async fn listen<P: Provider, R: Router, S: Speech>(
                     continue;
                 };
                 match announce(&mut audio, &mut timer, read_aloud(&text), port).await? {
-                    End::Finished => continue,
-                    End::Press { played: false } => port.reply_ready(Some((turn, text))),
-                    End::Press { played: true } => {}
+                    End::Finished | End::Cancelled => continue,
+                    End::Press { played: false, .. } => port.reply_ready(Some((turn, text))),
+                    End::Press { played: true, .. } => {}
                 }
             }
             _ => continue,
         }
         audio.flush();
-        while press(&mut audio, &mut timer, connect(), port).await? {}
+        while press(&mut audio, &mut timer, &connect, port, &mut dialogue).await? {}
         audio.finished();
     }
 }
@@ -135,14 +144,25 @@ pub(super) async fn listen<P: Provider, R: Router, S: Speech>(
 async fn press<P: Provider, R: Router>(
     audio: &mut impl Audio,
     timer: &mut Interval,
-    connect: impl Future<Output = Result<(P, R)>>,
+    connect: impl AsyncFnOnce(&[Exchange]) -> Result<(P, R)>,
     port: &Port,
+    dialogue: &mut Dialogue,
 ) -> Result<bool> {
     // The uploader owns the first block while connecting.
     let (capture, mic) = mpsc::channel(INPUT_BLOCKS - 1);
     let (speaker, playback) = mpsc::channel(2);
-    let exchange = exchange(connect, mic, speaker, port);
+    let mut pending = None;
+    let recent = dialogue.recent();
+    let exchange = exchange(connect(recent), mic, speaker, port, recent, &mut pending);
     let end = drive(audio, timer, Some(capture), playback, exchange, port).await?;
+    if let Some(mut entry) = pending
+        && !matches!(end, End::Press { played: false, .. })
+    {
+        if !matches!(end, End::Finished | End::Press { drained: true, .. }) {
+            entry.reply = None;
+        }
+        dialogue.record(entry);
+    }
     Ok(matches!(end, End::Press { .. }))
 }
 
@@ -187,10 +207,15 @@ async fn drive(
     let mut done = false;
     let limit = time::sleep(HOLD_LIMIT);
     tokio::pin!(exchange, limit);
-    while !done || !playback.is_empty() {
+    // A socket can finish while the output device still has seconds of speech queued.
+    while !done || !playback.is_empty() || (!announcement && audio.speaking()) {
+        // poll() may flush the device as soon as it sees a press.
+        let drained = playback.is_empty() && !audio.speaking();
         tokio::select! {
             biased;
-            () = &mut limit => return Err(if capture.is_some() {
+            () = &mut limit => return Err(if done {
+                "voice playback did not drain"
+            } else if capture.is_some() {
                 "voice hold limit reached"
             } else {
                 "voice response timed out"
@@ -198,7 +223,7 @@ async fn drive(
             _ = timer.tick() => match audio.poll()? {
                 Some(Input::Press) if capture.is_none() => {
                     audio.flush();
-                    return Ok(End::Press { played });
+                    return Ok(End::Press { played, drained });
                 }
                 Some(Input::Samples(pcm)) => {
                     if let Some(tx) = &capture && !pcm.is_empty() {
@@ -212,7 +237,7 @@ async fn drive(
                 }
                 Some(Input::Cancel) => {
                     audio.flush();
-                    return Ok(End::Finished);
+                    return Ok(End::Cancelled);
                 }
                 Some(Input::Press | Input::Release) | None => {}
             },
@@ -240,6 +265,8 @@ async fn exchange<P: Provider, R: Router>(
     mut mic: Receiver<Vec<i16>>,
     speaker: Sender<Playback>,
     port: &Port,
+    recent: &[Exchange],
+    pending: &mut Option<Exchange>,
 ) -> Result<()> {
     // A key tap without samples must not open a session or prompt for a key.
     let Some(first) = mic.recv().await else {
@@ -254,7 +281,7 @@ async fn exchange<P: Provider, R: Router>(
         provider.send(Outgoing::Samples(pcm)).await?;
     }
     provider.send(Outgoing::End).await?;
-    if let Err(error) = respond(&mut provider, router, &speaker, port).await {
+    if let Err(error) = respond(&mut provider, router, &speaker, port, recent, pending).await {
         if error.is::<DuplicateCall>() {
             // Drop this socket without a second action. The next press starts fresh.
             writeln!(
@@ -265,6 +292,8 @@ async fn exchange<P: Provider, R: Router>(
         }
         return Err(error);
     }
+    // Closing the socket and draining queued audio must not race the response deadline.
+    speaker.send(Playback::Limit(DRAIN_LIMIT)).await?;
     finish(&mut provider).await
 }
 
@@ -282,55 +311,140 @@ async fn finish(provider: &mut impl Provider) -> Result<()> {
 
 const AMBIGUOUS: &str = "ambiguous voice request, please repeat";
 
-async fn respond(
+struct Routed {
+    id: String,
+    project: Option<String>,
+    text: String,
+    route: Option<Route>,
+}
+
+async fn classify(
     provider: &mut impl Provider,
     router: impl Router,
     speaker: &Sender<Playback>,
-    port: &Port,
-) -> Result<()> {
+    recent: &[Exchange],
+    pending: &mut Option<Exchange>,
+) -> Result<Option<Routed>> {
     // Start classification at the final transcript, even if the tool call
     // has not arrived yet. Dropping this press cancels both reads.
     let mut router = Some(router);
     let mut decision = pin!(Fuse::terminated());
     let mut request = None;
     let mut call = None;
-    while request.is_none() || call.is_none() {
+    let mut spoken = None;
+    let mut audio = false;
+    let mut direct = false;
+    while request.is_none() || (!direct && call.is_none()) {
         tokio::select! {
             biased;
-            result = &mut decision => request = Some(result),
-            event = provider.next() => match event? {
-                Incoming::Samples(pcm) => speaker.send(Playback::Samples(pcm, None)).await?,
+            result = &mut decision => {
+                let (text, route): (String, _) = result;
+                if call.is_none() && route == Some(Route::Live) {
+                    *pending = Some(Exchange::new(&text));
+                }
+                request = Some((text, route));
+            }
+            event = provider.next(), if !direct => match event? {
+                Incoming::Samples(pcm) => {
+                    audio |= !pcm.is_empty();
+                    speaker.send(Playback::Samples(pcm, None)).await?;
+                }
+                Incoming::Spoken(text) if call.is_none() => spoken = Some(text),
                 Incoming::Transcript(text) if !text.trim().is_empty() => {
                     let router = router.take().ok_or(AMBIGUOUS)?;
                     writeln!(io::stderr(), "Voice heard {text:?}")?;
                     decision.set(async move {
-                        let route = router.decide(&text).await;
+                        let route = router.decide(&text, recent).await;
                         (text, route)
                     }.fuse());
                 }
-                Incoming::Call { id, project } if call.is_none() => call = Some((id, project)),
-                Incoming::Idle if call.is_none() => return Ok(()),
+                Incoming::Call { id, project } if call.is_none() => {
+                    *pending = None;
+                    call = Some((id, project));
+                }
+                Incoming::Idle if call.is_none() => {
+                    // Wait for classification even if a direct answer finishes first.
+                    // A status update must not displace the conversation topic.
+                    if router.is_some() || !audio {
+                        *pending = None;
+                        return Ok(None);
+                    }
+                    direct = true;
+                }
                 Incoming::Idle => {}
                 Incoming::Interrupted => return Err("voice response interrupted".into()),
                 _ => return Err(AMBIGUOUS.into()),
             }
         }
     }
-    let (id, project) = call.ok_or(AMBIGUOUS)?;
+    let Some((id, project)) = call else {
+        if let (Some(entry), Some(text)) = (pending, spoken) {
+            entry.spoken(&text);
+        }
+        return Ok(None);
+    };
     let (text, route) = request.ok_or(AMBIGUOUS)?;
+    Ok(Some(Routed {
+        id,
+        project,
+        text,
+        route,
+    }))
+}
+
+async fn respond(
+    provider: &mut impl Provider,
+    router: impl Router,
+    speaker: &Sender<Playback>,
+    port: &Port,
+    recent: &[Exchange],
+    pending: &mut Option<Exchange>,
+) -> Result<()> {
+    let Some(Routed {
+        id,
+        project,
+        text,
+        route,
+    }) = classify(provider, router, speaker, recent, pending).await?
+    else {
+        return Ok(());
+    };
     port.superseded.set(false);
+    let entry = Exchange::new(&text);
     let submit = async |intent| {
         let reply = port.submit(intent, text);
         local_answer(provider, reply, speaker).await
     };
     let response = match route {
         Some(Route::Live) => Response::Conversation,
-        Some(Route::Work) => Response::Work(submit(Intent::Ask).await?),
-        Some(Route::Status) => {
-            Response::Status(submit(Intent::Inspect(View::Status, project)).await?)
+        Some(Route::FollowUp) if recent.is_empty() => {
+            Response::Status("The reference is missing. Please specify it. Nothing sent.".into())
         }
+        Some(Route::Work | Route::FollowUp) => {
+            let intent = if route == Some(Route::FollowUp) {
+                Intent::FollowUp(dialogue::context(recent).to_string())
+            } else {
+                Intent::Ask
+            };
+            let answer = submit(intent).await?;
+            if answer.replayable {
+                Response::Work(answer.message)
+            } else {
+                Response::Status(answer.message)
+            }
+        }
+        Some(Route::Status) => Response::Status(
+            submit(Intent::Inspect(View::Status, project))
+                .await?
+                .message,
+        ),
         Some(Route::Replay) if project.is_none() => {
-            Response::Replay(submit(Intent::Inspect(View::LastAnswer, None)).await?)
+            let answer = submit(Intent::Inspect(View::LastAnswer, None)).await?;
+            if answer.replayable {
+                Response::Replay(answer.message)
+            } else {
+                Response::Status(answer.message)
+            }
         }
         Some(Route::Replay) | None => Response::Status(
             "I could not route this request. Nothing sent. Please rephrase.".into(),
@@ -343,25 +457,30 @@ async fn respond(
         Response::Work(text) | Response::Replay(text) => port.capsule.matching_reply(text),
         Response::Status(_) | Response::Conversation => None,
     };
+    let remember = !matches!(response, Response::Status(_));
     provider.send(Outgoing::Reply { id, response }).await?;
-    play(provider, speaker, turn).await
+    if remember {
+        *pending = Some(entry);
+    }
+    play(provider, speaker, turn, pending.as_mut()).await
 }
 
 async fn local_answer(
     provider: &mut impl Provider,
-    reply: oneshot::Receiver<String>,
+    reply: oneshot::Receiver<Answer>,
     speaker: &Sender<Playback>,
-) -> Result<String> {
+) -> Result<Answer> {
     speaker
         .send(Playback::Limit(ANSWER_LIMIT + RESPONSE_LIMIT))
         .await?;
     let result = match timeout(ANSWER_LIMIT, wait(provider, reply, speaker)).await {
         Ok(result) => {
-            result?.unwrap_or_else(|| "Orbe is busy. Nothing sent. Please repeat.".into())
+            result?.unwrap_or_else(|| Answer::notice("Orbe is busy. Nothing sent. Please repeat."))
         }
-        Err(_) => "The two-minute voice wait expired. No final answer yet. \
-            You can ask for progress."
-            .into(),
+        Err(_) => Answer::notice(
+            "The two-minute voice wait expired. No final answer yet. \
+            You can ask for progress.",
+        ),
     };
     speaker.send(Playback::Limit(RESPONSE_LIMIT)).await?;
     Ok(result)
@@ -371,9 +490,9 @@ async fn local_answer(
 // call drops the receiver, invalidating a request the terminal hasn't taken.
 async fn wait(
     provider: &mut impl Provider,
-    mut reply: oneshot::Receiver<String>,
+    mut reply: oneshot::Receiver<Answer>,
     speaker: &Sender<Playback>,
-) -> Result<Option<String>> {
+) -> Result<Option<Answer>> {
     loop {
         tokio::select! {
             biased;
@@ -391,11 +510,23 @@ async fn play(
     provider: &mut impl Provider,
     speaker: &Sender<Playback>,
     mut turn: Option<TurnId>,
+    entry: Option<&mut Exchange>,
 ) -> Result<()> {
+    let mut audio = false;
+    let mut spoken = None;
     loop {
         match provider.next().await? {
-            Incoming::Samples(pcm) => speaker.send(Playback::Samples(pcm, turn.take())).await?,
-            Incoming::Idle => return Ok(()),
+            Incoming::Samples(pcm) => {
+                audio |= !pcm.is_empty();
+                speaker.send(Playback::Samples(pcm, turn.take())).await?;
+            }
+            Incoming::Spoken(text) => spoken = Some(text),
+            Incoming::Idle => {
+                if audio && let (Some(entry), Some(text)) = (entry, spoken) {
+                    entry.spoken(&text);
+                }
+                return Ok(());
+            }
             _ => return Err(AMBIGUOUS.into()),
         }
     }
