@@ -103,13 +103,105 @@ async fn restore(
                 display(&reply)?;
                 display("\n")?;
             }
-            let recovered = local.displayed(&history.id).await?;
+            let recovered = local.displayed(&history.id, history.status).await?;
             if recovered && history.status == Status::Failed {
                 turn_failed(finder, port)?;
             }
         }
     }
     Ok(fallback)
+}
+
+async fn restore_work(
+    local: &Local,
+    client: &mut orbe_codex::Client,
+    port: &voice::Port,
+    finder: bool,
+) -> Result<()> {
+    let mut work = local.work().await?;
+    if !finder && local.assistant_home.is_none() {
+        // Keep the existing CLI report for the latest target.
+        if let Some(call) = local.refresh_delegation().await? {
+            work.assignments
+                .retain(|assignment| assignment.call != call);
+        }
+    }
+    if !work.assignments.is_empty() {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            local.reconcile_assignments(&work.assignments, &orca::Client::local()),
+        )
+        .await;
+    }
+    #[cfg(target_os = "macos")]
+    if finder {
+        let work = local.work().await?;
+        port.capsule.show_work(&work);
+        // Restore a visible reference only. Reopening Orbe never starts speech.
+        if let Some(turn) = work.replies.first() {
+            match client.result(turn).await {
+                Ok(Some(reply))
+                    if reply.status == Status::Completed
+                        && reply
+                            .reply
+                            .as_ref()
+                            .is_some_and(|text| !text.trim().is_empty()) =>
+                {
+                    port.capsule.reply_ready(None);
+                }
+                Ok(_)
+                | Err(
+                    orbe_codex::Error::AmbiguousHistory
+                    | orbe_codex::Error::IncompleteHistory
+                    | orbe_codex::Error::Rejected(..),
+                ) => port.capsule.reply_unavailable(),
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (client, port);
+    Ok(())
+}
+
+async fn control(
+    client: &mut orbe_codex::Client,
+    local: &mut Local,
+    line: &str,
+    port: &voice::Port,
+    finder: bool,
+    voice: bool,
+) -> Result<bool> {
+    if finder
+        && let Some(id) = line.strip_prefix("/abandon ")
+        && local
+            .unconfirmed_request()
+            .is_none_or(|request| request.as_str() != id)
+    {
+        // A wake lookup can resolve delivery while this click is queued.
+        return Ok(false);
+    }
+    let outcome = controls::handle(client, local, line).await?;
+    #[cfg(target_os = "macos")]
+    if voice {
+        port.capsule.show_work(&local.work().await?);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (port, voice);
+    match outcome {
+        controls::Outcome::Continue => {}
+        controls::Outcome::Released if finder => {}
+        controls::Outcome::Released | controls::Outcome::Detach => return Ok(true),
+        controls::Outcome::StopRejected(id) => {
+            writeln!(
+                io::stderr(),
+                "Codex rejected the stop request for {id}. Review the decision again."
+            )?;
+            #[cfg(target_os = "macos")]
+            port.capsule.stop_rejected(id);
+        }
+    }
+    Ok(false)
 }
 
 async fn interact(
@@ -128,10 +220,8 @@ async fn interact(
         cwd.to_string_lossy().escape_debug(),
         client.conversation().thread_id().as_str().escape_debug()
     )?;
-    if local.assistant_home.is_none() {
-        local.refresh_delegation().await?;
-    }
     let mut fallback = restore(history, &mut local, finder, port).await?;
+    restore_work(&local, &mut client, port, finder).await?;
     if options.voice {
         voice.send_replace(true);
     }
@@ -154,15 +244,8 @@ async fn interact(
                     streamed |= !text.is_empty();
                 }
                 Event::ApprovalPending => {
-                    if let Some(request) = client.approvals().last() {
-                        if request.orca.is_some() {
-                            let id = request.id.clone();
-                            local.orca_request(&mut client, &id).await?;
-                        } else {
-                            controls::approval(request)?;
-                        }
-                        delivery.approval(&client);
-                    }
+                    controls::review(&mut client, &mut local).await?;
+                    delivery.approval(&client);
                 }
                 Event::UnsupportedTool(id) => {
                     controls::report(client.reject_tool(&id).await, "Unsupported tool request refused.")?;
@@ -173,7 +256,7 @@ async fn interact(
                 Event::Finished(id, status) => {
                     // A client message ID can first appear in history at completion.
                     if local.unconfirmed() || (!streamed && fallback.is_none() && status == Status::Completed) {
-                        let found = local.recover(&mut client, Some(&id)).await?;
+                        let found = local.recover(&mut client, Some(&id), finder).await?;
                         if !streamed {
                             fallback = found.and_then(|turn| turn.reply).or(fallback);
                         }
@@ -184,7 +267,7 @@ async fn interact(
                     streamed = false;
                     display("\n")?;
                     writeln!(io::stderr(), "turn {} {status:?}", id.as_str().escape_debug())?;
-                    let saved = local.displayed(&id).await?;
+                    let saved = local.displayed(&id, status).await?;
                     let notify = (saved && (finder || client.web_results(&id).is_some())).then_some(port);
                     delivery.finished(&mut client, &local, &id, status, notify).await?;
                     if status == Status::Failed {
@@ -192,6 +275,22 @@ async fn interact(
                     }
                 }
             },
+            () = port.playback.notified() => {
+                for turn in port.played.take() {
+                    local.played(&turn).await?;
+                }
+                #[cfg(target_os = "macos")]
+                port.capsule.show_work(&local.work().await?);
+            }
+            () = port.wake.notified() => {
+                let recovered = local.recover(&mut client, None, finder).await?;
+                if let Some(history) = recovered {
+                    fallback = restore(Some(history), &mut local, finder, port).await?;
+                    streamed = false;
+                    delivery = voice::Delivery::default();
+                }
+                restore_work(&local, &mut client, port, finder).await?;
+            }
             line = lines.recv(), if !eof => {
                 let Some(line) = line else { eof = true; continue };
                 if !finder {
@@ -200,19 +299,12 @@ async fn interact(
                 if voice::toggle(&line, options.voice, &voice)? {
                     continue;
                 }
-                match controls::handle(&mut client, &mut local, &line).await? {
-                    controls::Outcome::Continue => {}
-                    controls::Outcome::Released if finder => {}
-                    controls::Outcome::Released | controls::Outcome::Detach => break,
-                    controls::Outcome::StopRejected(id) => {
-                        writeln!(io::stderr(), "Codex rejected the stop request for {id}. Review the decision again.")?;
-                        #[cfg(target_os = "macos")]
-                        port.capsule.stop_rejected(id);
-                    }
+                if control(&mut client, &mut local, &line, port, finder, options.voice).await? {
+                    break;
                 }
             }
             Ok(request) = port.receive(), if options.voice && !eof && *voice.borrow() => {
-                delivery.handle(request, &mut client, &mut local).await?;
+                delivery.handle(request, &mut client, &mut local, port).await?;
             }
         }
     }

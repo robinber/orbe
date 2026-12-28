@@ -47,6 +47,7 @@ pub(super) enum Input {
 enum Playback {
     Samples(Vec<i16>, Option<TurnId>),
     Limit(Duration),
+    Complete(TurnId),
 }
 
 enum End {
@@ -132,13 +133,15 @@ pub(super) async fn listen<P: Provider, R: Router, S: Speech>(
                 continue;
             }
             None => {
-                if port.capsule.can_announce() {
+                if port.capsule.can_announce()
+                    || (port.capsule.ready_for_notice() && port.search.notice.get().is_some())
+                {
                     let notice = port.search.notice.take();
                     if let Some(text) = notice
                         .map(str::to_owned)
                         .or_else(|| port.search.announcement.take())
                     {
-                        match announce(&mut audio, &mut timer, read_aloud(&text), port, false)
+                        match announce(&mut audio, &mut timer, read_aloud(&text), port, None)
                             .await?
                         {
                             End::Finished | End::Cancelled => continue,
@@ -153,8 +156,14 @@ pub(super) async fn listen<P: Provider, R: Router, S: Speech>(
                         }
                     } else if let Some((turn, text)) = port.capsule.take_announcement() {
                         let sentence = format!("Réponse de Codex. {text}");
-                        match announce(&mut audio, &mut timer, read_aloud(&sentence), port, true)
-                            .await?
+                        match announce(
+                            &mut audio,
+                            &mut timer,
+                            read_aloud(&sentence),
+                            port,
+                            Some(&turn),
+                        )
+                        .await?
                         {
                             End::Finished | End::Cancelled => continue,
                             End::Press { played: false, .. } => {
@@ -210,22 +219,30 @@ async fn announce<S: Speech>(
     timer: &mut Interval,
     connect: impl Future<Output = Result<S>>,
     port: &Port,
-    codex: bool,
+    turn: Option<&TurnId>,
 ) -> Result<End> {
     let (speaker, playback) = mpsc::channel(2);
     let speech = async {
         let provider = timeout(CONNECT_LIMIT, connect).await??;
+        let mut played = false;
         provider
             .stream(async |pcm| {
-                speaker.send(Playback::Samples(pcm, None)).await?;
+                if !pcm.is_empty() {
+                    speaker.send(Playback::Samples(pcm, None)).await?;
+                    played = true;
+                }
                 Ok(())
             })
-            .await
+            .await?;
+        if played && let Some(turn) = turn {
+            speaker.send(Playback::Complete(turn.clone())).await?;
+        }
+        Result::Ok(())
     };
     let exchange = async {
         if !matches!(timeout(ANNOUNCEMENT_LIMIT, speech).await, Ok(Ok(()))) {
             // Leave the verified answer available for explicit replay. Do not retry.
-            if codex {
+            if turn.is_some() {
                 port.capsule.read_failed();
             }
             writeln!(io::stderr(), "Could not read the background reply aloud.")?;
@@ -246,10 +263,11 @@ async fn drive(
     let mut played = false;
     let announcement = capture.is_none();
     let mut done = false;
+    let mut complete = None;
     let limit = time::sleep(HOLD_LIMIT);
     tokio::pin!(exchange, limit);
     // A socket can finish while the output device still has seconds of speech queued.
-    while !done || !playback.is_empty() || (!announcement && audio.speaking()) {
+    while !done || !playback.is_empty() || audio.speaking() {
         // poll() may flush the device as soon as it sees a press.
         let drained = playback.is_empty() && !audio.speaking();
         tokio::select! {
@@ -263,6 +281,9 @@ async fn drive(
             }.into()),
             _ = timer.tick() => match audio.poll()? {
                 Some(Input::Press) if capture.is_none() => {
+                    if drained && let Some(turn) = complete {
+                        port.drained(turn);
+                    }
                     audio.flush();
                     return Ok(End::Press { played, drained });
                 }
@@ -290,13 +311,18 @@ async fn drive(
                         port.capsule.heard(&turn);
                     }
                 }
+                Playback::Complete(turn) => complete = Some(turn),
                 Playback::Limit(duration) => limit.as_mut().reset(time::Instant::now() + duration),
             },
             result = &mut exchange, if !done => {
                 result?;
                 done = true;
+                limit.as_mut().reset(time::Instant::now() + DRAIN_LIMIT);
             }
         }
+    }
+    if let Some(turn) = complete {
+        port.drained(turn);
     }
     Ok(End::Finished)
 }
@@ -506,7 +532,7 @@ async fn verify(
         .send(Playback::Limit(ANSWER_LIMIT + RESPONSE_LIMIT))
         .await?;
     let notice = match timeout(ANSWER_LIMIT, port.submit(intent, text)).await {
-        Ok(Ok(reply)) if reply.replayable => None,
+        Ok(Ok(reply)) if reply.turn.is_some() => None,
         Ok(Ok(_)) => Some("Codex n’a pas pu confirmer cette réponse avec une source."),
         Ok(Err(_)) => Some("Codex est occupé. La demande n’a pas été envoyée."),
         Err(_) => Some("Codex n’a pas encore donné de réponse vérifiée."),
@@ -515,6 +541,25 @@ async fn verify(
         port.search.notice.set(notice);
     }
     Ok(())
+}
+
+// Foreground notices remain audible while a decision pauses background speech.
+// The dispatch path rechecks the live turn before an actual send.
+fn notice(port: &Port, route: Option<Route>) -> Option<&'static str> {
+    match route? {
+        Route::Work | Route::FollowUp | Route::Offline { .. } | Route::Verify { .. }
+            if port.capsule.busy() =>
+        {
+            Some("Codex est occupé. La nouvelle demande n’a pas été envoyée.")
+        }
+        Route::Status if port.capsule.awaiting_decision() => {
+            Some("Codex attend ta décision dans la capsule Orbe.")
+        }
+        Route::Conflict => {
+            Some("Dois-je vérifier cette information en ligne ou répondre sans recherche ?")
+        }
+        _ => None,
+    }
 }
 
 // Web answers bypass Live entirely. Closing the socket cannot cancel an accepted search.
@@ -538,12 +583,17 @@ async fn respond(
         return Ok(true);
     };
     port.superseded.set(false);
+    if let Some(message) = notice(port, route) {
+        port.search.notice.set(Some(message));
+        return Ok(false);
+    }
     let entry = Exchange::new(&text);
     let narrate = !matches!(route, Some(Route::Replay | Route::Offline { .. }));
     let mut submit = async |intent, text| {
         let reply = port.submit(intent, text);
         local_answer(provider, reply, speaker, narrate).await
     };
+    let mut turn = None;
     let response = match route {
         Some(Route::Lookup { linked, named }) => {
             let question = Question {
@@ -557,12 +607,6 @@ async fn respond(
         Some(Route::Verify { linked, named }) => {
             let source = Requirement::new(named, source.as_deref());
             verify(port, speaker, text, source, linked, recent).await?;
-            return Ok(false);
-        }
-        Some(Route::Conflict) => {
-            port.search.notice.set(Some(
-                "Dois-je vérifier cette information en ligne ou répondre sans recherche ?",
-            ));
             return Ok(false);
         }
         _ if id.is_none() => {
@@ -584,7 +628,8 @@ async fn respond(
                 Intent::Ask
             };
             let answer = submit(intent, text).await?;
-            if answer.replayable {
+            if answer.turn.is_some() {
+                turn = answer.turn;
                 Response::Work(answer.message)
             } else if matches!(route, Some(Route::Offline { .. })) {
                 port.search.notice.set(Some(
@@ -602,15 +647,16 @@ async fn respond(
         ),
         Some(Route::Replay) if project.is_none() => {
             let answer = submit(Intent::Inspect(View::LastAnswer, None), text).await?;
-            if !answer.replayable {
+            if answer.turn.is_none() {
                 port.search
                     .notice
                     .set(Some("Je n’ai pas de réponse confirmée de Codex à relire."));
                 return Ok(false);
             }
+            turn = answer.turn;
             Response::Replay(answer.message)
         }
-        Some(Route::Replay) | None => {
+        Some(Route::Replay | Route::Conflict) | None => {
             port.search
                 .notice
                 .set(Some("Peux-tu reformuler ta demande ? Je n’ai rien envoyé."));
@@ -621,23 +667,19 @@ async fn respond(
         return Ok(false);
     }
     let id = id.ok_or(AMBIGUOUS)?;
-    relay(provider, speaker, port, id, response, entry, pending).await?;
+    relay(provider, speaker, id, response, turn, entry, pending).await?;
     Ok(true)
 }
 
 async fn relay(
     provider: &mut impl Provider,
     speaker: &Sender<Playback>,
-    port: &Port,
     id: String,
     response: Response,
+    turn: Option<TurnId>,
     mut entry: Exchange,
     pending: &mut Option<Exchange>,
 ) -> Result<()> {
-    let turn = match &response {
-        Response::Work(text) | Response::Replay(text) => port.capsule.matching_reply(text),
-        Response::Status(_) | Response::Conversation => None,
-    };
     if matches!(response, Response::Work(_) | Response::Replay(_)) {
         entry.tool();
     }
@@ -701,7 +743,7 @@ async fn wait(
 async fn play(
     provider: &mut impl Provider,
     speaker: &Sender<Playback>,
-    mut turn: Option<TurnId>,
+    turn: Option<TurnId>,
     entry: Option<&mut Exchange>,
 ) -> Result<()> {
     let mut audio = false;
@@ -709,11 +751,17 @@ async fn play(
     loop {
         match provider.next().await? {
             Incoming::Samples(pcm) => {
-                audio |= !pcm.is_empty();
-                speaker.send(Playback::Samples(pcm, turn.take())).await?;
+                if !pcm.is_empty() {
+                    let started = if audio { None } else { turn.clone() };
+                    speaker.send(Playback::Samples(pcm, started)).await?;
+                    audio = true;
+                }
             }
             Incoming::Spoken(text) => spoken = Some(text),
             Incoming::Idle => {
+                if audio && let Some(turn) = turn {
+                    speaker.send(Playback::Complete(turn)).await?;
+                }
                 if audio && let (Some(entry), Some(text)) = (entry, spoken) {
                     entry.spoken(&text);
                 }

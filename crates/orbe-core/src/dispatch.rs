@@ -60,7 +60,7 @@ pub async fn dispatch<S: Storage, R: Runtime>(
         Ok(turn) => turn,
         Err(error) if R::refused(&error) => {
             store
-                .abandon(&session, &request)
+                .refuse(&session, &request)
                 .await
                 .map_err(DispatchError::Release)?;
             return Err(DispatchError::Refused(error));

@@ -11,6 +11,7 @@ use super::{Audio, Input};
 use crate::Result;
 use crate::capsule::{State, Voice};
 use desktop::Desktop;
+pub(super) use desktop::PowerWatch;
 use sound::Devices;
 
 pub(super) struct Mac<'a> {
@@ -52,7 +53,6 @@ impl<'a> Mac<'a> {
 
 impl Audio for Mac<'_> {
     fn poll(&mut self) -> Result<Option<Input>> {
-        self.desktop.check_power()?;
         let gap = self.last_poll.elapsed();
         self.last_poll = SystemTime::now();
         let Some(devices) = self.devices.as_mut() else {

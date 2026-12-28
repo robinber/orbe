@@ -58,6 +58,9 @@ pub(super) struct Request {
 pub(super) struct Port {
     slot: Cell<Option<oneshot::Sender<Request>>>,
     superseded: Cell<bool>,
+    pub(super) wake: tokio::sync::Notify,
+    pub(super) playback: tokio::sync::Notify,
+    pub(super) played: Cell<Vec<TurnId>>,
     #[cfg(target_os = "macos")]
     pub(super) capsule: crate::capsule::State,
     #[cfg(target_os = "macos")]
@@ -73,6 +76,14 @@ impl Port {
 
     pub(super) async fn receive(&self) -> Result<Request> {
         Ok(self.ready().await?)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn drained(&self, turn: TurnId) {
+        let mut turns = self.played.take();
+        turns.push(turn);
+        self.played.set(turns);
+        self.playback.notify_one();
     }
 
     pub(super) fn turn_failed(&self) {
@@ -139,6 +150,7 @@ impl Delivery {
         request: Request,
         client: &mut Client,
         local: &mut Local,
+        port: &Port,
     ) -> Result<()> {
         self.reply = None;
         let Request {
@@ -168,7 +180,7 @@ impl Delivery {
                     Intent::Verify(context, _) => (context.as_deref(), WebAccess::Required),
                     _ => (None, WebAccess::Default),
                 };
-                match controls::message(client, local, text, context, web).await? {
+                match controls::message(client, local, text, context, Some(web)).await? {
                     Sent::Started(id) => {
                         #[cfg(target_os = "macos")]
                         if let Intent::Verify(_, requirement) = intent {
@@ -180,6 +192,10 @@ impl Delivery {
                         return Ok(());
                     }
                     Sent::Refused => {
+                        #[cfg(target_os = "macos")]
+                        port.capsule.show_work(&local.work().await?);
+                        #[cfg(not(target_os = "macos"))]
+                        let _ = port;
                         writeln!(io::stderr(), "{REFUSED}")?;
                         answer::Answer::notice(REFUSED)
                     }
@@ -229,12 +245,12 @@ impl Delivery {
             return Ok(());
         }
         let answer = if status == Status::Completed {
-            answer::read(client, local, Some(id), notify).await?
+            answer::read(client, local, answer::Target::Exact(id), notify).await?
         } else {
             answer::Answer::notice("Codex did not complete the request.")
         };
         #[cfg(target_os = "macos")]
-        if !answer.replayable
+        if answer.turn.is_none()
             && started_here
             && client.web_results(id).is_some()
             && let Some(port) = notify
@@ -244,9 +260,13 @@ impl Delivery {
                 "Codex n’a pas pu confirmer cette réponse avec une source.",
             ));
         }
+        #[cfg(target_os = "macos")]
+        if let Some(port) = notify {
+            port.capsule.show_work(&local.work().await?);
+        }
         // The socket can be interrupted between the function result and
         // the first audio sample. Keep the excerpt until playback starts.
-        if answer.replayable
+        if answer.turn.is_some()
             && let Some(port) = notify
         {
             port.reply_ready(started_here.then(|| (id.clone(), answer.message.clone())));
@@ -283,26 +303,38 @@ pub(super) fn toggle(line: &str, allowed: bool, switch: &watch::Sender<bool>) ->
 pub(super) async fn run(mut switch: watch::Receiver<bool>, port: &Port) -> Result<()> {
     // Keep the capsule in Starting while the project connection is opening.
     switch.changed().await?;
+    #[cfg(target_os = "macos")]
+    let power = mac::PowerWatch::new();
+    let mut enabled = *switch.borrow_and_update();
     loop {
-        let enabled = *switch.borrow_and_update();
-        if enabled {
-            tokio::select! {
-                biased;
-                changed = switch.changed() => {
-                    changed?;
-                    continue;
+        #[cfg(target_os = "macos")]
+        let stop = power.stop(&port.wake, enabled);
+        #[cfg(not(target_os = "macos"))]
+        let stop = std::future::pending::<&'static str>();
+        let error = tokio::select! {
+            biased;
+            message = stop => if enabled { message.to_owned() } else { continue },
+            changed = switch.changed() => {
+                changed?;
+                enabled = *switch.borrow_and_update();
+                #[cfg(target_os = "macos")]
+                if !enabled {
+                    port.capsule.set_voice(crate::capsule::Voice::Off);
                 }
-                result = listen(port) => if let Err(error) = result {
-                    #[cfg(target_os = "macos")]
-                    port.capsule.failed(error.to_string());
-                    writeln!(io::stderr(), "Voice off ({error}). Use /voice on to try again.")?;
-                },
+                continue;
             }
-        } else {
-            #[cfg(target_os = "macos")]
-            port.capsule.set_voice(crate::capsule::Voice::Off);
-        }
-        switch.changed().await?;
+            result = listen(port), if enabled => match result {
+                Ok(()) => return Ok(()),
+                Err(error) => error.to_string(),
+            },
+        };
+        enabled = false;
+        writeln!(
+            io::stderr(),
+            "Voice off ({error}). Use /voice on to try again."
+        )?;
+        #[cfg(target_os = "macos")]
+        port.capsule.failed(error);
     }
 }
 

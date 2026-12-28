@@ -230,11 +230,52 @@ impl Local {
         Ok(Some(state.status()))
     }
 
-    pub(crate) async fn refresh_delegation(&self) -> io::Result<()> {
-        if let Some(report) = self.delegation_report(None).await {
-            writeln!(io::stderr(), "{}", report.text)?;
+    // A restart is a read, never a request to resume or replace an assignment.
+    // The receipt can be older than the current chat target.
+    pub(crate) async fn reconcile_assignments(
+        &self,
+        assignments: &[Delegation],
+        source: &(impl Worktrees + ReceiptObserver),
+    ) {
+        let mut registry = None;
+        for saved in assignments {
+            if !matches!(saved.status, ChatStatus::Accepted | ChatStatus::TimedOut) {
+                continue;
+            }
+            if let Some(project) = &saved.project {
+                let Some(home) = self.assistant_home.as_deref() else {
+                    continue;
+                };
+                if registry.is_none() {
+                    let Ok(projects) = projects::registered(source, home).await else {
+                        return;
+                    };
+                    registry = Some(projects);
+                }
+                if !registry
+                    .as_ref()
+                    .is_some_and(|projects| projects.contains(project))
+                {
+                    continue;
+                }
+            } else if self.assistant_home.is_some() {
+                continue;
+            }
+            self.inspect(Some(&saved.turn), saved.project.as_ref(), source)
+                .await;
         }
-        Ok(())
+    }
+
+    pub(crate) async fn refresh_delegation(&self) -> io::Result<Option<CallId>> {
+        let Some(snapshot) = self.inspect(None, None, &orca::Client::local()).await else {
+            return Ok(None);
+        };
+        let call = match &snapshot {
+            Snapshot::Found { saved, .. } => Some(saved.call.clone()),
+            Snapshot::Unavailable => None,
+        };
+        writeln!(io::stderr(), "{}", snapshot.report().text)?;
+        Ok(call)
     }
 
     pub(super) async fn delegation_report(&self, project: Option<&Project>) -> Option<Report> {
@@ -261,16 +302,16 @@ impl Local {
     ) -> Option<Snapshot> {
         let session = &self.session.as_ref()?.id;
         let path = project.map(Project::path);
-        let saved = match self.store.latest_for_project(session, path).await {
+        let load = async || match parent {
+            Some(turn) => self.store.assignment(session, turn).await,
+            None => self.store.latest_for_project(session, path).await,
+        };
+        let saved = match load().await {
             Ok(saved) => saved?,
             Err(_) => return Some(Snapshot::Unavailable),
         };
         if project.is_some() && saved.project.as_ref() != project {
             return Some(Snapshot::Unavailable);
-        }
-        // An answer to a later question must not be replaced by an older assignment.
-        if parent.is_some_and(|id| id != &saved.turn) {
-            return None;
         }
         let (Some(chat), Some(receipt)) = (&saved.chat, &saved.receipt) else {
             return Some(Snapshot::Found {
@@ -291,7 +332,7 @@ impl Local {
         };
         // Another client can submit a new assignment while the wait is in flight.
         // A valid receipt for the old assignment is no longer the latest result.
-        let Ok(Some(current)) = self.store.latest_for_project(session, path).await else {
+        let Ok(Some(current)) = load().await else {
             return Some(Snapshot::Unavailable);
         };
         if current.project != saved.project
@@ -403,6 +444,7 @@ mod tests {
                 store,
                 session,
                 preview: None,
+                incomplete: false,
                 #[cfg(target_os = "macos")]
                 verification: None,
             },

@@ -24,10 +24,12 @@ scripts/build-app.sh
 
 1. Double-click `target/release/Orbe.app` in Finder. You can also move the app to Applications. The capsule opens immediately with the voice shortcut and Google data notice. Orbe starts its own Codex App Server and opens the main conversation. The app looks for command-line tools in `/opt/homebrew/bin`, `/usr/local/bin` and the standard macOS system directories.
 2. Allow microphone access if prompted, then click **Retry voice**. When the capsule shows **Ready**, hold **Control + Shift + Space** to speak, then release. The bars follow your microphone. The capsule shows when Orbe is thinking, Codex is working or speech is playing.
-3. When the capsule expands, check the directory and reason for a change. **Allow for this turn** grants write access to that folder until the current turn ends. An Orca assignment instead offers **Allow once** for the displayed message. Use **Decline** to refuse. Each click applies only to the displayed request.
+3. When the capsule expands, check the directory and reason for a change. **Allow for this turn** grants write access to that folder until the current turn ends. An Orca assignment instead offers **Allow once** for the displayed message. Use **Decline** to refuse. Each click applies only to the displayed request. If the assignment or its verified target changes before dispatch, review the new card. The old button no longer works.
 4. Click **×** to quit. An unanswered request gets no decision. Quitting stops the app’s private server and can interrupt unfinished Codex work. After your first request, reopen the app and ask for the last answer.
 
 If Codex refuses a request or a turn fails, the app stays open and the next request can be sent. The capsule shows **Turn failed** after a failed turn. If it shows **Delivery unconfirmed**, see [Local data and recovery](#local-data-and-recovery).
+
+An interrupted turn, a refused request or a result waiting for playback appears in the capsule. If a second task cannot start, Orbe tells you that it sent nothing. You can still ask a general question, check a public fact or ask whether a decision is pending.
 
 The main conversation uses `~/Library/Application Support/Orbe/Assistant` as its private working directory. Orbe creates it automatically and rejects symbolic links under your home along that path. Codex starts in a read-only sandbox with network access disabled. Opening the app leaves existing project conversations intact and does not start Orca.
 
@@ -95,7 +97,7 @@ The CLI shows the transcript and the full Codex reply. The app keeps both out of
 
 Orbe keeps one Gemini Live tool call open for up to two minutes while Codex works. Click in the capsule to review permissions. Press again to ask a general question or check progress. Codex continues the current turn and Orbe queues no work.
 
-- The app announces a verified background reply once, after you and Orbe finish speaking. The announcement starts with “Réponse de Codex.” Pressing the shortcut before playback defers the announcement. Pressing it during playback stops it. Hearing the reply, starting a new task or closing the app clears a waiting announcement.
+- The app announces a verified background reply once, after you and Orbe finish speaking. The announcement starts with “Réponse de Codex.” Pressing the shortcut before playback defers the announcement. Pressing it during playback stops it. Starting a new task or closing the app clears the automatic announcement. Orbe keeps a pending reference if speech fails or stops before the audio output drains.
 - If an announcement fails, the app shows **Reply ready**. Ask for the last Codex answer to hear it. The CLI requires an explicit replay for ordinary background replies. Verified web answers can also be announced in CLI voice mode.
 - To hear a reply again, reopen voice and ask for the last answer. Orbe checks that the latest turn matches the saved result. It sends up to 280 characters from the first nonempty line without content filtering. That line can contain several sentences. Use the CLI to read full replies.
 - Review folder permissions and assignments in the capsule. The CLI also offers controls for commands. Voice cannot approve, decline, steer, interrupt or abandon work.
@@ -154,7 +156,13 @@ Orca agents use their own permissions. The Codex sandbox for the main thread doe
 
 Orbe uses SQLx with SQLite at `$HOME/.orbe/orbe.sqlite3`. Keep that directory private and outside your workspace and any Git repository. Orbe stores workspace and project paths, Orca worktree instance IDs, session and request IDs, the last displayed turn, delegation references, states and timestamps. For a voice request that requires or forbids a Codex web search, SQLite records that a check is pending before dispatch and whether the turn passed it. If proof is missing after a restart, Orbe refuses spoken replay of that reply. Orbe keeps audio, transcripts, prompts, replies, web links, terminal output and credentials out of this database. Codex and Orca keep their own histories. Codex may retain the recent dialogue sent with a work request, even after Orbe clears its voice buffer.
 
+The app checks pending work on launch and wake. It looks up the oldest pending direct reply by thread and turn, even beyond the eight most recent turns. This check is silent and leaves the latest-answer command unchanged. The capsule counts pending replies. Selecting an older one for playback is still planned. Playback completion means the stream finished and the device drained. Orbe cannot tell whether you heard it.
+
+Each Orca receipt has a separate status, including when two messages share a chat. Orbe keeps the last successful observation and its time if a check fails. A wait timeout or a coordinator reply leaves worker outcomes unverified. Restarting never launches a chat or resends a message. The database upgrade preserves open receipts and leaves previously completed history out of the announcement list.
+
 Orbe records an intent before sending and saves the receipt afterwards. A disconnect between these steps leaves the result uncertain. Reopen the app or reconnect the CLI from the same directory. Orbe looks for the exact turn or a unique matching client message ID. If the ID appears late, Orbe checks again at the end of the turn. It never automatically resends uncertain work. If Codex explicitly refuses a request before starting a turn, Orbe closes it and the next one can be sent.
+
+If the app shows **Check history**, Codex could not confirm the original request reliably. Orbe leaves it pending and offers no release button. Check the original conversation and reconnect once the server can supply the missing evidence.
 
 If the thread or server is inaccessible, check the socket and Codex account and try reconnecting. Orbe preserves the binding. If history has no matching receipt, new messages stay blocked. Check the original thread before using the exact `/abandon` command shown by the CLI, or click **Release request** in the app. The app then accepts new requests without restarting. Sending the same request again could duplicate work.
 

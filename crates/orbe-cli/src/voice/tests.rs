@@ -631,7 +631,7 @@ async fn replay_after_restart_requires_the_original_turn_to_have_passed_its_web_
                     .answer("first", "Summary.\n[Source](https://news.example.org/fact)")
                     .await?;
                 let result = reply.await?;
-                assert_eq!(result.replayable, accepted);
+                assert_eq!(result.turn.is_some(), accepted);
                 assert_eq!(result.message.contains("Summary."), accepted);
                 input.send("/detach".into()).await?;
                 assert!(!matches!(server.0.next().await, Some(Ok(Message::Text(_)))));

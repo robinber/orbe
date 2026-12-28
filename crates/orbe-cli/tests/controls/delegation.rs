@@ -209,6 +209,20 @@ async fn a_registered_project_is_rechecked_after_approval_and_launch() -> Result
         }
         f.input(format!("/approve {}\n", token(&preview)?).as_bytes())
             .await?;
+        if swap == "before" {
+            let revised = until(&mut lines, "leave it unanswered").await?;
+            assert!(revised.contains("target changed"));
+            assert_ne!(token(&preview)?, token(&revised)?);
+            f.input(
+                format!(
+                    "/approve {}\n/decline {}\n",
+                    token(&preview)?,
+                    token(&revised)?
+                )
+                .as_bytes(),
+            )
+            .await?;
+        }
         let result = answer(&mut f, 81, swap == "never").await?;
         let calls = fs::read_to_string(home.join("calls"))?;
         assert_eq!(calls.contains("launch"), swap != "before");
@@ -473,5 +487,34 @@ async fn a_follow_up_that_could_not_spawn_keeps_the_last_confirmed_chat() -> Res
             "launch\nsend\nwait\nwait\nsend\n"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_revised_assignment_requires_its_own_decision_before_any_launch() -> Result<()> {
+    let home = with_orca()?;
+    let mut f = Fixture::in_home(Some(home.path()), &[]).await?;
+    let mut lines = diagnostics(&mut f)?;
+    begin(&mut f).await?;
+    f.send(tool(71, "t", "start", "Old assignment")).await?;
+    let first = until(&mut lines, "leave it unanswered").await?;
+    f.send(tool(71, "t", "start", "Review tests")).await?;
+    let second = until(&mut lines, "leave it unanswered").await?;
+    assert!(second.contains("Review tests") && second.contains("changed"));
+    assert_ne!(token(&first)?, token(&second)?);
+    f.input(format!("/approve {}\n/status\n", token(&first)?).as_bytes())
+        .await?;
+    let current = until(&mut lines, "leave it unanswered").await?;
+    assert_eq!(token(&current)?, token(&second)?);
+    assert_eq!(fs::read_to_string(home.path().join("calls"))?, "");
+    f.input(format!("/approve {}\n", token(&second)?).as_bytes())
+        .await?;
+    assert!(answer(&mut f, 71, true).await?.contains("receipt first"));
+    f.input(b"/detach\n").await?;
+    assert!(f.finish().await?.status.success());
+    assert_eq!(
+        fs::read_to_string(home.path().join("calls"))?,
+        "launch\nsend\n"
+    );
     Ok(())
 }

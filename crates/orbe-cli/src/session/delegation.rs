@@ -107,6 +107,9 @@ impl Local {
             request.id,
             request.turn.as_str().escape_debug()
         )?;
+        if request.revised() {
+            writeln!(out, "The assignment or target changed. Review it again.")?;
+        }
         writeln!(out, "{destination}")?;
         writeln!(out, "Assignment {:?}", call.assignment)?;
         writeln!(out, "Allow once with /approve {}", request.id)?;
@@ -237,6 +240,22 @@ impl Local {
         let Some(preview) = self.preview.take_if(|p| p.id == id) else {
             return controls::control_error(Error::StaleApproval);
         };
+        if decision == Decision::AcceptOnce
+            && call.action == OrcaAction::Start
+            && !preview
+                .still_registered(
+                    self.assistant_home.as_deref(),
+                    &call,
+                    &orca::Client::local(),
+                )
+                .await
+        {
+            let fresh = match client.revise_orca(id, &call.call).await {
+                Ok(fresh) => fresh,
+                Err(error) => return controls::control_error(error),
+            };
+            return self.orca_request(client, &fresh).await;
+        }
         let report = match decision {
             Decision::Decline => Report::failed("User declined the Orca assignment. Do not retry."),
             Decision::AcceptOnce => match self.delegate(client, &preview, &call).await {

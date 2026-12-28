@@ -37,6 +37,8 @@ pub(crate) struct State {
     voice: Cell<Voice>,
     level: Cell<f64>,
     working: Cell<bool>,
+    incomplete: Cell<bool>,
+    summary: RefCell<Rc<str>>,
     notice: Cell<Option<&'static str>>,
     announcement: RefCell<Option<(TurnId, String)>>,
     review: RefCell<Option<Rc<Review>>>,
@@ -71,6 +73,95 @@ impl State {
         self.codex_source
             .borrow_mut()
             .take_if(|(_, current)| Rc::ptr_eq(displayed, current));
+    }
+
+    pub(crate) fn show_work(&self, work: &orbe_storage::Work) {
+        use orbe_core::delegation::ChatStatus;
+        use orbe_storage::Issue;
+
+        let mut parts = Vec::new();
+        if let Some(issue) = work.issue {
+            parts.push(
+                match issue {
+                    Issue::Failed => "Turn failed",
+                    Issue::Refused => "Request refused",
+                    Issue::Interrupted => "Turn interrupted",
+                    Issue::Unverified => "Unverified reply",
+                }
+                .to_owned(),
+            );
+        }
+        match work.replies.len() {
+            0 => {}
+            1 => parts.push("1 reply pending".into()),
+            count => parts.push(format!("{count} replies pending")),
+        }
+        match work.assignments.as_slice() {
+            [] => {}
+            [only] => {
+                let status = match only.status {
+                    ChatStatus::Unconfirmed => "Delivery unconfirmed",
+                    ChatStatus::Accepted => "Assignment accepted",
+                    ChatStatus::TimedOut => "Wait timed out",
+                    ChatStatus::Replied | ChatStatus::Shared => {
+                        "Coordinator replied · Workers unverified"
+                    }
+                    ChatStatus::Failed => "Coordinator failed",
+                    ChatStatus::Interrupted => "Coordinator interrupted",
+                    ChatStatus::Refused => "Assignment refused",
+                    ChatStatus::Fenced => "Chat replaced",
+                };
+                let project = only.project.as_ref().map_or("Orca", |p| p.name());
+                parts.push(format!("{project} · {status}"));
+            }
+            assignments => {
+                let mut pending = 0;
+                let mut replied = 0;
+                let mut failed = 0;
+                let mut uncertain = 0;
+                for assignment in assignments {
+                    match assignment.status {
+                        ChatStatus::Accepted | ChatStatus::TimedOut => pending += 1,
+                        ChatStatus::Replied | ChatStatus::Shared => replied += 1,
+                        ChatStatus::Unconfirmed => uncertain += 1,
+                        ChatStatus::Failed
+                        | ChatStatus::Interrupted
+                        | ChatStatus::Refused
+                        | ChatStatus::Fenced => failed += 1,
+                    }
+                }
+                parts.push("Orca".into());
+                for (count, label) in [
+                    (failed, "unsuccessful"),
+                    (uncertain, "unconfirmed"),
+                    (pending, "pending"),
+                    (replied, "coordinator replies · Workers unverified"),
+                ] {
+                    if count > 0 {
+                        parts.push(format!("{count} {label}"));
+                    }
+                }
+            }
+        }
+        if work.truncated {
+            parts.push("More in history".into());
+        }
+        self.summary.replace(parts.join(" · ").into());
+    }
+
+    pub(crate) fn ready_for_notice(&self) -> bool {
+        self.voice.get() == Voice::Ready
+    }
+
+    pub(crate) fn awaiting_decision(&self) -> bool {
+        self.review
+            .borrow()
+            .as_ref()
+            .is_some_and(|r| r.kind != Kind::Unconfirmed)
+    }
+
+    pub(crate) fn busy(&self) -> bool {
+        self.working.get() || self.incomplete.get() || self.review.borrow().is_some()
     }
 
     pub(crate) fn can_announce(&self) -> bool {
@@ -110,6 +201,10 @@ impl State {
         self.notice.set(Some("Turn failed"));
     }
 
+    pub(crate) fn reply_unavailable(&self) {
+        self.notice.set(Some("Reply unavailable"));
+    }
+
     pub(crate) fn read_failed(&self) {
         if !self.working.get() && self.notice.get().is_none() {
             self.notice.set(Some("Reply ready"));
@@ -123,6 +218,7 @@ impl State {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn matching_reply(&self, text: &str) -> Option<TurnId> {
         self.announcement
             .borrow()
@@ -170,6 +266,7 @@ impl State {
         let conversation = client.conversation();
         let working = conversation.active_turn().is_some();
         self.working.set(working);
+        self.incomplete.set(local.incomplete);
         if working {
             self.notice.set(None);
             self.announcement.replace(None);
@@ -211,6 +308,7 @@ impl State {
             Voice::Speaking => "Speaking",
             _ if self.review.borrow().is_some() => "Review",
             _ if self.working.get() => "Working",
+            _ if self.incomplete.get() => "Check history",
             Voice::Starting => "Starting",
             Voice::Ready => self.notice.get().unwrap_or("Ready"),
             Voice::Thinking => "Thinking",
@@ -297,7 +395,11 @@ impl Review {
         };
         Some(Self {
             id: request.id.clone(),
-            title,
+            title: if request.revised() {
+                "Request changed. Review it again."
+            } else {
+                title
+            },
             details,
             accept,
             kind: if decline {

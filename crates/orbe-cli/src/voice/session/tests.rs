@@ -162,7 +162,7 @@ async fn press<P: Provider, R: Router>(
 fn answer(message: &str) -> Answer {
     Answer {
         message: message.into(),
-        replayable: true,
+        turn: Some(TurnId::new("one").unwrap()),
     }
 }
 
@@ -272,7 +272,11 @@ async fn only_playback_of_the_matching_result_consumes_a_pending_announcement() 
             if route == Route::Work {
                 port.reply_ready(Some((id.clone(), "Done.".into())));
             }
-            request.reply.send(answer(result)).map_err(|_| "closed")?;
+            let mut answer = answer(result);
+            if result != "Done." {
+                answer.turn = Some(TurnId::new("other")?);
+            }
+            request.reply.send(answer).map_err(|_| "closed")?;
             Result::Ok(())
         };
         let mut timer = time::interval(POLL);
@@ -308,7 +312,14 @@ async fn fast_synthesis_cannot_overfill_the_fifteen_second_speaker_buffer() -> R
         script.events.push_back(Incoming::Samples(vec![1; 2400]));
     }
     script.events.push_back(Incoming::Idle);
-    let end = announce(&mut audio, &mut timer, ready(Ok(&mut script)), &port, true).await?;
+    let end = announce(
+        &mut audio,
+        &mut timer,
+        ready(Ok(&mut script)),
+        &port,
+        Some(&TurnId::new("test")?),
+    )
+    .await?;
     assert!(matches!(end, End::Finished));
     assert_eq!(audio.played.len(), 35 * 24_000);
     assert!(audio.peak < 15 * 24_000);
@@ -326,7 +337,14 @@ async fn a_long_announcement_finishes_and_a_stalled_connection_is_not_retried() 
         idle_at: Some(time::Instant::now() + RESPONSE_LIMIT + Duration::from_secs(1)),
         ..Script::default()
     };
-    let end = announce(&mut audio, &mut timer, ready(Ok(&mut script)), &port, true).await?;
+    let end = announce(
+        &mut audio,
+        &mut timer,
+        ready(Ok(&mut script)),
+        &port,
+        Some(&TurnId::new("test")?),
+    )
+    .await?;
     assert!(matches!(end, End::Finished));
     assert!(script.spoken);
     assert_eq!(audio.played, [1]);
@@ -334,7 +352,13 @@ async fn a_long_announcement_finishes_and_a_stalled_connection_is_not_retried() 
     let slow = pending::<Result<&mut Script>>();
     let end = timeout(
         CONNECT_LIMIT + POLL,
-        announce(&mut audio, &mut timer, slow, &port, true),
+        announce(
+            &mut audio,
+            &mut timer,
+            slow,
+            &port,
+            Some(&TurnId::new("test")?),
+        ),
     )
     .await??;
     assert!(matches!(end, End::Finished));
@@ -950,3 +974,52 @@ async fn a_failed_close_keeps_the_whole_answer_and_the_next_press() -> Result<()
 
 mod follow_up;
 mod web;
+
+#[tokio::test(start_paused = true)]
+async fn durable_playback_needs_a_complete_stream_and_an_empty_device() -> Result<()> {
+    let id = TurnId::new("one")?;
+    for (interrupt, failed) in [(true, false), (false, true), (false, false)] {
+        let port = Port::default();
+        let mut audio = Device {
+            idle_polls: 2,
+            ..Device::default()
+        };
+        if interrupt {
+            audio.events.push_back(Input::Press);
+        }
+        let mut script = Script {
+            events: [
+                Incoming::Samples(vec![1; 4800]),
+                if failed { call() } else { Incoming::Idle },
+            ]
+            .into(),
+            ..Script::default()
+        };
+        let end = announce(
+            &mut audio,
+            &mut time::interval(POLL),
+            ready(Ok(&mut script)),
+            &port,
+            Some(&id),
+        )
+        .await?;
+        assert_eq!(
+            matches!(
+                end,
+                End::Press {
+                    played: true,
+                    drained: false
+                }
+            ),
+            interrupt
+        );
+        let played = port.played.take();
+        if failed || interrupt {
+            assert_eq!(played, [] as [TurnId; 0]);
+        } else {
+            assert_eq!(played, std::slice::from_ref(&id));
+            assert!(!audio.speaking());
+        }
+    }
+    Ok(())
+}
