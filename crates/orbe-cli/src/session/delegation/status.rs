@@ -403,6 +403,8 @@ mod tests {
                 store,
                 session,
                 preview: None,
+                #[cfg(target_os = "macos")]
+                verification: None,
             },
             project,
         ))

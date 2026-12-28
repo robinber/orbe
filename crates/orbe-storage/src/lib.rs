@@ -50,6 +50,7 @@ pub enum Error {
 #[derive(Debug)]
 pub struct SqliteStore {
     pool: SqlitePool,
+    check_web_policy: bool,
 }
 
 impl SqliteStore {
@@ -72,7 +73,7 @@ impl SqliteStore {
         let version: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut *tx)
             .await?;
-        if !(0..=3).contains(&version) {
+        if !(0..=4).contains(&version) {
             return Err(Error::Schema(version));
         }
         if version == 0 {
@@ -90,8 +91,57 @@ impl SqliteStore {
                 .execute(&mut *tx)
                 .await?;
         }
+        if version < 4 {
+            sqlx::raw_sql(include_str!("../migrations/0004.sql"))
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            check_web_policy: false,
+        })
+    }
+
+    /// Share the same database while scoping the web policy check to this dispatch.
+    #[must_use]
+    pub fn for_dispatch(&self, check_web_policy: bool) -> Self {
+        Self {
+            pool: self.pool.clone(),
+            check_web_policy,
+        }
+    }
+
+    /// Return whether a web check is required but still lacks proof.
+    ///
+    /// # Errors
+    ///
+    /// Fails if SQLite cannot identify the exact request.
+    pub async fn needs_web_proof(&self, session: &SessionId, turn: &TurnId) -> Result<bool, Error> {
+        Ok(sqlx::query_scalar(
+            "SELECT web_verified IS 0 FROM requests WHERE session_id = ? AND turn_id = ?",
+        )
+        .bind(session.as_str())
+        .bind(turn.as_str())
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// Allow replay only after the completed turn's web activity has been checked.
+    ///
+    /// # Errors
+    ///
+    /// Fails for a missing, unfinished or ordinary request or a database error.
+    pub async fn confirm_web(&self, session: &SessionId, turn: &TurnId) -> Result<(), Error> {
+        let saved = sqlx::query(
+            "UPDATE requests SET web_verified = 1, updated_at = unixepoch()
+                WHERE session_id = ? AND turn_id = ? AND state = 'finished' AND web_verified = 0",
+        )
+        .bind(session.as_str())
+        .bind(turn.as_str())
+        .execute(&self.pool)
+        .await?;
+        require_one(&saved, Error::StaleRequest)
     }
 }
 
@@ -210,6 +260,13 @@ impl Storage for SqliteStore {
         .await?
         .ok_or(Error::Pending)?;
         let request = RequestId::new(id)?;
+        if self.check_web_policy {
+            let marked = sqlx::query("UPDATE requests SET web_verified = 0 WHERE id = ?")
+                .bind(request.as_str())
+                .execute(&mut *tx)
+                .await?;
+            require_one(&marked, Error::StaleRequest)?;
+        }
         tx.commit().await?;
         Ok((session, request))
     }

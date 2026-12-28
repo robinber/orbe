@@ -12,6 +12,7 @@ pub(super) struct Dialogue {
 
 pub(super) struct Exchange {
     pub(super) user: String,
+    from_tool: bool,
     // None means partial or unconfirmed playback. Never guess which words were heard.
     pub(super) reply: Option<String>,
 }
@@ -33,8 +34,13 @@ impl Exchange {
     pub(super) fn new(user: &str) -> Self {
         Self {
             user: excerpt(user),
+            from_tool: false,
             reply: None,
         }
+    }
+
+    pub(super) fn tool(&mut self) {
+        self.from_tool = true;
     }
 
     pub(super) fn spoken(&mut self, text: &str) {
@@ -42,6 +48,26 @@ impl Exchange {
             self.reply = Some(excerpt(text));
         }
     }
+}
+
+// A later Live echo does not make an earlier tool result public.
+pub(super) fn public_subject(recent: &[Exchange], subject: &str) -> bool {
+    let subject = subject.to_lowercase();
+    let mut found = false;
+    for entry in recent {
+        if entry.user.to_lowercase().contains(&subject)
+            || entry
+                .reply
+                .as_ref()
+                .is_some_and(|text| text.to_lowercase().contains(&subject))
+        {
+            if entry.from_tool {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
 }
 
 fn excerpt(text: &str) -> String {

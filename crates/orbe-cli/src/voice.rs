@@ -20,6 +20,8 @@ pub(super) use gemini::NOTICE;
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]
+pub(crate) mod search;
+#[cfg(target_os = "macos")]
 mod session;
 #[cfg(target_os = "macos")]
 use session::{Audio, Incoming, Input, Outgoing, Provider};
@@ -32,6 +34,10 @@ enum Intent {
     Ask,
     FollowUp(String),
     Inspect(View, Option<String>),
+    #[cfg(target_os = "macos")]
+    Verify(Option<String>, search::Requirement),
+    #[cfg(target_os = "macos")]
+    Offline(Option<String>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -54,6 +60,8 @@ pub(super) struct Port {
     superseded: Cell<bool>,
     #[cfg(target_os = "macos")]
     pub(super) capsule: crate::capsule::State,
+    #[cfg(target_os = "macos")]
+    search: search::Lookup,
 }
 
 impl Port {
@@ -146,17 +154,26 @@ impl Delivery {
             Intent::Inspect(view, project) => {
                 answer::inspect(client, local, view, project.as_deref(), text).await?
             }
-            Intent::Ask | Intent::FollowUp(_) if text.is_empty() || text.starts_with('/') => {
+            _ if text.is_empty() || text.starts_with('/') => {
                 let state = busy(client, local).unwrap_or("Voice cannot run controls.");
                 answer::Answer::notice(format!("Nothing sent. {state}"))
             }
-            Intent::Ask | Intent::FollowUp(_) => {
-                let context = match &intent {
-                    Intent::FollowUp(context) => Some(context.as_str()),
-                    _ => None,
+            _ => {
+                use orbe_codex::WebAccess;
+                let (context, web) = match &intent {
+                    Intent::FollowUp(context) => (Some(context.as_str()), WebAccess::Default),
+                    #[cfg(target_os = "macos")]
+                    Intent::Offline(context) => (context.as_deref(), WebAccess::Prohibited),
+                    #[cfg(target_os = "macos")]
+                    Intent::Verify(context, _) => (context.as_deref(), WebAccess::Required),
+                    _ => (None, WebAccess::Default),
                 };
-                match controls::message(client, local, text, context).await? {
+                match controls::message(client, local, text, context, web).await? {
                     Sent::Started(id) => {
+                        #[cfg(target_os = "macos")]
+                        if let Intent::Verify(_, requirement) = intent {
+                            local.verification = Some((id.clone(), requirement));
+                        }
                         writeln!(io::stderr(), "Voice submitted {text:?}")?;
                         self.turn = Some(id);
                         self.reply = Some(reply);
@@ -205,14 +222,28 @@ impl Delivery {
         } else {
             None
         };
-        if notify.is_none() && pending.as_ref().is_none_or(oneshot::Sender::is_closed) {
+        if notify.is_none()
+            && pending.as_ref().is_none_or(oneshot::Sender::is_closed)
+            && client.offline_search(id).is_none()
+        {
             return Ok(());
         }
         let answer = if status == Status::Completed {
-            answer::read(client, local, Some(id)).await?
+            answer::read(client, local, Some(id), notify).await?
         } else {
             answer::Answer::notice("Codex did not complete the request.")
         };
+        #[cfg(target_os = "macos")]
+        if !answer.replayable
+            && started_here
+            && client.web_results(id).is_some()
+            && let Some(port) = notify
+            && pending.as_ref().is_none_or(oneshot::Sender::is_closed)
+        {
+            port.search.notice.set(Some(
+                "Codex n’a pas pu confirmer cette réponse avec une source.",
+            ));
+        }
         // The socket can be interrupted between the function result and
         // the first audio sample. Keep the excerpt until playback starts.
         if answer.replayable
@@ -295,13 +326,15 @@ async fn listen(port: &Port) -> Result<()> {
         "Hold {shortcut:?} to speak. Use /voice off to stop."
     )?;
     let client = gemini::client()?;
-    Box::pin(session::listen(
-        audio,
-        port,
-        async |recent| gemini::connect(&client, recent).await,
-        async |text| gemini::read_aloud(&client, text).await,
-    ))
-    .await
+    tokio::select! {
+        result = search::run(port, gemini::Flash(&client)) => result,
+        result = Box::pin(session::listen(
+            audio,
+            port,
+            async |recent| gemini::connect(&client, recent).await,
+            async |text| gemini::read_aloud(&client, text).await,
+        )) => result,
+    }
 }
 
 #[cfg(not(target_os = "macos"))]

@@ -72,9 +72,9 @@ async fn scripted_turn(mut server: Server) -> Result<()> {
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0]["name"], "route_request");
     let parameters = &tools[0]["parameters"];
-    assert_eq!(parameters["properties"].as_object().unwrap().len(), 1);
+    assert_eq!(parameters["properties"].as_object().unwrap().len(), 3);
     assert_eq!(parameters["properties"]["project"]["type"], "string");
-    assert!(parameters.get("required").is_none());
+    assert_eq!(parameters["required"], json!(["source", "subject"]));
     let config = &start["generation_config"];
     assert_eq!(config["speech_config"][0]["language"], "fr");
     assert_eq!(
@@ -150,7 +150,9 @@ async fn french_manual_turn_round_trips_on_a_local_socket() -> Result<()> {
         client.send(Outgoing::Start).await?;
         client.send(Outgoing::Samples(vec![1, -1])).await?;
         client.send(Outgoing::End).await?;
-        assert!(matches!(client.next().await?, Incoming::Call { id, project: None } if id == "c"));
+        assert!(
+            matches!(client.next().await?, Incoming::Call { id, project: None, .. } if id == "c")
+        );
         assert!(matches!(client.next().await?, Incoming::Transcript(text) if text == "café"));
         client
             .send(Outgoing::Reply {
@@ -203,14 +205,14 @@ async fn a_second_user_transcript_invalidates_the_first_before_a_tool_call() -> 
 }
 
 #[tokio::test]
-async fn the_only_tool_argument_is_an_optional_project_selector() -> Result<()> {
+async fn the_project_selector_remains_optional_and_separate_from_web_hints() -> Result<()> {
     let (mut client, _server) = with_event(json!({
         "event_type": "function_call", "name": "route_request", "call_id": "read",
-        "arguments": {"project": "Atlas"}
+        "arguments": {"project": "Atlas", "source":"", "subject":""}
     }))
     .await?;
     assert!(
-        matches!(receive(&mut client).await?, Incoming::Call { project: Some(name), .. } if name == "Atlas")
+        matches!(receive(&mut client).await?, Incoming::Call { project: Some(name), source: None, subject: None, .. } if name == "Atlas")
     );
     Ok(())
 }
@@ -236,7 +238,10 @@ async fn each_mode_uses_the_same_call_and_only_local_answers_include_a_message()
             "event_type": "function_call", "name": "route_request", "call_id": "c", "arguments": {}
         }))
         .await?;
-        let Incoming::Call { id, project: None } = receive(&mut client).await? else {
+        let Incoming::Call {
+            id, project: None, ..
+        } = receive(&mut client).await?
+        else {
             panic!("expected a route request")
         };
         client.send(Outgoing::Reply { id, response }).await?;
@@ -257,7 +262,10 @@ async fn spoken_completion_cannot_authorize_another_task() -> Result<()> {
         "event_type": "function_call", "name": "route_request", "call_id": "first"
     }))
     .await?;
-    let Incoming::Call { id, project: None } = receive(&mut client).await? else {
+    let Incoming::Call {
+        id, project: None, ..
+    } = receive(&mut client).await?
+    else {
         panic!("expected a new question")
     };
     server
@@ -305,7 +313,10 @@ async fn only_well_formed_duplicates_end_just_the_current_press() -> Result<()> 
             "event_type": "function_call", "name": "route_request", "call_id": "first"
         }))
         .await?;
-        let Incoming::Call { id, project: None } = receive(&mut client).await? else {
+        let Incoming::Call {
+            id, project: None, ..
+        } = receive(&mut client).await?
+        else {
             panic!("expected a new question")
         };
         if !concurrent {

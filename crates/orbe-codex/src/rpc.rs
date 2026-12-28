@@ -180,6 +180,7 @@ mod tests {
             rejoined: false,
             streamed_items: HashSet::new(),
             line_item: None,
+            checked: None,
         };
         Ok((client, peer))
     }

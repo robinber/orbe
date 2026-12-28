@@ -12,6 +12,7 @@ use tokio::time::{self, Interval, MissedTickBehavior, timeout};
 
 use super::answer::Answer;
 use super::dialogue::{self, Dialogue, Exchange};
+use super::search::{Question, Requirement};
 use super::{Intent, Port, View};
 use crate::Result;
 
@@ -74,6 +75,10 @@ pub(super) enum Route {
     FollowUp,
     Status,
     Replay,
+    Lookup { linked: bool, named: bool },
+    Verify { linked: bool, named: bool },
+    Offline { linked: bool },
+    Conflict,
 }
 
 pub(super) enum Response {
@@ -99,7 +104,12 @@ pub(super) enum Incoming {
     Samples(Vec<i16>),
     Transcript(String),
     Spoken(String),
-    Call { id: String, project: Option<String> },
+    Call {
+        id: String,
+        project: Option<String>,
+        source: Option<String>,
+        subject: Option<String>,
+    },
     Interrupted,
     Idle,
 }
@@ -122,13 +132,41 @@ pub(super) async fn listen<P: Provider, R: Router, S: Speech>(
                 continue;
             }
             None => {
-                let Some((turn, text)) = port.capsule.take_announcement() else {
+                if port.capsule.can_announce() {
+                    let notice = port.search.notice.take();
+                    if let Some(text) = notice
+                        .map(str::to_owned)
+                        .or_else(|| port.search.announcement.take())
+                    {
+                        match announce(&mut audio, &mut timer, read_aloud(&text), port, false)
+                            .await?
+                        {
+                            End::Finished | End::Cancelled => continue,
+                            End::Press { played: false, .. } => {
+                                if let Some(message) = notice {
+                                    port.search.notice.set(Some(message));
+                                } else {
+                                    port.search.announcement.set(Some(text));
+                                }
+                            }
+                            End::Press { played: true, .. } => {}
+                        }
+                    } else if let Some((turn, text)) = port.capsule.take_announcement() {
+                        let sentence = format!("Réponse de Codex. {text}");
+                        match announce(&mut audio, &mut timer, read_aloud(&sentence), port, true)
+                            .await?
+                        {
+                            End::Finished | End::Cancelled => continue,
+                            End::Press { played: false, .. } => {
+                                port.reply_ready(Some((turn, text)));
+                            }
+                            End::Press { played: true, .. } => {}
+                        }
+                    } else {
+                        continue;
+                    }
+                } else {
                     continue;
-                };
-                match announce(&mut audio, &mut timer, read_aloud(&text), port).await? {
-                    End::Finished | End::Cancelled => continue,
-                    End::Press { played: false, .. } => port.reply_ready(Some((turn, text))),
-                    End::Press { played: true, .. } => {}
                 }
             }
             _ => continue,
@@ -172,6 +210,7 @@ async fn announce<S: Speech>(
     timer: &mut Interval,
     connect: impl Future<Output = Result<S>>,
     port: &Port,
+    codex: bool,
 ) -> Result<End> {
     let (speaker, playback) = mpsc::channel(2);
     let speech = async {
@@ -186,7 +225,9 @@ async fn announce<S: Speech>(
     let exchange = async {
         if !matches!(timeout(ANNOUNCEMENT_LIMIT, speech).await, Ok(Ok(()))) {
             // Leave the verified answer available for explicit replay. Do not retry.
-            port.reply_ready(None);
+            if codex {
+                port.capsule.read_failed();
+            }
             writeln!(io::stderr(), "Could not read the background reply aloud.")?;
         }
         Ok(())
@@ -281,8 +322,10 @@ async fn exchange<P: Provider, R: Router>(
         provider.send(Outgoing::Samples(pcm)).await?;
     }
     provider.send(Outgoing::End).await?;
-    if let Err(error) = respond(&mut provider, router, &speaker, port, recent, pending).await {
-        if error.is::<DuplicateCall>() {
+    match respond(&mut provider, router, &speaker, port, recent, pending).await {
+        Ok(false) => return Ok(()),
+        Ok(true) => {}
+        Err(error) if error.is::<DuplicateCall>() => {
             // Drop this socket without a second action. The next press starts fresh.
             writeln!(
                 io::stderr(),
@@ -290,7 +333,7 @@ async fn exchange<P: Provider, R: Router>(
             )?;
             return Ok(());
         }
-        return Err(error);
+        Err(error) => return Err(error),
     }
     // Closing the socket and draining queued audio must not race the response deadline.
     speaker.send(Playback::Limit(DRAIN_LIMIT)).await?;
@@ -312,8 +355,10 @@ async fn finish(provider: &mut impl Provider) -> Result<()> {
 const AMBIGUOUS: &str = "ambiguous voice request, please repeat";
 
 struct Routed {
-    id: String,
+    id: Option<String>,
     project: Option<String>,
+    source: Option<String>,
+    subject: Option<String>,
     text: String,
     route: Option<Route>,
 }
@@ -332,6 +377,8 @@ async fn classify(
     let mut request = None;
     let mut call = None;
     let mut spoken = None;
+    let mut early = Vec::new();
+    let mut overflow = false;
     let mut audio = false;
     let mut direct = false;
     while request.is_none() || (!direct && call.is_none()) {
@@ -339,15 +386,28 @@ async fn classify(
             biased;
             result = &mut decision => {
                 let (text, route): (String, _) = result;
-                if call.is_none() && route == Some(Route::Live) {
+                if !overflow && call.is_none() && route == Some(Route::Live) {
                     *pending = Some(Exchange::new(&text));
+                    if !early.is_empty() {
+                        speaker.send(Playback::Samples(std::mem::take(&mut early), None)).await?;
+                    }
                 }
                 request = Some((text, route));
             }
-            event = provider.next(), if !direct => match event? {
+            event = provider.next(), if !direct && (call.is_none() || router.is_some()) => match event? {
                 Incoming::Samples(pcm) => {
                     audio |= !pcm.is_empty();
-                    speaker.send(Playback::Samples(pcm, None)).await?;
+                    if pending.is_some() {
+                        speaker.send(Playback::Samples(pcm, None)).await?;
+                    } else if request.is_none() {
+                        // At most five seconds of speculative 24 kHz mono speech.
+                        if pcm.len() > 5 * 24_000 - early.len() {
+                            early.clear();
+                            overflow = true;
+                        } else if !overflow {
+                            early.extend(pcm);
+                        }
+                    }
                 }
                 Incoming::Spoken(text) if call.is_none() => spoken = Some(text),
                 Incoming::Transcript(text) if !text.trim().is_empty() => {
@@ -358,14 +418,14 @@ async fn classify(
                         (text, route)
                     }.fuse());
                 }
-                Incoming::Call { id, project } if call.is_none() => {
+                Incoming::Call { id, project, source, subject } if call.is_none() => {
                     *pending = None;
-                    call = Some((id, project));
+                    call = Some((id, project, source, subject));
                 }
                 Incoming::Idle if call.is_none() => {
                     // Wait for classification even if a direct answer finishes first.
                     // A status update must not displace the conversation topic.
-                    if router.is_some() || !audio {
+                    if router.is_some() {
                         *pending = None;
                         return Ok(None);
                     }
@@ -377,21 +437,87 @@ async fn classify(
             }
         }
     }
-    let Some((id, project)) = call else {
-        if let (Some(entry), Some(text)) = (pending, spoken) {
-            entry.spoken(&text);
-        }
-        return Ok(None);
-    };
     let (text, route) = request.ok_or(AMBIGUOUS)?;
+    let (id, project, source, subject) = match call {
+        Some((id, project, source, subject)) => (Some(id), project, source, subject),
+        None if route == Some(Route::Live) && audio && !overflow => {
+            if let (Some(entry), Some(text)) = (pending, spoken) {
+                entry.spoken(&text);
+            }
+            return Ok(None);
+        }
+        None => {
+            *pending = None;
+            (None, None, None, None)
+        }
+    };
     Ok(Some(Routed {
         id,
         project,
+        source,
+        subject,
         text,
         route,
     }))
 }
 
+fn lookup(port: &Port, mut question: Question, linked: bool, recent: &[Exchange]) {
+    if linked {
+        let subject = question.subject.as_deref().filter(|value| {
+            value.chars().count() <= 60
+                && value.split_whitespace().count() <= 5
+                && value
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '’' | '\''))
+                && dialogue::public_subject(recent, value)
+        });
+        if subject.is_none() {
+            port.search
+                .notice
+                .set(Some("Quel sujet public dois-je vérifier ?"));
+            return;
+        }
+    } else {
+        question.subject = None;
+    }
+    port.lookup(question);
+}
+
+// A separate speech request reads the verified excerpt. Ignore all Live output.
+async fn verify(
+    port: &Port,
+    speaker: &Sender<Playback>,
+    text: String,
+    source: Requirement,
+    linked: bool,
+    recent: &[Exchange],
+) -> Result<()> {
+    if linked && recent.is_empty() {
+        port.search
+            .notice
+            .set(Some("Quel sujet dois-je demander à Codex de vérifier ?"));
+        return Ok(());
+    }
+    let intent = Intent::Verify(
+        linked.then(|| dialogue::context(recent).to_string()),
+        source,
+    );
+    speaker
+        .send(Playback::Limit(ANSWER_LIMIT + RESPONSE_LIMIT))
+        .await?;
+    let notice = match timeout(ANSWER_LIMIT, port.submit(intent, text)).await {
+        Ok(Ok(reply)) if reply.replayable => None,
+        Ok(Ok(_)) => Some("Codex n’a pas pu confirmer cette réponse avec une source."),
+        Ok(Err(_)) => Some("Codex est occupé. La demande n’a pas été envoyée."),
+        Err(_) => Some("Codex n’a pas encore donné de réponse vérifiée."),
+    };
+    if notice.is_some() {
+        port.search.notice.set(notice);
+    }
+    Ok(())
+}
+
+// Web answers bypass Live entirely. Closing the socket cannot cancel an accepted search.
 async fn respond(
     provider: &mut impl Provider,
     router: impl Router,
@@ -399,64 +525,122 @@ async fn respond(
     port: &Port,
     recent: &[Exchange],
     pending: &mut Option<Exchange>,
-) -> Result<()> {
+) -> Result<bool> {
     let Some(Routed {
         id,
         project,
+        source,
+        subject,
         text,
         route,
     }) = classify(provider, router, speaker, recent, pending).await?
     else {
-        return Ok(());
+        return Ok(true);
     };
     port.superseded.set(false);
     let entry = Exchange::new(&text);
-    let submit = async |intent| {
+    let narrate = !matches!(route, Some(Route::Replay | Route::Offline { .. }));
+    let mut submit = async |intent, text| {
         let reply = port.submit(intent, text);
-        local_answer(provider, reply, speaker).await
+        local_answer(provider, reply, speaker, narrate).await
     };
     let response = match route {
+        Some(Route::Lookup { linked, named }) => {
+            let question = Question {
+                text,
+                subject,
+                source: Requirement::new(named, source.as_deref()),
+            };
+            lookup(port, question, linked, recent);
+            return Ok(false);
+        }
+        Some(Route::Verify { linked, named }) => {
+            let source = Requirement::new(named, source.as_deref());
+            verify(port, speaker, text, source, linked, recent).await?;
+            return Ok(false);
+        }
+        Some(Route::Conflict) => {
+            port.search.notice.set(Some(
+                "Dois-je vérifier cette information en ligne ou répondre sans recherche ?",
+            ));
+            return Ok(false);
+        }
+        _ if id.is_none() => {
+            port.search
+                .notice
+                .set(Some("Peux-tu reformuler ta demande ? Je n’ai rien envoyé."));
+            return Ok(true);
+        }
         Some(Route::Live) => Response::Conversation,
-        Some(Route::FollowUp) if recent.is_empty() => {
+        Some(Route::FollowUp | Route::Offline { linked: true }) if recent.is_empty() => {
             Response::Status("The reference is missing. Please specify it. Nothing sent.".into())
         }
-        Some(Route::Work | Route::FollowUp) => {
-            let intent = if route == Some(Route::FollowUp) {
+        Some(Route::Work | Route::FollowUp | Route::Offline { .. }) => {
+            let intent = if let Some(Route::Offline { linked }) = route {
+                Intent::Offline(linked.then(|| dialogue::context(recent).to_string()))
+            } else if route == Some(Route::FollowUp) {
                 Intent::FollowUp(dialogue::context(recent).to_string())
             } else {
                 Intent::Ask
             };
-            let answer = submit(intent).await?;
+            let answer = submit(intent, text).await?;
             if answer.replayable {
                 Response::Work(answer.message)
+            } else if matches!(route, Some(Route::Offline { .. })) {
+                port.search.notice.set(Some(
+                    "Je n’ai pas de réponse confirmée hors ligne de Codex.",
+                ));
+                return Ok(false);
             } else {
                 Response::Status(answer.message)
             }
         }
         Some(Route::Status) => Response::Status(
-            submit(Intent::Inspect(View::Status, project))
+            submit(Intent::Inspect(View::Status, project), text)
                 .await?
                 .message,
         ),
         Some(Route::Replay) if project.is_none() => {
-            let answer = submit(Intent::Inspect(View::LastAnswer, None)).await?;
-            if answer.replayable {
-                Response::Replay(answer.message)
-            } else {
-                Response::Status(answer.message)
+            let answer = submit(Intent::Inspect(View::LastAnswer, None), text).await?;
+            if !answer.replayable {
+                port.search
+                    .notice
+                    .set(Some("Je n’ai pas de réponse confirmée de Codex à relire."));
+                return Ok(false);
             }
+            Response::Replay(answer.message)
         }
-        Some(Route::Replay) | None => Response::Status(
-            "I could not route this request. Nothing sent. Please rephrase.".into(),
-        ),
+        Some(Route::Replay) | None => {
+            port.search
+                .notice
+                .set(Some("Peux-tu reformuler ta demande ? Je n’ai rien envoyé."));
+            return Ok(false);
+        }
     };
     if port.superseded.get() {
-        return Ok(());
+        return Ok(false);
     }
+    let id = id.ok_or(AMBIGUOUS)?;
+    relay(provider, speaker, port, id, response, entry, pending).await?;
+    Ok(true)
+}
+
+async fn relay(
+    provider: &mut impl Provider,
+    speaker: &Sender<Playback>,
+    port: &Port,
+    id: String,
+    response: Response,
+    mut entry: Exchange,
+    pending: &mut Option<Exchange>,
+) -> Result<()> {
     let turn = match &response {
         Response::Work(text) | Response::Replay(text) => port.capsule.matching_reply(text),
         Response::Status(_) | Response::Conversation => None,
     };
+    if matches!(response, Response::Work(_) | Response::Replay(_)) {
+        entry.tool();
+    }
     let remember = !matches!(response, Response::Status(_));
     provider.send(Outgoing::Reply { id, response }).await?;
     if remember {
@@ -469,11 +653,17 @@ async fn local_answer(
     provider: &mut impl Provider,
     reply: oneshot::Receiver<Answer>,
     speaker: &Sender<Playback>,
+    narrate: bool,
 ) -> Result<Answer> {
     speaker
         .send(Playback::Limit(ANSWER_LIMIT + RESPONSE_LIMIT))
         .await?;
-    let result = match timeout(ANSWER_LIMIT, wait(provider, reply, speaker)).await {
+    let result = match timeout(
+        ANSWER_LIMIT,
+        wait(provider, reply, narrate.then_some(speaker)),
+    )
+    .await
+    {
         Ok(result) => {
             result?.unwrap_or_else(|| Answer::notice("Orbe is busy. Nothing sent. Please repeat."))
         }
@@ -491,13 +681,15 @@ async fn local_answer(
 async fn wait(
     provider: &mut impl Provider,
     mut reply: oneshot::Receiver<Answer>,
-    speaker: &Sender<Playback>,
+    speaker: Option<&Sender<Playback>>,
 ) -> Result<Option<Answer>> {
     loop {
         tokio::select! {
             biased;
             event = provider.next() => match event? {
-                Incoming::Samples(pcm) => speaker.send(Playback::Samples(pcm, None)).await?,
+                Incoming::Samples(pcm) => if let Some(speaker) = speaker {
+                    speaker.send(Playback::Samples(pcm, None)).await?;
+                },
                 Incoming::Idle => {}
                 _ => return Err(AMBIGUOUS.into()),
             },
