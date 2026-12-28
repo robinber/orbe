@@ -126,7 +126,7 @@ async fn background_work_announces_only_a_verified_reply_unless_replayed_first()
                 state.set_voice(Voice::Ready);
                 assert_eq!(state.label(), notice);
                 if !replay_first {
-                    let announcement = state.take_announcement().map(|(_, text)| text);
+                    let announcement = state.take_announcement().map(|a| match a { Announcement::Reply(_, text) => text, Announcement::Report(_) => panic!("unexpected report") });
                     assert_eq!(announcement.as_deref(), (history == "first").then_some(expected));
                     assert!(state.take_announcement().is_none());
                 }
@@ -135,7 +135,7 @@ async fn background_work_announces_only_a_verified_reply_unless_replayed_first()
                 server.answer(history, "Tests passed.").await?;
                 assert_eq!(replay.await?.message, expected);
                 if replay_first {
-                    state.heard(&state.matching_reply(expected).unwrap());
+                    state.started(&state.matching_reply(expected).unwrap());
                 }
                 state.set_voice(Voice::Ready);
                 assert_eq!(state.label(), "Ready");
@@ -244,7 +244,7 @@ async fn finder_stays_open_after_a_failed_or_refused_request() -> Result<()> {
             assert_eq!(answer.await?.message, "Done");
             let turn = port.capsule.matching_reply("Done").unwrap();
             assert_eq!(turn.as_str(), "second");
-            port.capsule.heard(&turn);
+            port.capsule.started(&turn);
             assert!(port.capsule.take_announcement().is_none());
             clicks.send("/detach".into()).await?;
             clicks.closed().await;
@@ -689,7 +689,7 @@ fn web_sources_follow_the_announced_turn_and_failed_speech_preserves_a_newer_rep
     state.set_voice(Voice::Ready);
     let deferred = state.take_announcement().unwrap();
     assert_eq!(state.displayed_web().unwrap().label(), "example.org");
-    state.reply_ready(Some(deferred));
+    state.defer(deferred);
     state.show_web(Some(Display::Pending));
     assert!(state.take_announcement().is_none());
     assert!(matches!(
@@ -697,7 +697,7 @@ fn web_sources_follow_the_announced_turn_and_failed_speech_preserves_a_newer_rep
         Some(Display::Pending)
     ));
     state.show_web(Some(Display::Failed("Search unavailable")));
-    assert_eq!(state.take_announcement().unwrap().0, turn);
+    assert_eq!(state.take_announcement().unwrap().turn(), &turn);
     assert_eq!(state.displayed_web().unwrap().label(), "example.org");
     state.read_failed();
     assert_eq!(state.label(), "Reply ready");
@@ -705,7 +705,7 @@ fn web_sources_follow_the_announced_turn_and_failed_speech_preserves_a_newer_rep
     state.read_failed();
     assert_eq!(
         state.take_announcement(),
-        Some((turn, "New answer.".into()))
+        Some(Announcement::Reply(turn, "New answer.".into()))
     );
     Ok(())
 }
@@ -841,5 +841,52 @@ async fn incomplete_or_ambiguous_evidence_blocks_work_without_offering_release()
             request
         );
     }
+    Ok(())
+}
+
+impl State {
+    pub(crate) fn mock_decision(&self, pending: bool) {
+        self.review.replace(pending.then(|| {
+            Rc::new(Review {
+                kind: Kind::Decision,
+                ..Review::unconfirmed("review")
+            })
+        }));
+    }
+}
+
+#[test]
+fn announcement_identity_is_independent_of_text_and_restored_results_stay_silent() -> Result<()> {
+    let a = TurnId::new("one")?;
+    let b = TurnId::new("two")?;
+    let audit = TurnId::new("audit")?;
+    let work = orbe_storage::Work {
+        replies: vec![a.clone(), b.clone(), audit.clone()],
+        ..Default::default()
+    };
+    let state = State::default();
+    state.set_voice(Voice::Ready);
+    state.watch_report(audit.clone());
+    for id in [&a, &b, &a] {
+        state.reply_ready(Some((id.clone(), "Same answer".into())));
+    }
+    state.show_work(&work);
+    state.show_work(&work);
+    state.mock_decision(true);
+    assert!(state.take_announcement().is_none());
+    state.mock_decision(false);
+    assert_eq!(state.take_announcement().unwrap().turn(), &a);
+    state.started(&a);
+    assert_eq!(state.take_announcement().unwrap().turn(), &b);
+    state.started(&b);
+    assert_eq!(state.take_announcement(), Some(Announcement::Report(audit)));
+    state.show_work(&work);
+    assert!(state.take_announcement().is_none());
+
+    let restored = State::default();
+    restored.set_voice(Voice::Ready);
+    restored.show_work(&work);
+    assert!(restored.summary.borrow().contains("3 replies pending"));
+    assert!(restored.take_announcement().is_none());
     Ok(())
 }

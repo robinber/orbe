@@ -453,17 +453,14 @@ async fn an_unsent_call_stays_claimed_and_cannot_acquire_a_late_chat() -> Result
     Ok(())
 }
 
-#[tokio::test]
-async fn each_run_stays_with_one_receipt_across_restarts_and_stale_observations()
--> Result<(), Error> {
-    let root = tempdir()?;
-    let data = root.path().join("data");
-    let store = SqliteStore::open(&data).await?;
-    let conversation = project(&root, "main").await?;
+async fn record_two_assignments(
+    store: &SqliteStore,
+    conversation: &Conversation,
+) -> Result<ChatId, Error> {
     let workspace = Project::new("/Atlas", "instance")?;
     let chat = ChatId::new("same")?;
     for name in ["first", "second"] {
-        let (id, parent) = store.record_intent(&conversation).await?;
+        let (id, parent) = store.record_intent(conversation).await?;
         let turn = TurnId::new(name)?;
         let call = CallId::new(name)?;
         let receipt = ReceiptId::new(name)?;
@@ -486,6 +483,17 @@ async fn each_run_stays_with_one_receipt_across_restarts_and_stale_observations(
             .await?;
         store.finish_displayed(&id, &parent, &turn).await?;
     }
+    Ok(chat)
+}
+
+#[tokio::test]
+async fn each_run_stays_with_one_receipt_across_restarts_and_stale_observations()
+-> Result<(), Error> {
+    let root = tempdir()?;
+    let data = root.path().join("data");
+    let store = SqliteStore::open(&data).await?;
+    let conversation = project(&root, "main").await?;
+    let chat = record_two_assignments(&store, &conversation).await?;
     let id = store.load(conversation.workspace()).await?.unwrap().id;
     let work = store.work(&id).await?;
     let [first, second] = work.assignments.as_slice() else {
@@ -512,6 +520,9 @@ async fn each_run_stays_with_one_receipt_across_restarts_and_stale_observations(
             .await
             .is_err()
     );
+    // A coordinator reply or an incomplete run cannot acknowledge a result.
+    store.played(&id, &first.turn).await?;
+    assert_eq!(store.work(&id).await?.replies, [] as [TurnId; 0]);
     tasks.total = 5;
     tasks.completed = 5;
     tasks.failed = 0;
@@ -536,6 +547,13 @@ async fn each_run_stays_with_one_receipt_across_restarts_and_stale_observations(
 
     let store = SqliteStore::open(&data).await?;
     let work = store.work(&id).await?;
+    assert_eq!(work.replies, [first.turn.clone(), second.turn.clone()]);
+    store.played(&id, &first.turn).await?;
+    store.played(&id, &first.turn).await?;
+    assert_eq!(
+        store.work(&id).await?.replies,
+        std::slice::from_ref(&second.turn)
+    );
     assert_eq!(work.assignments[0].report, Some(ReportState::Ready));
     assert_ne!(work.assignments[0].progress, work.assignments[1].progress);
     assert_eq!(work.assignments[1].progress.as_ref(), Some(&tasks));
@@ -552,5 +570,6 @@ async fn each_run_stays_with_one_receipt_across_restarts_and_stale_observations(
         store.work(&id).await?.assignments[1].report,
         Some(ReportState::Ready)
     );
+    assert_eq!(store.work(&id).await?.replies, [] as [TurnId; 0]);
     Ok(())
 }

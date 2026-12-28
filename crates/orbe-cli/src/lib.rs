@@ -128,7 +128,11 @@ async fn restore_work(
         let work = local.work().await?;
         port.capsule.show_work(&work);
         // Restore a visible reference only. Reopening Orbe never starts speech.
-        if let Some(turn) = work.replies.first() {
+        if let Some(turn) = work
+            .replies
+            .iter()
+            .find(|turn| !work.assignments.iter().any(|a| a.turn == **turn))
+        {
             match client.result(turn).await {
                 Ok(Some(reply))
                     if reply.status == Status::Completed
@@ -171,13 +175,26 @@ async fn control(
         // A wake lookup can resolve delivery while this click is queued.
         return Ok(false);
     }
+    #[cfg(target_os = "macos")]
+    let approved = line
+        .strip_prefix("/approve ")
+        .and_then(|id| client.orca_call(id).ok())
+        .map(|proposal| proposal.call.clone());
     let outcome = controls::handle(client, local, line).await?;
     if line.starts_with("/approve ") {
         port.follow.notify_one();
     }
     #[cfg(target_os = "macos")]
     if voice {
-        port.capsule.show_work(&local.work().await?);
+        let work = local.work().await?;
+        if let Some(id) = approved
+            && let Some(saved) = work.assignments.iter().find(|saved| saved.call == id)
+            && saved.report.is_some()
+            && saved.receipt.is_some()
+        {
+            port.capsule.watch_report(saved.turn.clone());
+        }
+        port.capsule.show_work(&work);
     }
     #[cfg(not(target_os = "macos"))]
     let _ = (port, voice);

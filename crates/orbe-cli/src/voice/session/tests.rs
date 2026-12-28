@@ -163,6 +163,7 @@ fn answer(message: &str) -> Answer {
     Answer {
         message: message.into(),
         turn: Some(TurnId::new("one").unwrap()),
+        speech: false,
     }
 }
 
@@ -296,7 +297,7 @@ async fn only_playback_of_the_matching_result_consumes_a_pending_announcement() 
         assert!(matches!(script.sent.last(), Some(Outgoing::Reply { .. })));
         assert_eq!(
             port.capsule.take_announcement(),
-            pending.then_some((id, "Done.".into()))
+            pending.then_some(Announcement::Reply(id, "Done.".into()))
         );
     }
     Ok(())
@@ -1047,6 +1048,127 @@ async fn durable_playback_needs_a_complete_stream_and_an_empty_device() -> Resul
             assert_eq!(played, std::slice::from_ref(&id));
             assert!(!audio.speaking());
         }
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_arriving_during_connection_defers_the_first_sample() -> Result<()> {
+    let port = Port::default();
+    port.capsule.set_voice(crate::capsule::Voice::Ready);
+    let id = TurnId::new("report")?;
+    port.capsule.defer(Announcement::Report(id.clone()));
+    let reading = Reading::take(&port).unwrap();
+    let mut audio = Device::default();
+    let mut script = Script {
+        events: [Incoming::Samples(vec![1]), Incoming::Idle].into(),
+        ..Script::default()
+    };
+    let connect = async {
+        port.capsule.mock_decision(true);
+        Ok(&mut script)
+    };
+    let end = announce(
+        &mut audio,
+        &mut time::interval(POLL),
+        connect,
+        &port,
+        reading.turn(),
+    )
+    .await?;
+    assert!(matches!(end, End::Deferred));
+    assert!(!audio.playback_started && port.played.take().is_empty());
+    reading.defer(&port);
+    assert!(Reading::take(&port).is_none());
+    port.capsule.mock_decision(false);
+    assert_eq!(Reading::take(&port).unwrap().turn(), Some(&id));
+    assert!(Reading::take(&port).is_none());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn manual_read_claims_one_report_even_if_synthesis_fails() -> Result<()> {
+    let port = Port::default();
+    port.capsule.set_voice(crate::capsule::Voice::Ready);
+    let id = TurnId::new("report")?;
+    port.capsule.defer(Announcement::Report(id.clone()));
+    port.foreground
+        .set(Some(Answer::speech("Finding", Some(id.clone()))));
+    let reading = Reading::take(&port).unwrap();
+    assert_eq!(reading.text(&port).await?, "Finding");
+    let mut audio = Device::default();
+    audio.events.push_back(Input::Press);
+    let mut timer = time::interval(POLL);
+    let end = announce(
+        &mut audio,
+        &mut timer,
+        pending::<Result<&mut Script>>(),
+        &port,
+        reading.turn(),
+    )
+    .await?;
+    assert!(matches!(end, End::Press { played: false, .. }));
+    reading.defer(&port);
+    let next = Reading::take(&port).unwrap();
+    assert_eq!(next.turn(), Some(&id));
+    let failed = ready(Result::<&mut Script>::Err("disconnected".into()));
+    announce(&mut audio, &mut timer, failed, &port, next.turn()).await?;
+    assert!(!audio.playback_started && port.played.take().is_empty());
+    assert!(Reading::take(&port).is_none());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn audit_counts_and_findings_only_reach_the_speech_channel() -> Result<()> {
+    for route in [Route::Status, Route::PendingResult, Route::AuditResult] {
+        let port = Port::default();
+        port.capsule.set_voice(crate::capsule::Voice::Ready);
+        let request = port.ready();
+        let mut script = Script {
+            events: [
+                transcript(),
+                call(),
+                Incoming::Samples(vec![9]),
+                Incoming::Idle,
+            ]
+            .into(),
+            duplicate: Some(Duplicate::Replied),
+            ..Script::default()
+        };
+        let mut audio = microphone();
+        let mut dialogue = Dialogue::default();
+        let mut timer = time::interval(POLL);
+        let terminal = async {
+            let inspection = request.await?;
+            assert!(matches!(inspection.intent, Intent::Inspect(..)));
+            let id = (route != Route::Status).then(|| TurnId::new("parent").unwrap());
+            inspection
+                .reply
+                .send(Answer::speech("Private answer", id))
+                .map_err(|_| "closed")?;
+            Result::Ok(())
+        };
+        let connected = ready(Ok((&mut script, route)));
+        tokio::try_join!(
+            super::press(
+                &mut audio,
+                &mut timer,
+                |_: &[Exchange]| connected,
+                &port,
+                &mut dialogue
+            ),
+            terminal,
+        )?;
+        assert!(dialogue.recent().is_empty() && audio.played.is_empty());
+        assert!(
+            !script
+                .sent
+                .iter()
+                .any(|out| matches!(out, Outgoing::Reply { .. }))
+        );
+        let reading = Reading::take(&port).unwrap();
+        assert_eq!(reading.text(&port).await?, "Private answer");
+        assert_eq!(reading.turn().is_some(), route != Route::Status);
     }
     Ok(())
 }

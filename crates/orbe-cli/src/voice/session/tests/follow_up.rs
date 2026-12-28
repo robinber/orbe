@@ -206,6 +206,7 @@ async fn only_linked_work_carries_context_and_only_a_spoken_answer_can_replace_t
                             .to_string()
                     );
                     Answer {
+                        speech: false,
                         message: "Private tool result".into(),
                         turn: Some(TurnId::new("one")?),
                     }
