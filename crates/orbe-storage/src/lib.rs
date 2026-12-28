@@ -8,12 +8,13 @@ pub use work::{Completion, Issue, Work};
 
 use orbe_core::storage::{PendingRequest, RequestId, Session, SessionId, Storage};
 use orbe_core::{Conversation, ConversationError, ThreadId, TurnId};
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteQueryResult};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteQueryResult};
 use sqlx::{Row, SqlitePool};
 use std::io;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 use tokio::fs;
 
 /// Failures opening the store or applying a session transition.
@@ -62,9 +63,13 @@ impl SqliteStore {
     ///
     /// Fails for insecure files, inaccessible storage or unsupported schema versions.
     pub async fn open(directory: &Path) -> Result<Self, Error> {
+        // Keep rollback-journal mode explicit (matching single-writer crash
+        // semantics and the integration fixtures) with an explicit busy timeout.
         let options = SqliteConnectOptions::new()
             .filename(private_database(directory).await?)
-            .foreign_keys(true);
+            .foreign_keys(true)
+            .journal_mode(SqliteJournalMode::Delete)
+            .busy_timeout(Duration::from_secs(5));
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(options)
@@ -315,7 +320,7 @@ impl Storage for SqliteStore {
     ) -> Result<(SessionId, RequestId), Error> {
         let workspace = project_key(conversation.workspace()).await?;
         let thread = conversation.thread_id().as_str();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
             "INSERT INTO sessions (workspace, runtime, thread_id) VALUES (?, 'codex', ?)
              ON CONFLICT DO NOTHING",

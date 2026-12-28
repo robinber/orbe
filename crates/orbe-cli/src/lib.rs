@@ -180,7 +180,7 @@ async fn control(
         .strip_prefix("/approve ")
         .and_then(|id| client.orca_call(id).ok())
         .map(|proposal| proposal.call.clone());
-    let outcome = controls::handle(client, local, line).await?;
+    let outcome = controls::handle(client, local, line, finder).await?;
     if line.starts_with("/approve ") {
         port.follow.notify_one();
     }

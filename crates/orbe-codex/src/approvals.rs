@@ -1,6 +1,6 @@
 mod permissions;
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::hash::{BuildHasher, RandomState};
 use std::path::{Path, PathBuf};
@@ -126,12 +126,16 @@ impl Approval {
     }
 }
 
+const MAX_SEEN: usize = 1024;
+
 #[derive(Default)]
 pub(super) struct Approvals {
     finder: Option<permissions::Finder>,
     tokens: RandomState,
     seen: HashSet<Value>,
+    seen_order: VecDeque<Value>,
     calls: HashSet<CallId>,
+    calls_order: VecDeque<CallId>,
     pending: Vec<Approval>,
 }
 
@@ -151,10 +155,46 @@ impl Approvals {
         {
             return Err(Error::Protocol);
         }
-        if self.seen.len() >= 1024 && !self.seen.contains(id) {
-            return Err(Error::Overflow);
+        if self.seen.contains(id) {
+            return Ok(false);
         }
-        Ok(self.seen.insert(id.clone()))
+        if self.seen.len() >= MAX_SEEN {
+            // Evict the oldest already-resolved callback ID so long-lived
+            // connections never overflow; still reject a flood of open approvals.
+            let Some(pos) = self
+                .seen_order
+                .iter()
+                .position(|old| !self.pending.iter().any(|a| a.server_id == *old))
+            else {
+                return Err(Error::Overflow);
+            };
+            if let Some(evicted) = self.seen_order.remove(pos) {
+                self.seen.remove(&evicted);
+            }
+        }
+        self.seen.insert(id.clone());
+        self.seen_order.push_back(id.clone());
+        Ok(true)
+    }
+
+    fn remember_call(&mut self, call: &CallId) -> bool {
+        if self.calls.contains(call) {
+            return false;
+        }
+        if self.calls.len() >= MAX_SEEN
+            && let Some(pos) = self.calls_order.iter().position(|old| {
+                !self
+                    .pending
+                    .iter()
+                    .any(|a| a.orca.as_ref().is_some_and(|p| p.call == *old))
+            })
+            && let Some(evicted) = self.calls_order.remove(pos)
+        {
+            self.calls.remove(&evicted);
+        }
+        self.calls.insert(call.clone());
+        self.calls_order.push_back(call.clone());
+        true
     }
 
     fn token(&self, message: &Value) -> String {
@@ -199,6 +239,7 @@ impl Approvals {
                         && new.action != crate::OrcaAction::Status =>
                 {
                     self.calls.remove(&old.call);
+                    self.calls_order.retain(|id| id != &old.call);
                 }
                 (None, None)
                     if prior.write.is_some()
@@ -219,7 +260,7 @@ impl Approvals {
             finder.review(message, workspace, &mut approval);
         }
         if let Some(proposal) = &approval.orca
-            && !self.calls.insert(proposal.call.clone())
+            && !self.remember_call(&proposal.call)
         {
             self.pending
                 .retain(|a| a.orca.as_ref().is_none_or(|p| p.call != proposal.call));

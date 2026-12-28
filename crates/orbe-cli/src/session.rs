@@ -161,6 +161,10 @@ impl Local {
             return Ok(None);
         };
         if finished.is_some_and(|id| id != &found.id || found.status == Status::InProgress) {
+            if finder {
+                self.incomplete = true;
+                return Ok(None);
+            }
             return Err("history differs from the completed turn, reconnect to check again".into());
         }
         if request.turn.is_none() {
@@ -251,7 +255,12 @@ impl Local {
         (!self.incomplete && request.turn.is_none()).then_some(&request.id)
     }
 
-    pub(super) async fn abandon(&mut self, client: &mut Client, id: &str) -> Result<()> {
+    pub(super) async fn abandon(
+        &mut self,
+        client: &mut Client,
+        id: &str,
+        finder: bool,
+    ) -> Result<bool> {
         let Some(Session {
             id: session,
             pending: Some(request),
@@ -263,7 +272,31 @@ impl Local {
         if request.turn.is_some() || id != request.id.as_str() {
             return Err("expected the current unconfirmed request ID".into());
         }
-        if client.recover(request).await?.is_some() {
+        let found = match client.recover(request).await {
+            Err(
+                orbe_codex::Error::AmbiguousHistory
+                | orbe_codex::Error::IncompleteHistory
+                | orbe_codex::Error::Rejected(..)
+                | orbe_codex::Error::Conversation(orbe_core::ConversationError::TurnInProgress),
+            ) if finder => {
+                self.incomplete = true;
+                return Ok(false);
+            }
+            result => result?,
+        };
+        if let Some(found) = found {
+            if finder {
+                self.store
+                    .acknowledge(session, &request.id, &found.id)
+                    .await?;
+                if let Some(session) = &mut self.session
+                    && let Some(pending) = &mut session.pending
+                {
+                    pending.turn = Some(found.id.clone());
+                }
+                let _ = self.displayed(&found.id, found.status).await?;
+                return Ok(false);
+            }
             return Err("the send now appears in history, reconnect to recover it".into());
         }
         self.store.abandon(session, &request.id).await?;
@@ -274,7 +307,7 @@ impl Local {
             io::stderr(),
             "Request released. Reconnect to send another message."
         )?;
-        Ok(())
+        Ok(true)
     }
 
     // Only a matching pending request completes here. Other history is informational.

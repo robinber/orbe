@@ -75,7 +75,7 @@ impl SqliteStore {
         turn: &TurnId,
         completion: Completion,
     ) -> Result<TurnId, Error> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = sqlx::query(
             "UPDATE requests SET state = 'finished', outcome = ?1, updated_at = unixepoch(),
                playback = CASE WHEN playback = 'played' THEN playback
@@ -118,58 +118,76 @@ impl SqliteStore {
     ///
     /// Fails for invalid stored references or a database error.
     pub async fn work(&self, session: &SessionId) -> Result<Work, Error> {
-        let rows = sqlx::query(
-            "SELECT r.turn_id, r.outcome, r.playback, r.web_verified IS 0 AS unverified,
-                    r.rowid = (SELECT max(rowid) FROM requests WHERE session_id = ?1) AS latest, d.*
+        let mut work = Work::default();
+        if let Some(row) = sqlx::query(
+            "SELECT r.outcome, r.web_verified IS 0 AS unverified, d.status
              FROM requests r LEFT JOIN delegations d ON r.id = d.parent_id
-             WHERE r.session_id = ?1 AND (latest OR
-               (r.state = 'finished' AND r.playback = 'pending' AND r.outcome = 'completed')
-               OR (d.tracked = 1 AND d.status != 'not_sent'))
+             WHERE r.session_id = ?1
+             ORDER BY r.rowid DESC LIMIT 1",
+        )
+        .bind(session.as_str())
+        .fetch_optional(&self.pool)
+        .await?
+        {
+            let outcome = row.try_get::<Option<&str>, _>("outcome")?;
+            let unverified = row.try_get::<bool, _>("unverified")?;
+            let status = row.try_get::<Option<&str>, _>("status")?;
+            work.issue = match outcome {
+                Some("failed") => Some(Issue::Failed),
+                Some("refused") => Some(Issue::Refused),
+                Some("interrupted") => Some(Issue::Interrupted),
+                Some("completed") if unverified => Some(Issue::Unverified),
+                _ if status == Some("not_sent") => Some(Issue::Failed),
+                _ => None,
+            };
+        }
+
+        // Keep pending direct replies independent of tracked delegation volume
+        // and exclude permanently unverified web turns from the 256-item window.
+        let reply_rows = sqlx::query(
+            "SELECT r.rowid AS req_rowid, r.turn_id
+             FROM requests r LEFT JOIN delegations d ON r.id = d.parent_id
+             WHERE r.session_id = ?1 AND d.id IS NULL
+               AND r.state = 'finished' AND r.playback = 'pending'
+               AND r.outcome = 'completed' AND r.web_verified IS NOT 0
              ORDER BY r.rowid DESC LIMIT 257",
         )
         .bind(session.as_str())
         .fetch_all(&self.pool)
         .await?;
-        let mut work = Work {
-            truncated: rows.len() > 256,
-            ..Work::default()
-        };
-        for row in rows.into_iter().take(256).rev() {
-            let latest = row.try_get::<bool, _>("latest")?;
-            let outcome = row.try_get::<Option<&str>, _>("outcome")?;
-            let unverified = row.try_get::<bool, _>("unverified")?;
-            let status = row.try_get::<Option<&str>, _>("status")?;
-            if latest {
-                work.issue = match outcome {
-                    Some("failed") => Some(Issue::Failed),
-                    Some("refused") => Some(Issue::Refused),
-                    Some("interrupted") => Some(Issue::Interrupted),
-                    Some("completed") if unverified => Some(Issue::Unverified),
-                    _ if status == Some("not_sent") => Some(Issue::Failed),
-                    _ => None,
-                };
-            }
-            if let Some(status) = status {
-                if status != "not_sent" && row.try_get::<bool, _>("tracked")? {
-                    let assignment = delegation::decode(&row)?;
-                    // A delegated turn can never be a direct reply. Existing version 6
-                    // reports have NULL playback and remain available for manual reading.
-                    if assignment.report == Some(ReportState::Ready)
-                        && assignment.progress.is_some()
-                        && row.try_get::<Option<&str>, _>("playback")? != Some("played")
-                    {
-                        work.replies.push(assignment.turn.clone());
-                    }
-                    work.assignments.push(assignment);
-                }
-            } else if outcome == Some("completed")
-                && !unverified
-                && row.try_get::<Option<&str>, _>("playback")? == Some("pending")
-            {
-                work.replies
-                    .push(TurnId::new(row.try_get::<String, _>("turn_id")?)?);
-            }
+        work.truncated |= reply_rows.len() > 256;
+
+        let assignment_rows = sqlx::query(
+            "SELECT r.rowid AS req_rowid, r.turn_id, r.playback, d.*
+             FROM requests r JOIN delegations d ON r.id = d.parent_id
+             WHERE r.session_id = ?1 AND d.tracked = 1 AND d.status != 'not_sent'
+             ORDER BY r.rowid DESC LIMIT 257",
+        )
+        .bind(session.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+        work.truncated |= assignment_rows.len() > 256;
+
+        let mut replies: Vec<(i64, TurnId)> = Vec::new();
+        for row in reply_rows.into_iter().take(256) {
+            let rowid: i64 = row.try_get("req_rowid")?;
+            replies.push((rowid, TurnId::new(row.try_get::<String, _>("turn_id")?)?));
         }
+        for row in assignment_rows.into_iter().take(256).rev() {
+            let rowid: i64 = row.try_get("req_rowid")?;
+            let assignment = delegation::decode(&row)?;
+            // A delegated turn can never be a direct reply. Existing version 6
+            // reports have NULL playback and remain available for manual reading.
+            if assignment.report == Some(ReportState::Ready)
+                && assignment.progress.is_some()
+                && row.try_get::<Option<&str>, _>("playback")? != Some("played")
+            {
+                replies.push((rowid, assignment.turn.clone()));
+            }
+            work.assignments.push(assignment);
+        }
+        replies.sort_by_key(|(rowid, _)| *rowid);
+        work.replies = replies.into_iter().map(|(_, turn)| turn).collect();
         Ok(work)
     }
 

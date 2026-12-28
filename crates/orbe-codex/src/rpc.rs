@@ -19,6 +19,7 @@ pub(super) struct Rpc {
     socket: WebSocketStream<UnixStream>,
     next_id: u64,
     pending: VecDeque<Value>,
+    pending_bytes: VecDeque<usize>,
     buffered_bytes: usize,
 }
 
@@ -33,6 +34,7 @@ impl Rpc {
                 socket,
                 next_id: 1,
                 pending: VecDeque::new(),
+                pending_bytes: VecDeque::new(),
                 buffered_bytes: 0,
             };
             rpc.request(
@@ -99,15 +101,13 @@ impl Rpc {
     }
 
     fn buffer(&mut self, message: Value, bytes: usize) -> Result<(), Error> {
-        // Bound each backlog across successive RPCs until delivery catches up.
-        if self.pending.is_empty() {
-            self.buffered_bytes = 0;
-        }
+        // Bound the live unread backlog across successive RPCs.
         if bytes > MAX_BYTES - self.buffered_bytes || self.pending.len() >= 1024 {
             return Err(Error::Overflow);
         }
         self.buffered_bytes += bytes;
         self.pending.push_back(message);
+        self.pending_bytes.push_back(bytes);
         Ok(())
     }
 
@@ -134,6 +134,8 @@ impl Rpc {
 
     pub(super) async fn next(&mut self) -> Result<Value, Error> {
         if let Some(message) = self.pending.pop_front() {
+            let bytes = self.pending_bytes.pop_front().unwrap_or(0);
+            self.buffered_bytes = self.buffered_bytes.saturating_sub(bytes);
             return Ok(message);
         }
         let (message, _) = self.read().await?;
@@ -171,6 +173,7 @@ mod tests {
                 socket: WebSocketStream::from_raw_socket(socket, Role::Client, None).await,
                 next_id: 1,
                 pending: VecDeque::new(),
+                pending_bytes: VecDeque::new(),
                 buffered_bytes: 0,
             },
             conversation,
@@ -564,6 +567,89 @@ mod tests {
         ] {
             assert!(!Client::refused(&error));
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn buffered_bytes_tracks_live_backlog_across_partial_drains() -> Result<(), Error> {
+        let (mut client, _peer) = fixture().await?;
+        client
+            .rpc
+            .buffer(json!({"method": "m0"}), 3 * 1024 * 1024)?;
+        for index in 1..10 {
+            client
+                .rpc
+                .buffer(json!({"method": format!("m{index}")}), 3 * 1024 * 1024)?;
+            let _ = client.rpc.next().await?;
+            assert_eq!(client.rpc.buffered_bytes, 3 * 1024 * 1024);
+        }
+        assert!(matches!(
+            client.rpc.buffer(json!({"method": "big"}), 6 * 1024 * 1024),
+            Err(Error::Overflow)
+        ));
+        let _ = client.rpc.next().await?;
+        assert_eq!(client.rpc.buffered_bytes, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resolved_approval_ids_evict_fifo_while_open_floods_still_overflow() -> Result<(), Error>
+    {
+        let (mut client, _peer) = fixture().await?;
+        for id in 0..1100 {
+            assert!(!client.approvals.resolve(&json!(id))?);
+        }
+        assert!(client.approvals.resolve(&json!(1100)).is_ok());
+
+        let (mut flooded, _peer) = fixture().await?;
+        let turn = TurnId::new("turn")?;
+        for id in 0..1024_u32 {
+            assert!(
+                flooded
+                    .approvals
+                    .register(&request(id), &turn, std::path::Path::new("/project"))?
+                    .is_some()
+            );
+        }
+        assert!(matches!(
+            flooded
+                .approvals
+                .register(&request(1024), &turn, std::path::Path::new("/project")),
+            Err(Error::Overflow)
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recover_with_observing_active_turn_does_not_fail_on_older_match() -> Result<(), Error>
+    {
+        use futures_util::SinkExt;
+        use orbe_core::storage::{PendingRequest, RequestId};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let (mut client, peer) = fixture().await?;
+        let mut server = WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
+        let reply = json!({"id": 1, "result": {
+            "data": [
+                {"id": "turn", "status": "inProgress", "itemsView": "full", "items": []},
+                {"id": "older", "status": "completed", "itemsView": "full", "items": [
+                    {"type": "userMessage", "clientId": "intent"},
+                    {"type": "agentMessage", "text": "Done."}
+                ]}
+            ],
+            "nextCursor": null
+        }});
+        server.send(Message::text(reply.to_string())).await?;
+        let pending = PendingRequest {
+            id: RequestId::new("intent")?,
+            turn: None,
+        };
+        let found = client.recover(&pending).await?.unwrap();
+        assert_eq!(found.id.as_str(), "older");
+        assert_eq!(
+            client.conversation.active_turn().map(TurnId::as_str),
+            Some("turn")
+        );
         Ok(())
     }
 }

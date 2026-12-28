@@ -151,6 +151,7 @@ pub(super) async fn handle<'a>(
     client: &mut Client,
     local: &mut Local,
     line: &'a str,
+    finder: bool,
 ) -> Result<Outcome<'a>> {
     let text = line.trim();
     let (name, args) = text
@@ -199,8 +200,9 @@ pub(super) async fn handle<'a>(
             }
         }
         ("/abandon", id) if client.conversation().active_turn().is_none() && !id.is_empty() => {
-            local.abandon(client, id).await?;
-            return Ok(Outcome::Released);
+            if local.abandon(client, id, finder).await? {
+                return Ok(Outcome::Released);
+            }
         }
         _ if text.starts_with('/') => writeln!(io::stderr(), "{HELP}")?,
         _ => {
