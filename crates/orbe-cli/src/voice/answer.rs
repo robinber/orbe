@@ -48,7 +48,7 @@ pub(super) async fn inspect(
     if view != View::Status {
         return match turn {
             Some(state) => Ok(format!("{state} No confirmed answer is available yet.")),
-            None => read(client, local, local.last_displayed()).await,
+            None => Ok(read(client, local, local.last_displayed()).await?.message),
         };
     }
     let turn = turn.unwrap_or("Codex is idle.");
@@ -58,31 +58,45 @@ pub(super) async fn inspect(
     })
 }
 
+pub(super) struct Answer {
+    pub(super) message: String,
+    pub(super) replayable: bool,
+}
+
+impl Answer {
+    pub(super) fn notice(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            replayable: false,
+        }
+    }
+}
+
 pub(super) async fn read(
     client: &mut Client,
     local: &Local,
     expected: Option<&TurnId>,
-) -> Result<String> {
+) -> Result<Answer> {
     let Some(id) = expected else {
-        return Ok(MISSING.into());
+        return Ok(Answer::notice(MISSING));
     };
     let history = match client.history().await {
         Ok(history) => history,
         Err(Error::Rejected(..) | Error::IncompleteHistory | Error::AmbiguousHistory) => {
-            return Ok(MISSING.into());
+            return Ok(Answer::notice(MISSING));
         }
         Err(error) => return Err(error.into()),
     };
     let reply = match select(&history, id) {
         Ok(reply) => reply,
-        Err(reason) => return Ok(reason.into()),
+        Err(reason) => return Ok(Answer::notice(reason)),
     };
     // Completing a dispatch turn says nothing about the workers. Only a
     // later, separately requested answer can speak for Codex's analysis.
     if let Some(state) = local.delegation_status(Some(id)).await {
-        return Ok(delegation(state));
+        return Ok(Answer::notice(delegation(state)));
     }
-    Ok(reply.map_or_else(|| MISSING.into(), spoken))
+    Ok(reply.map_or_else(|| Answer::notice(MISSING), spoken))
 }
 
 fn select<'a>(
@@ -150,21 +164,26 @@ pub(super) fn delegation(state: DelegationStatus) -> String {
     result
 }
 
-fn spoken(reply: &str) -> String {
+fn spoken(reply: &str) -> Answer {
     let line = reply
         .trim_start()
         .lines()
         .next()
         .unwrap_or_default()
         .trim_end();
-    let Some((limit, _)) = line.char_indices().nth(EXCERPT_LIMIT) else {
-        return line.into();
+    let message = if let Some((limit, _)) = line.char_indices().nth(EXCERPT_LIMIT) {
+        // Keep non-breaking spaces intact and leave room for an ellipsis.
+        let Some((prefix, _)) = line[..limit].rsplit_once([' ', '\t']) else {
+            return Answer::notice("The answer is too long to read aloud.");
+        };
+        format!("{}…", prefix.trim_end())
+    } else {
+        line.into()
     };
-    // Keep non-breaking spaces intact and leave room for an ellipsis.
-    let Some((prefix, _)) = line[..limit].rsplit_once([' ', '\t']) else {
-        return "The answer is too long to read aloud.".into();
-    };
-    format!("{}…", prefix.trim_end())
+    Answer {
+        message,
+        replayable: true,
+    }
 }
 
 #[cfg(test)]
@@ -220,13 +239,15 @@ mod tests {
             "Use `git status` to check the branch.",
             "The tests pass. Deployment is pending.",
         ] {
-            assert_eq!(spoken(line), line);
+            let answer = spoken(line);
+            assert!(answer.replayable);
+            assert_eq!(answer.message, line);
         }
         assert_eq!(
-            spoken("1. Chiffre d’affaires : 743 €\n2. Articles : 27"),
+            spoken("1. Chiffre d’affaires : 743 €\n2. Articles : 27").message,
             "1. Chiffre d’affaires : 743 €"
         );
-        assert_eq!(spoken("\n  Résumé\r\nMore details."), "Résumé");
+        assert_eq!(spoken("\n  Résumé\r\nMore details.").message, "Résumé");
     }
 
     #[test]
@@ -262,16 +283,18 @@ mod tests {
     #[test]
     fn bounds_long_replies_at_a_word_boundary() {
         let exact = "é".repeat(280);
-        assert_eq!(spoken(&exact), exact);
-        assert_eq!(
-            spoken(&"é".repeat(281)),
-            "The answer is too long to read aloud."
-        );
+        assert_eq!(spoken(&exact).message, exact);
+        let oversized = spoken(&"é".repeat(281));
+        assert!(!oversized.replayable);
+        assert_eq!(oversized.message, "The answer is too long to read aloud.");
         let prefix = "é".repeat(278);
-        assert_eq!(spoken(&format!("{prefix} 12345 €")), format!("{prefix}…"));
+        assert_eq!(
+            spoken(&format!("{prefix} 12345 €")).message,
+            format!("{prefix}…")
+        );
         let prefix = "é".repeat(276);
         assert_eq!(
-            spoken(&format!("{prefix}\t1\u{202f}234 €")),
+            spoken(&format!("{prefix}\t1\u{202f}234 €")).message,
             format!("{prefix}…")
         );
     }

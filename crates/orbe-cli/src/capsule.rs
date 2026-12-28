@@ -33,13 +33,16 @@ pub(crate) struct State {
     voice: Cell<Voice>,
     level: Cell<f64>,
     working: Cell<bool>,
-    turn_failed: Cell<bool>,
+    notice: Cell<Option<&'static str>>,
     review: RefCell<Option<Rc<Review>>>,
     error: RefCell<Option<String>>,
 }
 
 impl State {
     pub(crate) fn set_voice(&self, voice: Voice) {
+        if voice == Voice::Listening {
+            self.notice.set(None);
+        }
         if self.voice.replace(voice) != voice || voice == Voice::Off {
             self.level.set(0.0);
             self.error.replace(None);
@@ -63,7 +66,11 @@ impl State {
     }
 
     pub(crate) fn turn_failed(&self) {
-        self.turn_failed.set(true);
+        self.notice.set(Some("Turn failed"));
+    }
+
+    pub(crate) fn reply_ready(&self) {
+        self.notice.set(Some("Reply ready"));
     }
 
     pub(crate) fn sync(&self, client: &Client, local: &Local, finder: bool) {
@@ -71,7 +78,7 @@ impl State {
         let working = conversation.active_turn().is_some();
         self.working.set(working);
         if working {
-            self.turn_failed.set(false);
+            self.notice.set(None);
         }
         let next = client.current_approval();
         // The CLI prints the release command instead.
@@ -111,8 +118,7 @@ impl State {
             _ if self.review.borrow().is_some() => "Review",
             _ if self.working.get() => "Working",
             Voice::Starting => "Starting",
-            Voice::Ready if self.turn_failed.get() => "Turn failed",
-            Voice::Ready => "Ready",
+            Voice::Ready => self.notice.get().unwrap_or("Ready"),
             Voice::Thinking => "Thinking",
             Voice::Off => "Voice off",
         }

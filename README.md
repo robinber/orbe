@@ -1,15 +1,15 @@
 # Orbe
 
-Orbe is a local agent for macOS. Open [Orbe.app](#open-orbe-from-finder) and speak French using Gemini Live. Each launch returns to your main conversation. Codex App Server provides reasoning and local tools, and Orbe shows requests for approval in the capsule.
+Orbe is a local agent for macOS. Open [Orbe.app](#open-orbe-from-finder) and speak French. Gemini Live answers everyday questions. Codex App Server handles personal context, project work and tools. Each launch returns to your main Codex conversation. Orbe shows requests for approval in the capsule.
 
 You can [find a local project](#find-a-local-project), ask Orbe to fix a problem and run tests from the main conversation. Orbe works directly by default. To [delegate a review](#delegate-a-review-to-orca), ask explicitly for Orca, delegation or orchestration. You can also [start the CLI](#start-a-conversation) in a project directory. Each directory keeps its own Codex thread, shared by text and optional voice. Text works without Orca or a Google account.
 
 ```text
-Terminal ─────────┐
-macOS capsule ────┤
-Gemini Live ──────┴─ Orbe → Codex App Server → Terminal and tools
-(optional)            ├── Local session references in SQLite
-                      └── Orca CLI → Coordinator chat (optional)
+Voice → Gemini Live → Orbe ↔ Gemini Decision 2 (current transcript)
+                       ├── Conversation → Gemini Live
+                       ├── Progress or replay → verified status or reply
+Terminal ──────────────┴── Work → Codex App Server → Terminal and tools
+                                    └── Orca CLI → Coordinator chat (optional)
 ```
 
 ## Open Orbe from Finder
@@ -61,7 +61,7 @@ Replies go to stdout. Status, diagnostics and permission prompts go to stderr. E
 
 ## Try voice on macOS
 
-**Voice shares data with Google.** Orbe sends the audio captured during each press, brief status messages and short excerpts of Codex replies. Orbe does not filter the contents of these excerpts. They can include sensitive text. Each press starts a separate Gemini Live exchange and can consume API quota. Orbe requests `store: false` and keeps no separate recording or transcript. See [Google’s retention guidance](https://aistudio.google.com/docs/zdr). Codex receives submitted requests in the active conversation. On new threads, Orbe asks Codex to start replies with a short plain sentence when the requested format allows it.
+**Voice shares data with Google.** Each press starts a separate Gemini Live exchange with `store: false`. Live receives the audio, brief status messages and short, unfiltered excerpts of Codex replies. These may contain sensitive text. Orbe sends only the current final transcript and fixed routing rules to Gemini Decision 2. Both services can consume API quota. Orbe keeps no separate recording or transcript and sends no conversation history to either service. See [Google’s retention guidance](https://aistudio.google.com/docs/zdr).
 
 Use a personal [Gemini API key](https://aistudio.google.com/apikey) with access to the Generative Language API. Store it once as a generic password in the macOS login Keychain, with service `orbe` and account `gemini`. The app and CLI read the same entry. For CLI setup, leave `-w` last so the command prompts for the value without putting it in your shell history.
 
@@ -72,11 +72,20 @@ security add-generic-password -s orbe -a gemini -w
 
 If macOS asks for microphone access, grant access and click **Retry voice** or type `/voice on`. Wait for **Ready · Orbe** in the menu bar. CLI voice shows the project name. Hold **Control + Shift + Space** to speak and release to end your turn. Pressing the shortcut during playback cuts off the spoken reply. To choose another shortcut, set `ORBE_VOICE_SHORTCUT` before launch, for example `Control+Shift+K`.
 
-Try asking in French for a short explanation, then ask a follow-up after reopening Orbe. The CLI shows the submitted transcript and the full reply. The app keeps the transcript and reply out of its standard streams. Use text only for projects whose replies must stay out of Gemini.
+Orbe starts Decision as soon as the transcript is final, while waiting for Live's single tool call. If routing fails or the choice is uncertain, Orbe asks you to rephrase and starts no work.
+
+| What you ask for | How Orbe answers |
+| --- | --- |
+| A greeting, calculation, translation or general explanation | Gemini Live answers directly. This exchange stays out of the Codex thread. |
+| Project access, work, findings or a fact from the Codex conversation | Orbe submits your original words to Codex in the active thread. |
+| Progress | Orbe checks the current turn or named assignment without starting a turn. |
+| An explicit repeat of the last Codex answer | Orbe checks the saved turn and reads a matching excerpt. |
+
+The CLI shows the transcript and the full Codex reply. The app keeps both out of its standard streams. Use text only for projects whose replies must stay out of Gemini. On new threads, Orbe asks Codex to start replies with a short plain sentence when the requested format allows it.
 
 Orbe keeps one Gemini Live tool call open for up to two minutes while Codex works. For a folder permission, click in the capsule and keep the voice exchange open to hear the answer. For other decisions, Orbe asks you to review the request. If the exchange ends before the work finishes, ask for the last answer later.
 
-- Ask for progress while a turn is active. Orbe will not queue or redirect another request.
+- Press again to ask a general question or check progress while Codex works. Orbe keeps the current turn running and queues no work. When a matching Codex reply becomes available in the background, the app shows **Reply ready** after the current speech ends. It waits for you to ask for a replay.
 - To hear a reply again, reopen voice and ask for the last answer. Orbe checks that the latest turn matches the saved result. It sends up to 280 characters from the first nonempty line without content filtering. That line can contain several sentences. Use the CLI to read full replies.
 - Review folder permissions and assignments in the capsule. The CLI also offers controls for commands. Voice cannot approve, decline, steer, interrupt or abandon work.
 
@@ -140,7 +149,7 @@ If the thread or server is inaccessible, check the socket and Codex account and 
 
 ## Roadmap
 
-V0 and V1 are implemented on macOS. The app supports V2 delegation across named local projects in one conversation. Each CLI client works in one project. See [verification](docs/verification.md#project-selection) for the scope of the checks. V3 through V5 are planned.
+V0 and V1 are implemented on macOS. The app supports V2 delegation across named local projects in one conversation. Each CLI client works in one project. Decision 2 now routes voice requests within the active conversation. Automatic session selection and V4 through V5 are planned. See [verification](docs/verification.md#project-selection) for the scope of the checks.
 
 | Milestone | Scope | How to verify it |
 | --- | --- | --- |

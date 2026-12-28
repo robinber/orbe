@@ -44,6 +44,7 @@ enum Close {
 #[derive(Default)]
 struct Script {
     events: VecDeque<Incoming>,
+    call_at: Option<time::Instant>,
     reply: Vec<Incoming>,
     sent: Vec<Outgoing>,
     stall: bool,
@@ -52,10 +53,6 @@ struct Script {
 }
 
 impl Provider for &mut Script {
-    fn connect() -> impl Future<Output = Result<Self>> {
-        ready(Err("offline".into()))
-    }
-
     async fn send(&mut self, message: Outgoing) -> Result<()> {
         if matches!(message, Outgoing::Reply { .. }) {
             self.events.extend(self.reply.drain(..));
@@ -71,6 +68,11 @@ impl Provider for &mut Script {
     }
 
     async fn next(&mut self) -> Result<Incoming> {
+        if matches!(self.events.front(), Some(Incoming::Call { .. }))
+            && let Some(at) = self.call_at
+        {
+            time::sleep_until(at).await;
+        }
         match self.events.pop_front() {
             Some(event) => Ok(event),
             None if self.duplicate == Some(Duplicate::Waiting) => Err(DuplicateCall.into()),
@@ -84,10 +86,25 @@ impl Provider for &mut Script {
     }
 }
 
+impl Router for Route {
+    fn decide(self, _: &str) -> impl Future<Output = Option<Route>> {
+        ready(Some(self))
+    }
+}
+
+struct Deferred(oneshot::Sender<String>, oneshot::Receiver<Option<Route>>);
+
+impl Router for Deferred {
+    async fn decide(self, text: &str) -> Option<Route> {
+        self.0.send(text.to_owned()).unwrap();
+        self.1.await.unwrap()
+    }
+}
+
 fn call() -> Incoming {
     Incoming::Call {
         id: "c".into(),
-        intent: Intent::Ask,
+        project: None,
     }
 }
 
@@ -105,6 +122,204 @@ fn microphone() -> Device {
         .into(),
         ..Device::default()
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn routing_overlaps_the_call_and_an_uncertain_answer_only_asks_for_clarification()
+-> Result<()> {
+    let port = Port::default();
+    let mut unused = port.ready();
+    let start = time::Instant::now();
+    let mut script = Script {
+        events: [transcript(), call()].into(),
+        call_at: Some(start + Duration::from_secs(1)),
+        reply: vec![Incoming::Samples(vec![1]), Incoming::Idle],
+        ..Script::default()
+    };
+    let (sent, text) = oneshot::channel();
+    let (release, outcome) = oneshot::channel();
+    let route = async {
+        assert_eq!(text.await?, "Épelle Orbe");
+        assert!(start.elapsed() < Duration::from_secs(1));
+        time::sleep(Duration::from_secs(1)).await;
+        release.send(None).unwrap();
+        Result::Ok(())
+    };
+    let mut audio = microphone();
+    let mut timer = time::interval(POLL);
+    let (restart, ()) = tokio::try_join!(
+        press(
+            &mut audio,
+            &mut timer,
+            ready(Ok((&mut script, Deferred(sent, outcome)))),
+            &port
+        ),
+        route
+    )?;
+    assert!(!restart);
+    assert!(start.elapsed() < Duration::from_millis(1100));
+    assert!(matches!(
+        unused.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(matches!(script.sent.as_slice(), [
+        Outgoing::Start, Outgoing::Samples(_), Outgoing::Samples(_),
+        Outgoing::End, Outgoing::Reply {response: Response::Status(message), ..}, Outgoing::Finish
+    ] if message.contains("Nothing sent")));
+    assert_eq!(audio.played, [1]);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_press_cancels_the_router_even_after_the_call() -> Result<()> {
+    let port = Port::default();
+    let mut unused = port.ready();
+    let (sent, text) = oneshot::channel();
+    let (release, outcome) = oneshot::channel();
+    let mut script = Script {
+        events: [call(), transcript()].into(),
+        ..Script::default()
+    };
+    let mut audio = microphone();
+    audio.events.push_back(Input::Press);
+    assert!(
+        press(
+            &mut audio,
+            &mut time::interval(POLL),
+            ready(Ok((&mut script, Deferred(sent, outcome)))),
+            &port
+        )
+        .await?
+    );
+    assert_eq!(text.await?, "Épelle Orbe");
+    assert!(release.send(Some(Route::Work)).is_err());
+    assert!(matches!(
+        unused.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(matches!(script.sent.last(), Some(Outgoing::End)));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_status_uses_the_project_supplied_by_the_voice_provider() -> Result<()> {
+    for (route, project, expected) in [
+        (
+            Route::Status,
+            Some("Atlas"),
+            Intent::Inspect(View::Status, Some("Atlas".into())),
+        ),
+        (Route::Replay, None, Intent::Inspect(View::LastAnswer, None)),
+        (Route::Work, Some("Atlas"), Intent::Ask),
+    ] {
+        let port = Port::default();
+        let request = port.ready();
+        let tool = Incoming::Call {
+            id: "c".into(),
+            project: project.map(str::to_owned),
+        };
+        let mut script = Script {
+            events: [tool, transcript()].into(),
+            reply: vec![Incoming::Idle],
+            ..Script::default()
+        };
+        let terminal = async {
+            let request = request.await?;
+            assert!(request.intent == expected);
+            assert_eq!(request.transcript, "Épelle Orbe");
+            request.reply.send("message".into())?;
+            Result::Ok(())
+        };
+        let mut audio = microphone();
+        let mut timer = time::interval(POLL);
+        tokio::try_join!(
+            press(
+                &mut audio,
+                &mut timer,
+                ready(Ok((&mut script, route))),
+                &port
+            ),
+            terminal
+        )?;
+        assert!(matches!(
+            (route, &script.sent[4]),
+            (
+                Route::Work,
+                Outgoing::Reply {
+                    response: Response::Work(_),
+                    ..
+                }
+            ) | (
+                Route::Status,
+                Outgoing::Reply {
+                    response: Response::Status(_),
+                    ..
+                }
+            ) | (
+                Route::Replay,
+                Outgoing::Reply {
+                    response: Response::Replay(_),
+                    ..
+                }
+            )
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_conversation_never_submits_or_inherits_an_answer_from_an_earlier_press() -> Result<()> {
+    let port = Port::default();
+    let request = port.ready();
+    let mut timer = time::interval(POLL);
+    let mut first = Script {
+        events: [call(), transcript()].into(),
+        ..Script::default()
+    };
+    let mut audio = microphone();
+    audio.events.push_back(Input::Press);
+    let terminal = async {
+        let accepted = request.await?;
+        assert!(accepted.intent == Intent::Ask && !accepted.reply.is_closed());
+        Result::Ok(accepted.reply)
+    };
+    let (restart, late) = tokio::try_join!(
+        press(
+            &mut audio,
+            &mut timer,
+            ready(Ok((&mut first, Route::Work))),
+            &port
+        ),
+        terminal
+    )?;
+    assert!(restart);
+    assert!(matches!(first.sent.last(), Some(Outgoing::End)));
+
+    let mut unused = port.ready();
+    let mut next = Script {
+        events: [Incoming::Transcript("Six fois neuf ?".into()), call()].into(),
+        reply: vec![Incoming::Samples(vec![54]), Incoming::Idle],
+        ..Script::default()
+    };
+    let mut audio = microphone();
+    press(
+        &mut audio,
+        &mut timer,
+        ready(Ok((&mut next, Route::Live))),
+        &port,
+    )
+    .await?;
+    assert!(late.send("previous answer".into()).is_err());
+    assert!(matches!(
+        unused.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert_eq!(audio.played, [54]);
+    assert!(matches!(next.sent.as_slice(), [
+        Outgoing::Start, Outgoing::Samples(_), Outgoing::Samples(_),
+        Outgoing::End, Outgoing::Reply {id, response: Response::Conversation}, Outgoing::Finish
+    ] if id == "c"));
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]
@@ -127,7 +342,7 @@ async fn preserves_early_syllables_and_accepts_either_event_order() -> Result<()
         script.reply = vec![Incoming::Samples(vec![-5, 5]), Incoming::Idle];
         let connect = async {
             time::sleep(Duration::from_secs(1)).await;
-            Ok(&mut script)
+            Ok((&mut script, Route::Work))
         };
         let port = Port::default();
         let request = port.ready();
@@ -145,7 +360,7 @@ async fn preserves_early_syllables_and_accepts_either_event_order() -> Result<()
         assert!(!restart);
         assert!(matches!(script.sent.as_slice(), [
             Outgoing::Start, Outgoing::Samples(first), Outgoing::Samples(last),
-            Outgoing::End, Outgoing::Reply {id, intent:Intent::Ask, result}, Outgoing::Finish
+            Outgoing::End, Outgoing::Reply {id, response:Response::Work(result)}, Outgoing::Finish
         ] if first == &[1] && last == &[2] && id == "c" && result == "answer"));
         assert_eq!(audio.played, [3, 4, -4, -5, 5]);
     }
@@ -179,7 +394,12 @@ async fn a_duplicate_before_or_after_the_result_ends_only_this_press() -> Result
         let mut timer = time::interval(POLL);
         let mut audio = microphone();
         tokio::try_join!(
-            press(&mut audio, &mut timer, ready(Ok(&mut script)), &port),
+            press(
+                &mut audio,
+                &mut timer,
+                ready(Ok((&mut script, Route::Work))),
+                &port
+            ),
             terminal
         )?;
         assert_eq!(
@@ -212,7 +432,7 @@ async fn a_long_turn_yields_one_timeout_result_and_discards_late_speech() -> Res
     press(
         &mut audio,
         &mut time::interval(POLL),
-        ready(Ok(&mut script)),
+        ready(Ok((&mut script, Route::Work))),
         &port,
     )
     .await?;
@@ -220,7 +440,7 @@ async fn a_long_turn_yields_one_timeout_result_and_discards_late_speech() -> Res
     assert!(request.await?.reply.send("late answer".into()).is_err());
     assert!(matches!(script.sent.as_slice(), [
         Outgoing::Start, Outgoing::Samples(_), Outgoing::Samples(_),
-        Outgoing::End, Outgoing::Reply {id, intent:Intent::Ask, result}, Outgoing::Finish
+        Outgoing::End, Outgoing::Reply {id, response:Response::Work(result)}, Outgoing::Finish
     ] if id == "c" && result == "The two-minute voice wait expired. No final answer yet. \
         No automatic follow-up. You can ask for progress."));
     assert_eq!(audio.played, [7]);
@@ -245,7 +465,12 @@ async fn typed_work_supersedes_an_already_queued_answer() -> Result<()> {
     let mut timer = time::interval(POLL);
     let mut audio = microphone();
     tokio::try_join!(
-        press(&mut audio, &mut timer, ready(Ok(&mut script)), &port),
+        press(
+            &mut audio,
+            &mut timer,
+            ready(Ok((&mut script, Route::Work))),
+            &port
+        ),
         terminal
     )?;
     assert_eq!(audio.played, Vec::<i16>::new());
@@ -275,7 +500,12 @@ async fn a_result_cannot_trigger_another_call() -> Result<()> {
     let mut timer = time::interval(POLL);
     let mut audio = microphone();
     let (result, terminal) = tokio::join!(
-        press(&mut audio, &mut timer, ready(Ok(&mut script)), &port),
+        press(
+            &mut audio,
+            &mut timer,
+            ready(Ok((&mut script, Route::Work))),
+            &port
+        ),
         terminal
     );
     terminal?;
@@ -307,7 +537,7 @@ async fn a_new_press_or_cancel_revokes_unconsumed_work() -> Result<()> {
         press(
             &mut audio,
             &mut time::interval(POLL),
-            ready(Ok(&mut script)),
+            ready(Ok((&mut script, Route::Work))),
             &port,
         )
         .await?;
@@ -336,7 +566,7 @@ async fn refuses_unpaired_or_ambiguous_calls_and_never_responds_twice() -> Resul
         let result = press(
             &mut microphone(),
             &mut time::interval(POLL),
-            ready(Ok(&mut script)),
+            ready(Ok((&mut script, Route::Work))),
             &Port::default(),
         )
         .await;
@@ -366,7 +596,7 @@ async fn a_stalled_upload_after_release_has_a_deadline() -> Result<()> {
         press(
             &mut audio,
             &mut timer,
-            ready(Ok(&mut script)),
+            ready(Ok((&mut script, Route::Work))),
             &Port::default(),
         ),
     )
@@ -390,7 +620,7 @@ async fn a_new_press_or_cancel_discards_in_flight_playback() -> Result<()> {
             press(
                 &mut audio,
                 &mut time::interval(POLL),
-                ready(Ok(&mut script)),
+                ready(Ok((&mut script, Route::Work))),
                 &Port::default(),
             )
             .await?,
@@ -409,7 +639,7 @@ async fn an_empty_tap_stays_local_and_keeps_voice_available() -> Result<()> {
         events: [Input::Samples(Vec::new()), Input::Release].into(),
         ..Device::default()
     };
-    let connect = pending::<Result<&mut Script>>();
+    let connect = pending::<Result<(&mut Script, Route)>>();
     assert!(
         !press(
             &mut audio,
@@ -428,7 +658,7 @@ async fn overflow_discards_the_utterance_instead_of_truncating_it() {
     audio
         .events
         .extend((0..=INPUT_BLOCKS).map(|_| Input::Samples(vec![0])));
-    let slow = pending::<Result<&mut Script>>();
+    let slow = pending::<Result<(&mut Script, Route)>>();
     let result = press(
         &mut audio,
         &mut time::interval(POLL),
@@ -462,7 +692,12 @@ async fn a_failed_close_keeps_the_whole_answer_and_the_next_press() -> Result<()
         let mut audio = microphone();
         // An error here would close the audio devices and turn voice off.
         let (restart, ()) = tokio::try_join!(
-            press(&mut audio, &mut timer, ready(Ok(&mut script)), &port),
+            press(
+                &mut audio,
+                &mut timer,
+                ready(Ok((&mut script, Route::Work))),
+                &port
+            ),
             terminal
         )?;
         assert!(!restart);
