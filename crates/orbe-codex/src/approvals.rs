@@ -39,6 +39,8 @@ pub struct Approval {
     write: Option<permissions::Write>,
     refusal: Option<Value>,
     server_id: Value,
+    callback: String,
+    committed: bool,
 }
 
 impl fmt::Debug for Approval {
@@ -86,6 +88,8 @@ impl Approval {
             && params["networkApprovalContext"].is_null()
             && params["proposedNetworkPolicyAmendments"].is_null();
         Self {
+            callback: id.clone(),
+            committed: false,
             id,
             turn: turn.clone(),
             command: command.map(str::to_owned),
@@ -102,6 +106,12 @@ impl Approval {
             orca,
             server_id: message["id"].clone(),
         }
+    }
+
+    /// True if the pending callback or its verified local target has changed.
+    #[must_use]
+    pub fn revised(&self) -> bool {
+        self.callback != self.id
     }
 
     fn result(&self, decision: Decision) -> Result<Value, Error> {
@@ -169,21 +179,42 @@ impl Approvals {
         }
         let token = self.token(message);
         let server_id = &message["id"];
+        let mut approval = Approval::parse(message, token, turn, workspace);
         if !self.remember(server_id)? {
-            if self
-                .pending
-                .iter()
-                .any(|a| a.server_id == *server_id && a.id != token)
-            {
-                self.resolve(server_id)?;
+            let Some(index) = self.pending.iter().position(|a| a.server_id == *server_id) else {
+                return Ok(None);
+            };
+            if self.pending[index].callback == approval.callback {
+                return Ok(None);
+            }
+            // Only a still-open proposal can be amended. Never reopen a decision.
+            let prior = self.pending.remove(index);
+            if prior.committed || prior.refusal.is_some() {
                 return Err(Error::Protocol);
             }
-            return Ok(None);
+            match (&prior.orca, &approval.orca) {
+                (Some(old), Some(new))
+                    if old.call == new.call
+                        && old.action != crate::OrcaAction::Status
+                        && new.action != crate::OrcaAction::Status =>
+                {
+                    self.calls.remove(&old.call);
+                }
+                (None, None)
+                    if prior.write.is_some()
+                        && message["method"] == "item/permissions/requestApproval" => {}
+                (None, None) if prior.command.is_some() && approval.command.is_some() => {}
+                _ => return Err(Error::Protocol),
+            }
+            // A -> B -> A still requires a third decision.
+            approval.id = format!(
+                "{:016x}",
+                self.tokens.hash_one((&prior.id, &approval.callback))
+            );
         }
-        if self.pending.iter().any(|a| a.id == token) {
+        if self.pending.iter().any(|a| a.id == approval.id) {
             return Err(Error::Protocol);
         }
-        let mut approval = Approval::parse(message, token, turn, workspace);
         if let Some(finder) = &mut self.finder {
             finder.review(message, workspace, &mut approval);
         }
@@ -251,7 +282,7 @@ impl Client {
         self.check_turn(&approval.turn)?;
         if self.rpc.queued().any(|message| {
             if message["id"] == approval.server_id {
-                return self.approvals.token(message) != approval.id;
+                return self.approvals.token(message) != approval.callback;
             }
             approval.orca.as_ref().is_some_and(|proposal| {
                 message["method"] == "item/tool/call"
@@ -270,6 +301,31 @@ impl Client {
         self.rpc.reply(server_id, result).await
     }
 
+    fn renew(&mut self, id: &str) -> Result<String, Error> {
+        let fresh = format!("{:016x}", self.approvals.tokens.hash_one(id));
+        if self.approvals.pending.iter().any(|a| a.id == fresh) {
+            return Err(Error::Protocol);
+        }
+        let approval = self
+            .approvals
+            .pending
+            .iter_mut()
+            .find(|a| a.id == id)
+            .ok_or(Error::StaleApproval)?;
+        approval.id.clone_from(&fresh);
+        Ok(fresh)
+    }
+
+    /// Require a fresh decision after the registered local destination changed.
+    ///
+    /// # Errors
+    ///
+    /// Rejects stale callbacks and mismatched tool calls.
+    pub async fn revise_orca(&mut self, id: &str, call: &CallId) -> Result<String, Error> {
+        self.pending_orca(id, call).await?;
+        self.renew(id)
+    }
+
     /// Reply once to the exact callback shown to the user.
     ///
     /// # Errors
@@ -278,6 +334,19 @@ impl Client {
     /// fails, reconnect to check the outcome before making another decision.
     pub async fn decide(&mut self, id: &str, decision: Decision) -> Result<(), Error> {
         self.rpc.drain_ready().await?;
+        self.checked_approval(id)?;
+        if decision == Decision::AcceptOnce
+            && let Some(write) = self
+                .approvals
+                .pending
+                .iter_mut()
+                .find(|a| a.id == id)
+                .and_then(|a| a.write.as_mut())
+            && write.refresh()
+        {
+            self.renew(id)?;
+            return Err(Error::StaleApproval);
+        }
         let approval = self.checked_approval(id)?;
         self.answer(approval.server_id.clone(), approval.result(decision)?)
             .await
@@ -319,13 +388,22 @@ impl Client {
         Ok(approval.server_id.clone())
     }
 
-    /// Recheck a proposal immediately before each external side effect.
+    /// Commit to this proposal immediately before an external side effect.
+    /// Later changes cannot reopen the callback for another approval.
     ///
     /// # Errors
     ///
     /// Fails if the connection, request, call or turn is no longer valid.
     pub async fn check_orca(&mut self, id: &str, call: &CallId) -> Result<(), Error> {
-        self.pending_orca(id, call).await.map(drop)
+        self.pending_orca(id, call).await?;
+        let approval = self
+            .approvals
+            .pending
+            .iter_mut()
+            .find(|a| a.id == id)
+            .ok_or(Error::StaleApproval)?;
+        approval.committed = true;
+        Ok(())
     }
 
     /// Return the outcome for this exact proposal once. No external work runs here.
@@ -463,10 +541,15 @@ mod tests {
             reconnected.pending.first().ok_or(Error::Protocol)?.id,
             token
         );
-        let mut changed = first;
+        let initial = reconnected.pending[0].id.clone();
+        let mut changed = first.clone();
         changed["params"]["command"] = json!("different");
-        assert!(reconnected.register(&changed, &turn, workspace).is_err());
-        assert!(reconnected.pending.is_empty());
+        assert!(reconnected.register(&changed, &turn, workspace)?.is_some());
+        assert_eq!(reconnected.pending.len(), 1);
+        assert!(reconnected.pending[0].revised());
+        assert_ne!(reconnected.pending[0].id, initial);
+        assert!(reconnected.register(&first, &turn, workspace)?.is_some());
+        assert_ne!(reconnected.pending[0].id, initial);
         Ok(())
     }
 }

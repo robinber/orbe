@@ -532,6 +532,20 @@ async fn reject_escalations(server: &mut Server, turn: &str, cwd: &Path) -> Resu
     Ok(())
 }
 
+async fn decline_replacement(state: &State, clicks: &Sender<String>, card: &Review) -> Result<()> {
+    let revised = loop {
+        let current = review(state, "Fix the calculation").await;
+        if current.id != card.id {
+            break current;
+        }
+        tokio::task::yield_now().await;
+    };
+    assert!(revised.title.contains("changed"));
+    clicks.send(card.action(true).unwrap()).await?;
+    clicks.send(revised.action(false).unwrap()).await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn finder_keeps_the_spoken_answer_after_a_project_write_decision() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -559,6 +573,9 @@ async fn finder_keeps_the_spoken_answer_after_a_project_write_decision() -> Resu
         let (switch, mut enabled) = watch::channel(false);
         let verify = async {
             let mut server = Server::connect(&listener, &cwd, resume, "on-request").await?;
+            if resume {
+                server.answer("first", "Tests passed.").await?;
+            }
             enabled.changed().await?;
             let mut reply = crate::voice::tests::ask(&port, "Fix the Atlas test");
             start_direct(&mut server, turn, resume).await?;
@@ -581,6 +598,9 @@ async fn finder_keeps_the_spoken_answer_after_a_project_write_decision() -> Resu
                 std::fs::create_dir(&project)?;
             }
             clicks.send(card.action(accept).unwrap()).await?;
+            if replace {
+                decline_replacement(&port.capsule, &clicks, &card).await?;
+            }
             let response = server.frame().await?;
             let expected = if accept && !replace {
                 permissions
@@ -687,5 +707,139 @@ fn web_sources_follow_the_announced_turn_and_failed_speech_preserves_a_newer_rep
         state.take_announcement(),
         Some((turn, "New answer.".into()))
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_wake_receipt_invalidates_an_already_queued_release_click() -> Result<()> {
+    let finder = Finder::new()?;
+    let store = SqliteStore::open(&finder.directory).await?;
+    let main = Conversation::new(ThreadId::new("session")?, finder.cwd.clone());
+    let (_, request) = store.record_intent(&main).await?;
+    finder
+        .run(async |port, clicks, mut enabled| {
+            let mut server =
+                Server::connect(&finder.listener, &finder.cwd, true, "on-request").await?;
+            server.answer("other", "Unrelated").await?;
+            enabled.changed().await?;
+            let card = review(&port.capsule, "could not confirm").await;
+            port.wake.notify_one();
+            let lookup = server.frame().await?;
+            assert_eq!(lookup["method"], "thread/turns/list");
+            clicks.send(card.action(true).unwrap()).await?;
+            server
+                .send(json!({"id":lookup["id"], "result":{
+                    "data":[{"id":"recovered", "status":"completed","itemsView":"full","items":[
+                        {"type":"userMessage","clientId":request.as_str()},
+                        {"type":"agentMessage","text":"Complete."}
+                    ]}], "nextCursor":null
+                }}))
+                .await?;
+            while port.capsule.review.borrow().is_some() {
+                tokio::task::yield_now().await;
+            }
+            let status = crate::voice::tests::status(port).await?;
+            assert!(status.message.contains("idle"));
+            clicks.send("/detach".into()).await?;
+            clicks.closed().await;
+            Ok(())
+        })
+        .await?;
+    let saved = store.load(&finder.cwd).await?.unwrap();
+    assert_eq!(saved.last_displayed, Some(TurnId::new("recovered")?));
+    assert_eq!(saved.pending, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn restores_one_older_voice_reply_beyond_the_latest_page_without_speaking_or_resending()
+-> Result<()> {
+    let finder = Finder::new()?;
+    let store = SqliteStore::open(&finder.directory).await?;
+    let main = Conversation::new(ThreadId::new("session")?, finder.cwd.clone());
+    let (session, request) = store.for_dispatch(false).record_intent(&main).await?;
+    let old = TurnId::new("older")?;
+    store.acknowledge(&session, &request, &old).await?;
+    store.finish_displayed(&session, &request, &old).await?;
+    let (_, newer) = store.record_intent(&main).await?;
+    let current = TurnId::new("first")?;
+    store.acknowledge(&session, &newer, &current).await?;
+    store.finish_displayed(&session, &newer, &current).await?;
+    finder.run(async |port, clicks, mut enabled| {
+        let mut server = Server::connect(&finder.listener, &finder.cwd, true, "on-request").await?;
+        let page: Vec<_> = (0..8).map(|id| json!({"id":format!("later-{id}"),"status":"completed","itemsView":"full","items":[
+            {"type":"agentMessage","text":"Wrong reply."}
+        ]})).collect();
+        server.reply("thread/turns/list", json!({"data":page,"nextCursor":"older-page"})).await?;
+        let next = server.frame().await?;
+        assert_eq!(next["method"], "thread/turns/list");
+        assert_eq!(next["params"]["threadId"], "session");
+        assert_eq!(next["params"]["limit"], 8);
+        assert_eq!(next["params"]["cursor"], "older-page");
+        server.send(json!({"id":next["id"],"result":{"data":[{"id":"older","status":"completed","itemsView":"full","items":[
+            {"type":"agentMessage","text":"Earlier reply."}
+        ]}],"nextCursor":null}})).await?;
+        enabled.changed().await?;
+        let state = &port.capsule;
+        state.set_voice(Voice::Ready);
+        assert_eq!(state.label(), "Reply ready");
+        assert_eq!(&**state.summary.borrow(), "1 reply pending");
+        assert!(state.take_announcement().is_none());
+        let reply = crate::voice::tests::replay(port);
+        server.answer("first", "Latest.").await?;
+        assert_eq!(reply.await?.message, "Latest.");
+        clicks.send("/detach".into()).await?;
+        clicks.closed().await;
+        Ok(())
+    }).await?;
+    assert_eq!(store.work(&session).await?.replies, [old]);
+    assert_eq!(
+        store.load(&finder.cwd).await?.unwrap().last_displayed,
+        Some(current)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn incomplete_or_ambiguous_evidence_blocks_work_without_offering_release() -> Result<()> {
+    for confirmed in [true, false] {
+        let finder = Finder::new()?;
+        let store = SqliteStore::open(&finder.directory).await?;
+        let main = Conversation::new(ThreadId::new("session")?, finder.cwd.clone());
+        let (session, request) = store.record_intent(&main).await?;
+        if confirmed {
+            store
+                .acknowledge(&session, &request, &TurnId::new("missing")?)
+                .await?;
+        }
+        finder
+            .run(async |port, clicks, mut enabled| {
+                let mut server =
+                    Server::connect(&finder.listener, &finder.cwd, true, "on-request").await?;
+                let entry = json!({"id":"other","status":"completed","itemsView":"full","items":[
+                    {"type":"userMessage","clientId":request.as_str()}
+                ]});
+                server
+                    .reply(
+                        "thread/turns/list",
+                        json!({"data":[entry,entry],"nextCursor":null}),
+                    )
+                    .await?;
+                enabled.changed().await?;
+                port.capsule.set_voice(Voice::Ready);
+                assert_eq!(port.capsule.label(), "Check history");
+                assert!(port.capsule.review.borrow().is_none());
+                let response = crate::voice::tests::ask(port, "Another job").await?;
+                assert!(response.message.contains("No new request was sent"));
+                clicks.send("/detach".into()).await?;
+                clicks.closed().await;
+                Ok(())
+            })
+            .await?;
+        assert_eq!(
+            store.load(&finder.cwd).await?.unwrap().pending.unwrap().id,
+            request
+        );
+    }
     Ok(())
 }

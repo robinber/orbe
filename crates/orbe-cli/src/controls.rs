@@ -8,7 +8,19 @@ use crate::{Result, display};
 
 pub(super) const HELP: &str = "Use /status, /history, /steer TEXT, /interrupt, /approve ID, /decline ID or /detach.\nWith --voice, use /voice off or /voice on.";
 
-pub(super) fn approval(request: &Approval) -> io::Result<()> {
+pub(super) async fn review(client: &mut Client, local: &mut Local) -> Result<()> {
+    if let Some(request) = client.approvals().last() {
+        if request.orca.is_some() {
+            let id = request.id.clone();
+            local.orca_request(client, &id).await?;
+        } else {
+            approval(request)?;
+        }
+    }
+    Ok(())
+}
+
+fn approval(request: &Approval) -> io::Result<()> {
     let mut out = io::stderr().lock();
     writeln!(
         out,
@@ -193,7 +205,7 @@ pub(super) async fn handle<'a>(
         _ if text.starts_with('/') => writeln!(io::stderr(), "{HELP}")?,
         _ => {
             if matches!(
-                message(client, local, text, None, orbe_codex::WebAccess::Default).await?,
+                message(client, local, text, None, None).await?,
                 Sent::Refused
             ) {
                 return Err(REFUSED.into());
@@ -217,7 +229,7 @@ pub(super) async fn message(
     local: &mut Local,
     text: &str,
     dialogue: Option<&str>,
-    web: orbe_codex::WebAccess,
+    voice: Option<orbe_codex::WebAccess>,
 ) -> Result<Sent> {
     if client.awaiting_final_event() {
         writeln!(io::stderr(), "{FINALIZING} Input not sent.")?;
@@ -232,7 +244,7 @@ pub(super) async fn message(
             "Send unconfirmed. Input not sent. Use /detach or the exact /abandon command."
         )?;
     } else {
-        let Some(turn) = local.send(client, text, dialogue, web).await? else {
+        let Some(turn) = local.send(client, text, dialogue, voice).await? else {
             return Ok(Sent::Refused);
         };
         writeln!(

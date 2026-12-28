@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use orbe_codex::{Client, History, Status};
 use orbe_core::storage::{PendingRequest, RequestId, Session, Storage};
 use orbe_core::{DispatchError, Runtime, TurnId, dispatch};
-use orbe_storage::SqliteStore;
+use orbe_storage::{Completion, SqliteStore};
 
 use crate::{Options, Result};
 pub(crate) use delegation::status::{DelegationStatus, Observation, ReceiptObserver};
@@ -41,6 +41,7 @@ pub(super) struct Local {
     store: SqliteStore,
     session: Option<Session>,
     preview: Option<delegation::Preview>,
+    pub(super) incomplete: bool,
     #[cfg(target_os = "macos")]
     pub(super) verification: Option<(TurnId, crate::voice::search::Requirement)>,
 }
@@ -88,11 +89,15 @@ impl Local {
             store,
             session,
             preview: None,
+            incomplete: false,
             #[cfg(target_os = "macos")]
             verification: None,
         };
-        if let Some(found) = local.recover(&mut client, None).await? {
+        if let Some(found) = local.recover(&mut client, None, finder).await? {
             history = Some(found);
+        } else if local.incomplete {
+            // The one-turn startup snapshot cannot resolve conflicting evidence.
+            history = None;
         } else if let Some(session) = &local.session
             && history.as_ref().is_some_and(|turn| {
                 turn.status != Status::InProgress
@@ -108,6 +113,7 @@ impl Local {
         &mut self,
         client: &mut Client,
         finished: Option<&TurnId>,
+        finder: bool,
     ) -> Result<Option<History>> {
         let Some(Session {
             id: session,
@@ -117,7 +123,24 @@ impl Local {
         else {
             return Ok(None);
         };
-        let Some(found) = client.recover(request).await? else {
+        self.incomplete = false;
+        let found = match client.recover(request).await {
+            Err(
+                orbe_codex::Error::AmbiguousHistory
+                | orbe_codex::Error::IncompleteHistory
+                | orbe_codex::Error::Rejected(..)
+                | orbe_codex::Error::Conversation(orbe_core::ConversationError::TurnInProgress),
+            ) if finder => {
+                self.incomplete = true;
+                return Ok(None);
+            }
+            Ok(None) if finder && request.turn.is_some() => {
+                self.incomplete = true;
+                return Ok(None);
+            }
+            result => result?,
+        };
+        let Some(found) = found else {
             if request.turn.is_some() {
                 return Err(
                     "acknowledged turn missing from history, reconnect to check again".into(),
@@ -155,18 +178,23 @@ impl Local {
         client: &mut Client,
         text: &str,
         dialogue: Option<&str>,
-        web: orbe_codex::WebAccess,
+        voice: Option<orbe_codex::WebAccess>,
     ) -> Result<Option<TurnId>> {
-        let (session, id, turn) = match dispatch(
-            &self
-                .store
-                .for_dispatch(web != orbe_codex::WebAccess::Default),
-            &mut client.with_web_access(dialogue, web),
+        let store = voice.map(|web| {
+            self.store
+                .for_dispatch(web != orbe_codex::WebAccess::Default)
+        });
+        let sent = dispatch(
+            store.as_ref().unwrap_or(&self.store),
+            &mut client.with_web_access(dialogue, voice.unwrap_or(orbe_codex::WebAccess::Default)),
             text,
         )
-        .await
-        {
-            Err(DispatchError::Refused(_)) => return Ok(None),
+        .await;
+        let (session, id, turn) = match sent {
+            Err(DispatchError::Refused(_)) => {
+                self.session = self.store.load(client.conversation().workspace()).await?;
+                return Ok(None);
+            }
             result => result?,
         };
         self.session = Some(Session {
@@ -196,17 +224,31 @@ impl Local {
         Ok(())
     }
 
+    pub(super) async fn work(&self) -> Result<orbe_storage::Work> {
+        match &self.session {
+            Some(session) => Ok(self.store.work(&session.id).await?),
+            None => Ok(orbe_storage::Work::default()),
+        }
+    }
+
+    pub(super) async fn played(&self, turn: &TurnId) -> Result<()> {
+        if let Some(session) = &self.session {
+            self.store.played(&session.id, turn).await?;
+        }
+        Ok(())
+    }
+
     pub(super) fn last_displayed(&self) -> Option<&TurnId> {
         self.session.as_ref()?.last_displayed.as_ref()
     }
 
     pub(super) fn unconfirmed(&self) -> bool {
-        self.unconfirmed_request().is_some()
+        self.incomplete || self.unconfirmed_request().is_some()
     }
 
     pub(super) fn unconfirmed_request(&self) -> Option<&RequestId> {
         let request = self.session.as_ref()?.pending.as_ref()?;
-        request.turn.is_none().then_some(&request.id)
+        (!self.incomplete && request.turn.is_none()).then_some(&request.id)
     }
 
     pub(super) async fn abandon(&mut self, client: &mut Client, id: &str) -> Result<()> {
@@ -236,16 +278,24 @@ impl Local {
     }
 
     // Only a matching pending request completes here. Other history is informational.
-    pub(super) async fn displayed(&mut self, turn: &TurnId) -> Result<bool> {
-        if let Some(session) = &mut self.session
+    pub(super) async fn displayed(&mut self, turn: &TurnId, status: Status) -> Result<bool> {
+        if !self.incomplete
+            && let Some(session) = &mut self.session
             && let Some(request) = &session.pending
             && request.turn.as_ref() == Some(turn)
         {
-            self.store
-                .finish_displayed(&session.id, &request.id, turn)
+            let completion = match status {
+                Status::Completed => Completion::Completed,
+                Status::Interrupted => Completion::Interrupted,
+                Status::Failed => Completion::Failed,
+                Status::InProgress => return Ok(false),
+            };
+            let cursor = self
+                .store
+                .finish(&session.id, &request.id, turn, completion)
                 .await?;
             session.pending = None;
-            session.last_displayed = Some(turn.clone());
+            session.last_displayed = Some(cursor);
             return Ok(true);
         }
         Ok(false)

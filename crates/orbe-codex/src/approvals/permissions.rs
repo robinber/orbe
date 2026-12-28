@@ -48,7 +48,9 @@ impl Finder {
         approval.can_accept = false;
         match message["method"].as_str() {
             Some("item/permissions/requestApproval") => {
-                if !self.requested && self.local_turn.as_ref() == Some(&approval.turn) {
+                if (!self.requested || approval.revised())
+                    && self.local_turn.as_ref() == Some(&approval.turn)
+                {
                     approval.write = self.write(&message["params"], workspace);
                 }
                 self.requested = true;
@@ -67,7 +69,7 @@ impl Finder {
                 .as_ref()
                 .is_some_and(|p| p.action != OrcaAction::Status) =>
             {
-                if self.requested {
+                if self.requested && !approval.revised() {
                     approval.refusal = Some(orca::result(
                         false,
                         "A decision was already requested. Do not retry.",
@@ -191,6 +193,16 @@ pub(super) struct Write {
 impl Write {
     pub(super) fn preview(&self) -> (&Path, &str) {
         (&self.path, &self.reason)
+    }
+
+    pub(super) fn refresh(&mut self) -> bool {
+        if let Some(current) = identity(&self.path)
+            && self.identity != current
+        {
+            self.identity = current;
+            return true;
+        }
+        false
     }
 
     pub(super) fn reply(&self, decision: Decision) -> Value {

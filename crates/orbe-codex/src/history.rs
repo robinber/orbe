@@ -73,6 +73,10 @@ fn scan_page(
     if pending.turn.is_some() && found.is_some() {
         return Ok(None);
     }
+    next_cursor(page)
+}
+
+fn next_cursor(page: &Value) -> Result<Option<String>, Error> {
     match page.get("nextCursor") {
         Some(Value::Null) => Ok(None),
         Some(Value::String(cursor)) if !cursor.is_empty() => Ok(Some(cursor.clone())),
@@ -114,6 +118,36 @@ impl Client {
             self.approvals.clear_pending();
         }
         Ok(history)
+    }
+
+    /// Read a specific reply from this thread without rejoining or finishing a turn.
+    ///
+    /// # Errors
+    ///
+    /// Rejects duplicate matches, invalid responses and incomplete searches
+    /// after 32 pages. A missing reply is never replaced with a newer one.
+    pub async fn result(&mut self, expected: &TurnId) -> Result<Option<History>, Error> {
+        let mut cursor = None;
+        for _ in 0..MAX_PAGES {
+            let page = self.page(PAGE_SIZE, cursor.as_deref()).await?;
+            let mut found = None;
+            for turn in page["data"].as_array().ok_or(Error::Protocol)? {
+                if string(&turn["id"])? == expected.as_str() {
+                    if found.is_some() {
+                        return Err(Error::AmbiguousHistory);
+                    }
+                    found = Some(History::parse(turn)?);
+                }
+            }
+            if found.is_some() {
+                return Ok(found);
+            }
+            cursor = next_cursor(&page)?;
+            if cursor.is_none() {
+                return Ok(None);
+            }
+        }
+        Err(Error::IncompleteHistory)
     }
 
     pub(super) async fn restore(&mut self) -> Result<Option<History>, Error> {

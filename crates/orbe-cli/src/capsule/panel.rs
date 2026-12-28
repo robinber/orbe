@@ -106,6 +106,7 @@ struct Content {
     review: Option<Rc<Review>>,
     web: Option<Rc<Display>>,
     directory: Option<tempfile::TempDir>,
+    summary: Rc<str>,
     error: Option<String>,
     title: Retained<NSTextField>,
     subtitle: Retained<NSTextField>,
@@ -178,6 +179,7 @@ impl Panel {
         let web = state.displayed_web();
         if self.content.as_ref().is_none_or(|old| {
             state.needs_refresh(old.review.as_ref(), old.error.as_deref())
+                || old.summary != *state.summary.borrow()
                 || match (&old.web, &web) {
                     (Some(previous), Some(current)) => !Rc::ptr_eq(previous, current),
                     (None, None) => false,
@@ -190,6 +192,7 @@ impl Panel {
                 state.error.borrow().clone(),
                 self.welcome.as_deref(),
                 web,
+                state.summary.borrow().clone(),
             )?);
         }
         let content = self.content.as_mut().ok_or("capsule unavailable")?;
@@ -251,6 +254,7 @@ impl Content {
         error: Option<String>,
         welcome: Option<&str>,
         web: Option<Rc<Display>>,
+        summary: Rc<str>,
     ) -> Result<Self> {
         let mtm = window.mtm();
         let mouse = NSEvent::mouseLocation();
@@ -269,7 +273,7 @@ impl Content {
             (440.0, 190.0)
         } else if let Some(web) = web.as_deref() {
             (
-                360.0,
+                if summary.is_empty() { 360.0 } else { 520.0 },
                 if matches!(web, Display::Pending) {
                     56.0
                 } else {
@@ -277,7 +281,9 @@ impl Content {
                 },
             )
         } else if welcome.is_some() {
-            (380.0, 156.0)
+            (if summary.is_empty() { 380.0 } else { 520.0 }, 156.0)
+        } else if !summary.is_empty() {
+            (520.0, 56.0)
         } else {
             (228.0, 56.0)
         };
@@ -300,6 +306,7 @@ impl Content {
             review,
             web,
             directory: None,
+            summary,
             error,
             label: "",
         };
@@ -418,7 +425,14 @@ impl Content {
             } else {
                 project.to_owned()
             };
-            self.subtitle.setStringValue(&NSString::from_str(&subtitle));
+            let subtitle = if self.summary.is_empty() {
+                subtitle
+            } else {
+                format!("{subtitle} · {}", self.summary)
+            };
+            let text = NSString::from_str(&subtitle);
+            self.subtitle.setStringValue(&text);
+            self.subtitle.setToolTip(Some(&text));
         }
         let mid = self.title.frame().min().y;
         let mut x = 19.0;

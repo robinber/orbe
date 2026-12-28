@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 mod delegation;
+mod work;
+pub use work::{Completion, Issue, Work};
 
 use orbe_core::storage::{PendingRequest, RequestId, Session, SessionId, Storage};
 use orbe_core::{Conversation, ConversationError, ThreadId, TurnId};
@@ -50,7 +52,7 @@ pub enum Error {
 #[derive(Debug)]
 pub struct SqliteStore {
     pool: SqlitePool,
-    check_web_policy: bool,
+    voice: Option<bool>,
 }
 
 impl SqliteStore {
@@ -73,7 +75,7 @@ impl SqliteStore {
         let version: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut *tx)
             .await?;
-        if !(0..=4).contains(&version) {
+        if !(0..=5).contains(&version) {
             return Err(Error::Schema(version));
         }
         if version == 0 {
@@ -96,19 +98,21 @@ impl SqliteStore {
                 .execute(&mut *tx)
                 .await?;
         }
+        if version < 5 {
+            sqlx::raw_sql(include_str!("../migrations/0005.sql"))
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
-        Ok(Self {
-            pool,
-            check_web_policy: false,
-        })
+        Ok(Self { pool, voice: None })
     }
 
-    /// Share the same database while scoping the web policy check to this dispatch.
+    /// Mark this dispatch for voice playback and optionally require web evidence.
     #[must_use]
     pub fn for_dispatch(&self, check_web_policy: bool) -> Self {
         Self {
             pool: self.pool.clone(),
-            check_web_policy,
+            voice: Some(check_web_policy),
         }
     }
 
@@ -260,11 +264,14 @@ impl Storage for SqliteStore {
         .await?
         .ok_or(Error::Pending)?;
         let request = RequestId::new(id)?;
-        if self.check_web_policy {
-            let marked = sqlx::query("UPDATE requests SET web_verified = 0 WHERE id = ?")
-                .bind(request.as_str())
-                .execute(&mut *tx)
-                .await?;
+        if let Some(check_web_policy) = self.voice {
+            let marked = sqlx::query(
+                "UPDATE requests SET playback = 'pending', web_verified = ? WHERE id = ?",
+            )
+            .bind(check_web_policy.then_some(false))
+            .bind(request.as_str())
+            .execute(&mut *tx)
+            .await?;
             require_one(&marked, Error::StaleRequest)?;
         }
         tx.commit().await?;
@@ -290,15 +297,11 @@ impl Storage for SqliteStore {
     }
 
     async fn abandon(&self, session: &SessionId, request: &RequestId) -> Result<(), Error> {
-        let result = sqlx::query(
-            "UPDATE requests SET state = 'abandoned', updated_at = unixepoch()
-             WHERE session_id = ? AND id = ? AND turn_id IS NULL AND state = 'pending'",
-        )
-        .bind(session.as_str())
-        .bind(request.as_str())
-        .execute(&self.pool)
-        .await?;
-        require_one(&result, Error::StaleRequest)
+        self.release(session, request, false).await
+    }
+
+    async fn refuse(&self, session: &SessionId, request: &RequestId) -> Result<(), Error> {
+        self.release(session, request, true).await
     }
 
     async fn finish_displayed(
@@ -307,25 +310,9 @@ impl Storage for SqliteStore {
         request: &RequestId,
         turn: &TurnId,
     ) -> Result<(), Error> {
-        let mut tx = self.pool.begin().await?;
-        let result = sqlx::query(
-            "UPDATE requests SET state = 'finished', updated_at = unixepoch()
-             WHERE session_id = ? AND id = ? AND turn_id = ? AND state = 'pending'",
-        )
-        .bind(session.as_str())
-        .bind(request.as_str())
-        .bind(turn.as_str())
-        .execute(&mut *tx)
-        .await?;
-        require_one(&result, Error::StaleRequest)?;
-        let result = sqlx::query("UPDATE sessions SET last_displayed = ? WHERE id = ?")
-            .bind(turn.as_str())
-            .bind(session.as_str())
-            .execute(&mut *tx)
-            .await?;
-        require_one(&result, Error::StaleRequest)?;
-        tx.commit().await?;
-        Ok(())
+        self.finish(session, request, turn, Completion::Completed)
+            .await
+            .map(drop)
     }
 }
 

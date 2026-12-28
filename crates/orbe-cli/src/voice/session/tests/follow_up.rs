@@ -207,7 +207,7 @@ async fn only_linked_work_carries_context_and_only_a_spoken_answer_can_replace_t
                     );
                     Answer {
                         message: "Private tool result".into(),
-                        replayable: true,
+                        turn: Some(TurnId::new("one")?),
                     }
                 }
                 Intent::Ask => {

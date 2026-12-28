@@ -1,4 +1,4 @@
-//! The shortcut and sleep observer share the lifetime of the microphone.
+//! Only the sleep observer stays alive while voice is disabled.
 
 use global_hotkey::{
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
@@ -6,13 +6,49 @@ use global_hotkey::{
 };
 use macos_privacy::{AuthorizationStatus, Permission};
 use rightkit_power::{Event, Power};
+use std::sync::Arc;
+use tokio::sync::Notify;
 
 use super::Input;
 use crate::Result;
 
-#[must_use = "dropping Desktop removes the shortcut and sleep observer"]
-pub(super) struct Desktop {
+pub(crate) struct PowerWatch {
     power: Power,
+    changed: Arc<Notify>,
+}
+
+impl PowerWatch {
+    pub(crate) fn new() -> Self {
+        let changed = Arc::new(Notify::new());
+        let signal = changed.clone();
+        let power = Power::spawn(move || signal.notify_one());
+        Self { power, changed }
+    }
+
+    pub(crate) async fn stop(&self, wake: &Notify, enabled: bool) -> &'static str {
+        if enabled && !self.power.is_reading() {
+            return "sleep notifications unavailable";
+        }
+        loop {
+            self.changed.notified().await;
+            let events = self.power.events();
+            if events.iter().any(|e| matches!(e, Event::Resumed)) {
+                wake.notify_one();
+            }
+            // Process every acknowledgement, even for coalesced sleep/wake.
+            if events
+                .iter()
+                .map(stop_for_power)
+                .fold(false, |stop, event| stop | event)
+            {
+                return "voice disabled after sleep or session change";
+            }
+        }
+    }
+}
+
+#[must_use = "dropping Desktop removes the shortcut"]
+pub(super) struct Desktop {
     _manager: GlobalHotKeyManager,
     shortcut: HotKey,
     held: bool,
@@ -31,11 +67,6 @@ impl Desktop {
             _ => return Err("allow microphone access in System Settings".into()),
         }
 
-        let power = Power::spawn(|| {});
-        if !power.is_reading() {
-            return Err("sleep notifications unavailable".into());
-        }
-
         let manager = GlobalHotKeyManager::new()?;
         // The global queue outlives each individual voice session.
         for _ in GlobalHotKeyEvent::receiver().try_iter().take(32) {}
@@ -45,18 +76,10 @@ impl Desktop {
         manager.register(shortcut)?;
 
         Ok(Self {
-            power,
             _manager: manager,
             shortcut,
             held: false,
         })
-    }
-
-    pub(super) fn check_power(&self) -> Result<()> {
-        if self.power.events().iter().any(stop_for_power) {
-            return Err("voice disabled after sleep or session change".into());
-        }
-        Ok(())
     }
 
     pub(super) fn take_edge(&mut self) -> Result<Option<Input>> {

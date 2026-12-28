@@ -63,6 +63,16 @@ pub trait Storage {
         request: &RequestId,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
+    /// Release a send explicitly refused before a turn began. Stores can
+    /// distinguish this from a manual release of an uncertain send.
+    fn refuse(
+        &self,
+        session: &SessionId,
+        request: &RequestId,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        self.abandon(session, request)
+    }
+
     /// Close the acknowledged turn and advance the cursor after successful output.
     fn finish_displayed(
         &self,

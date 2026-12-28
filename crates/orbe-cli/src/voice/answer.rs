@@ -32,6 +32,9 @@ pub(super) async fn inspect(
         }
     }
     let turn = busy(client, local);
+    if view == View::Status && client.has_current_approval() {
+        return Ok(Answer::notice(super::APPROVAL));
+    }
     match local
         .spoken_status(
             text,
@@ -55,7 +58,7 @@ pub(super) async fn inspect(
             Some(state) => Ok(Answer::notice(format!(
                 "{state} No confirmed answer is available yet."
             ))),
-            None => read(client, local, local.last_displayed(), None).await,
+            None => read(client, local, Target::Latest(local.last_displayed()), None).await,
         };
     }
     let turn = turn.unwrap_or("Codex is idle.");
@@ -68,28 +71,41 @@ pub(super) async fn inspect(
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) struct Answer {
     pub(crate) message: String,
-    pub(super) replayable: bool,
+    pub(super) turn: Option<TurnId>,
 }
 
 impl Answer {
     pub(super) fn notice(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
-            replayable: false,
+            turn: None,
         }
     }
+}
+
+pub(super) enum Target<'a> {
+    Latest(Option<&'a TurnId>),
+    Exact(&'a TurnId),
 }
 
 pub(super) async fn read(
     client: &mut Client,
     local: &Local,
-    expected: Option<&TurnId>,
+    target: Target<'_>,
     notify: Option<&super::Port>,
 ) -> Result<Answer> {
-    let Some(id) = expected else {
-        return Ok(Answer::notice(MISSING));
+    let (id, result) = match target {
+        Target::Latest(None) => return Ok(Answer::notice(MISSING)),
+        Target::Latest(Some(id)) => (id, client.history().await),
+        Target::Exact(id) => (
+            id,
+            client
+                .result(id)
+                .await
+                .map(|turn| turn.into_iter().collect()),
+        ),
     };
-    let history = match client.history().await {
+    let history = match result {
         Ok(history) => history,
         Err(Error::Rejected(..) | Error::IncompleteHistory | Error::AmbiguousHistory) => {
             return Ok(Answer::notice(MISSING));
@@ -135,7 +151,7 @@ pub(super) async fn read(
     }
     #[cfg(not(target_os = "macos"))]
     let _ = notify;
-    Ok(reply.map_or_else(|| Answer::notice(MISSING), spoken))
+    Ok(reply.map_or_else(|| Answer::notice(MISSING), |text| spoken(text, id)))
 }
 
 fn select<'a>(
@@ -203,7 +219,7 @@ pub(super) fn delegation(state: DelegationStatus) -> String {
     result
 }
 
-fn spoken(reply: &str) -> Answer {
+fn spoken(reply: &str, id: &TurnId) -> Answer {
     let line = reply
         .trim_start()
         .lines()
@@ -221,13 +237,17 @@ fn spoken(reply: &str) -> Answer {
     };
     Answer {
         message,
-        replayable: true,
+        turn: Some(id.clone()),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn spoken(text: &str) -> Answer {
+        super::spoken(text, &TurnId::new("one").unwrap())
+    }
 
     #[test]
     fn only_a_current_coordinator_report_can_prompt_an_offer_to_summarize() {
@@ -279,7 +299,7 @@ mod tests {
             "The tests pass. Deployment is pending.",
         ] {
             let answer = spoken(line);
-            assert!(answer.replayable);
+            assert!(answer.turn.is_some());
             assert_eq!(answer.message, line);
         }
         assert_eq!(
@@ -324,7 +344,7 @@ mod tests {
         let exact = "é".repeat(280);
         assert_eq!(spoken(&exact).message, exact);
         let oversized = spoken(&"é".repeat(281));
-        assert!(!oversized.replayable);
+        assert!(oversized.turn.is_none());
         assert_eq!(oversized.message, "The answer is too long to read aloud.");
         let prefix = "é".repeat(278);
         assert_eq!(
