@@ -56,6 +56,7 @@ pub(crate) enum Observation<E> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum DelegationStatus {
     Audit(String),
+    Counts(String),
     Unavailable,
     LastKnown(ChatStatus),
     Current {
@@ -79,7 +80,10 @@ impl Snapshot {
             Self::Unavailable => DelegationStatus::Unavailable,
             Self::Ambiguous(message) => DelegationStatus::Audit(message.clone()),
             Self::Found { saved, message } if saved.report.is_some() => {
-                DelegationStatus::Audit(audit_status(saved, message.is_ok()))
+                spoken_counts(saved, message.is_ok()).map_or_else(
+                    || DelegationStatus::Audit(audit_status(saved, message.is_ok())),
+                    DelegationStatus::Counts,
+                )
             }
             Self::Found {
                 saved,
@@ -148,6 +152,58 @@ impl Snapshot {
             ),
         }
     }
+}
+
+fn short_finding(text: &str) -> bool {
+    text.chars().count() <= 280
+        && !text.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
+        && !text
+            .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+            .any(|word| {
+                let technical = word
+                    .strip_prefix("run_")
+                    .or_else(|| word.strip_prefix("task_"));
+                technical
+                    .is_some_and(|id| id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+                    || word.len() == 32 && word.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+}
+
+// Read verified counts verbatim. Neither coordinator text nor tool identifiers
+// enter the voice dialogue or the routing model.
+fn spoken_counts(saved: &Delegation, current: bool) -> Option<String> {
+    let count = saved.progress.as_ref()?;
+    if !matches!(
+        saved.status,
+        ChatStatus::TimedOut | ChatStatus::Replied | ChatStatus::Shared
+    ) {
+        return None;
+    }
+    let project = saved.project.as_ref()?.name();
+    let mut text = if current {
+        format!("Projet {project}. ")
+    } else {
+        format!("Projet {project}. Actualisation indisponible. Dernier état connu. ")
+    };
+    let _ = write!(
+        text,
+        "{} tâches terminées sur {}.",
+        count.completed, count.total
+    );
+    if count.failed > 0 {
+        let _ = write!(text, " {} en échec.", count.failed);
+    }
+    if count.blocked > 0 {
+        let _ = write!(text, " {} bloquées.", count.blocked);
+    }
+    if current && count.completed == count.total {
+        text.push_str(if saved.report == Some(ReportState::Ready) {
+            " Le rapport final est disponible."
+        } else {
+            " Le rapport final n’est pas encore confirmé."
+        });
+    }
+    Some(text)
 }
 
 fn audit_status(assignment: &Delegation, current: bool) -> String {
@@ -295,6 +351,51 @@ impl Local {
 }
 
 impl Inspection {
+    pub(crate) async fn pending_count(&self) -> usize {
+        let Some(session) = self.session.as_ref() else {
+            return 0;
+        };
+        self.store
+            .work(session)
+            .await
+            .map_or(0, |work| work.replies.len())
+    }
+
+    pub(crate) async fn next_result(
+        &self,
+        transcript: &str,
+        selector: Option<&str>,
+        after: Option<&TurnId>,
+    ) -> std::result::Result<(TurnId, bool), &'static str> {
+        const NONE: &str = "Aucun résultat en attente.";
+        const UNCERTAIN: &str = "Je ne peux pas attribuer un résultat à ce projet.";
+        let session = self.session.as_ref().ok_or(NONE)?;
+        let mut work = self.store.work(session).await.map_err(|_| UNCERTAIN)?;
+        if let Some(index) = work.replies.iter().position(|id| Some(id) == after) {
+            work.replies.rotate_left(index + 1);
+        }
+        let paths = self
+            .store
+            .project_paths(session)
+            .await
+            .map_err(|_| UNCERTAIN)?;
+        let requested = projects::spoken(&paths, transcript, selector).map_err(|_| UNCERTAIN)?;
+        for turn in work.replies {
+            let assignment = work.assignments.iter().find(|a| a.turn == turn);
+            if let Some(name) = requested
+                && !assignment
+                    .and_then(|a| a.project.as_ref())
+                    .is_some_and(|p| {
+                        p.path() == name || p.name().to_lowercase() == name.to_lowercase()
+                    })
+            {
+                continue;
+            }
+            return Ok((turn, assignment.is_some()));
+        }
+        Err(NONE)
+    }
+
     pub(crate) async fn spoken_status(
         &self,
         transcript: &str,
@@ -352,6 +453,61 @@ impl Inspection {
             .await
             .ok_or(projects::CLARIFY)?;
         Ok(Some(state.status()))
+    }
+
+    // A replay always checks the evidence again. Never read an arbitrary message
+    // from the chat or use a different assignment to fill a missing result.
+    pub(crate) async fn finding(
+        &self,
+        parent: Option<&TurnId>,
+        transcript: &str,
+        selector: Option<&str>,
+        source: &(impl Worktrees + ReceiptObserver),
+    ) -> (Option<TurnId>, String) {
+        const MISSING: &str = "Je ne peux pas confirmer le résultat de cet audit.";
+        let project = if transcript.is_empty() && parent.is_some() {
+            None // Automatic playback has an exact assignment and no utterance.
+        } else {
+            let home = self
+                .assistant_home
+                .clone()
+                .or_else(|| crate::session::home().ok());
+            let Some(home) = home else {
+                return (None, MISSING.into());
+            };
+            match projects::spoken_project(source, &home, transcript, selector).await {
+                Ok(project) if parent.is_some() || project.is_some() => project,
+                _ => {
+                    return (
+                        None,
+                        "Précise le nom du projet ou demande le prochain résultat en attente."
+                            .into(),
+                    );
+                }
+            }
+        };
+        let snapshot = if let Some(turn) = parent {
+            self.inspect(Some(turn), project.as_ref(), source).await
+        } else {
+            self.audits(project.as_ref(), source).await
+        };
+        match snapshot {
+            Some(Snapshot::Found { saved, message: Ok(Some(text)) })
+                if saved.report == Some(ReportState::Ready) && saved.progress.is_some() =>
+            {
+                let name = saved.project.as_ref().map_or("Orca", Project::name);
+                let finding = if short_finding(&text) {
+                    text
+                } else {
+                    "Le rapport est disponible. Consulte-le dans Orca pour le détail.".into()
+                };
+                (Some(saved.turn), format!("Audit du projet {name}. {finding}"))
+            }
+            Some(Snapshot::Ambiguous(_)) => (None, "Plusieurs audits correspondent. Précise le projet ou demande le prochain résultat en attente.".into()),
+            Some(Snapshot::Found { saved, message }) if saved.report.is_some() =>
+                (None, spoken_counts(&saved, message.is_ok()).unwrap_or_else(|| MISSING.into())),
+            _ => (None, MISSING.into()),
+        }
     }
 
     // Only read-only inspection can infer a target. Preserve assignment order even
@@ -569,6 +725,20 @@ mod tests {
     use orbe_core::storage::Storage;
     use orbe_core::{Conversation, ThreadId};
     use orbe_storage::SqliteStore;
+
+    #[test]
+    fn spoken_findings_exclude_raw_identifiers_and_multiple_lines() {
+        assert!(short_finding("Five checks passed."));
+        for text in [
+            "Result for run_000000000001.",
+            "See task_4fe888eeeeee for details.",
+            "00112233445566778899001122334455",
+            "A finding.\nA second line.",
+            &"é".repeat(281),
+        ] {
+            assert!(!short_finding(text));
+        }
+    }
 
     enum Probe<'a> {
         Offline,

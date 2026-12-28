@@ -38,7 +38,12 @@ pub(super) fn spoken<'a>(
             continue;
         };
         if heard.replace(target).is_some()
-            || selector.is_some_and(|s| s != target && s.to_lowercase() != name.to_lowercase())
+            || selector.is_some_and(|s| {
+                let supplied = s.to_lowercase();
+                s != target
+                    && supplied != name.to_lowercase()
+                    && !(mentions(&text, &supplied) && mentions(&supplied, &name.to_lowercase()))
+            })
         {
             return Err(CLARIFY);
         }
@@ -142,6 +147,25 @@ pub(super) async fn resolve(
     let projects = registered(source, home).await.map_err(|error| {
         format!("Cannot verify the complete Orca project list ({error}). Ask the user to check Orca. No assignment sent. Do not retry.")
     })?;
+    unique(&projects, selector)
+}
+
+// Include registered projects without an assignment. A different project's
+// report cannot answer a request just because it is the only one on file.
+pub(super) async fn spoken_project(
+    source: &impl Worktrees,
+    home: &Path,
+    transcript: &str,
+    selector: Option<&str>,
+) -> Result<Option<Project>, &'static str> {
+    let projects = registered(source, home).await.map_err(|_| CLARIFY)?;
+    let paths: Vec<_> = projects.iter().map(|p| p.path().to_owned()).collect();
+    spoken(&paths, transcript, selector)?
+        .map(|name| unique(&projects, name).map_err(|_| CLARIFY))
+        .transpose()
+}
+
+fn unique(projects: &[Project], selector: &str) -> Result<Project, String> {
     let name = selector.to_lowercase();
     let matches: Vec<_> = projects
         .iter()
@@ -150,7 +174,7 @@ pub(super) async fn resolve(
         .collect();
     let [project] = matches.as_slice() else {
         let choices = if matches.is_empty() {
-            &projects
+            projects
         } else {
             &matches
         };

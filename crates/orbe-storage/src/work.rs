@@ -1,5 +1,5 @@
 use orbe_core::TurnId;
-use orbe_core::delegation::Delegation;
+use orbe_core::delegation::{Delegation, ReportState};
 use orbe_core::storage::{RequestId, SessionId};
 use sqlx::Row;
 
@@ -32,7 +32,8 @@ pub enum Issue {
 /// A read-only view of the session. No answers, assignments or reports.
 #[derive(Debug, Default)]
 pub struct Work {
-    /// Direct replies awaiting playback, oldest first.
+    /// Direct replies and verified audit reports awaiting playback, oldest request first.
+    /// Each parent identifies at most one result in this session.
     pub replies: Vec<TurnId>,
     /// Independent handoffs, including lost receipts and shared turns.
     pub assignments: Vec<Delegation>,
@@ -77,7 +78,8 @@ impl SqliteStore {
         let mut tx = self.pool.begin().await?;
         let result = sqlx::query(
             "UPDATE requests SET state = 'finished', outcome = ?1, updated_at = unixepoch(),
-               playback = CASE WHEN ?1 = 'completed' AND NOT EXISTS
+               playback = CASE WHEN playback = 'played' THEN playback
+                  WHEN ?1 = 'completed' AND NOT EXISTS
                   (SELECT 1 FROM delegations WHERE parent_id = requests.id) THEN playback END
              WHERE session_id = ?2 AND id = ?3 AND turn_id = ?4 AND state = 'pending'",
         )
@@ -149,7 +151,16 @@ impl SqliteStore {
             }
             if let Some(status) = status {
                 if status != "not_sent" && row.try_get::<bool, _>("tracked")? {
-                    work.assignments.push(delegation::decode(&row)?);
+                    let assignment = delegation::decode(&row)?;
+                    // A delegated turn can never be a direct reply. Existing version 6
+                    // reports have NULL playback and remain available for manual reading.
+                    if assignment.report == Some(ReportState::Ready)
+                        && assignment.progress.is_some()
+                        && row.try_get::<Option<&str>, _>("playback")? != Some("played")
+                    {
+                        work.replies.push(assignment.turn.clone());
+                    }
+                    work.assignments.push(assignment);
                 }
             } else if outcome == Some("completed")
                 && !unverified
@@ -170,9 +181,17 @@ impl SqliteStore {
     pub async fn played(&self, session: &SessionId, turn: &TurnId) -> Result<(), Error> {
         sqlx::query(
             "UPDATE requests SET playback = 'played', updated_at = unixepoch()
-             WHERE session_id = ? AND turn_id = ? AND playback = 'pending' AND outcome = 'completed'
-               AND web_verified IS NOT 0 AND NOT EXISTS (SELECT 1 FROM delegations WHERE parent_id = requests.id)",
-        ).bind(session.as_str()).bind(turn.as_str()).execute(&self.pool).await?;
+             WHERE session_id = ? AND turn_id = ? AND playback IS NOT 'played'
+               AND ((playback = 'pending' AND outcome = 'completed' AND web_verified IS NOT 0
+                     AND NOT EXISTS (SELECT 1 FROM delegations WHERE parent_id = requests.id))
+                 OR EXISTS (SELECT 1 FROM delegations d WHERE d.parent_id = requests.id
+                     AND d.report = 'ready' AND d.run_id IS NOT NULL AND d.completed = d.total
+                     AND d.status IN ('replied', 'shared')))",
+        )
+        .bind(session.as_str())
+        .bind(turn.as_str())
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 }

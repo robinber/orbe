@@ -29,13 +29,14 @@ pub(super) async fn status(
     selector: Option<&str>,
     text: &str,
 ) -> Answer {
-    match inspection
+    let mut answer = match inspection
         .spoken_status(text, selector, false, &crate::orca::Client::local())
         .await
     {
         Err(reason) => Answer::notice(
             turn.map_or_else(|| reason.into(), |status| format!("{status} {reason}")),
         ),
+        Ok(Some(DelegationStatus::Counts(text))) => Answer::speech(text, None),
         Ok(Some(state)) => Answer::notice(delegation(state)),
         Ok(None) => {
             let turn = turn.unwrap_or("Codex is idle.");
@@ -44,7 +45,37 @@ pub(super) async fn status(
                 None => turn.into(),
             })
         }
+    };
+    let count = inspection.pending_count().await;
+    if count > 0 {
+        use std::fmt::Write as _;
+        if answer.speech {
+            let _ = write!(
+                answer.message,
+                " {count} résultat{} en attente de lecture.",
+                if count == 1 { "" } else { "s" }
+            );
+        } else {
+            let _ = write!(answer.message, " {count} pending for playback.");
+        }
     }
+    answer
+}
+
+pub(super) async fn pending(client: &mut Client, local: &Local, id: &TurnId) -> Result<Answer> {
+    if busy(client, local).is_some() {
+        return Ok(Answer::speech(
+            "Codex est occupé. Redemande cette réponse après le travail en cours.",
+            None,
+        ));
+    }
+    let answer = read(client, local, Target::Exact(id), None).await?;
+    let message = if answer.turn.is_some() {
+        format!("Réponse de Codex. {}", answer.message)
+    } else {
+        "Cette réponse de Codex est indisponible.".into()
+    };
+    Ok(Answer::speech(message, answer.turn))
 }
 
 pub(super) async fn replay(client: &mut Client, local: &Local) -> Result<Answer> {
@@ -60,13 +91,23 @@ pub(super) async fn replay(client: &mut Client, local: &Local) -> Result<Answer>
 pub(crate) struct Answer {
     pub(crate) message: String,
     pub(super) turn: Option<TurnId>,
+    pub(super) speech: bool,
 }
 
 impl Answer {
+    pub(super) fn speech(message: impl Into<String>, turn: Option<TurnId>) -> Self {
+        Self {
+            message: message.into(),
+            turn,
+            speech: true,
+        }
+    }
+
     pub(super) fn notice(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             turn: None,
+            speech: false,
         }
     }
 }
@@ -166,7 +207,7 @@ fn select<'a>(
 // Never relay coordinator text, approval details or receipt identifiers.
 pub(super) fn delegation(state: DelegationStatus) -> String {
     let (prefix, status, report) = match state {
-        DelegationStatus::Audit(status) => return status,
+        DelegationStatus::Audit(status) | DelegationStatus::Counts(status) => return status,
         DelegationStatus::Unavailable => {
             return "The assignment state is unavailable. Worker results are unverified.".into();
         }
@@ -227,6 +268,7 @@ fn spoken(reply: &str, id: &TurnId) -> Answer {
     Answer {
         message,
         turn: Some(id.clone()),
+        speech: false,
     }
 }
 

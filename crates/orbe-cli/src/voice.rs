@@ -40,10 +40,13 @@ enum Intent {
     Offline(Option<String>),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum View {
     Status,
     LastAnswer,
+    Audit,
+    Pending,
+    Report(TurnId),
 }
 
 pub(super) struct Request {
@@ -66,6 +69,8 @@ pub(super) struct Port {
     pub(super) capsule: crate::capsule::State,
     #[cfg(target_os = "macos")]
     search: search::Lookup,
+    #[cfg(target_os = "macos")]
+    foreground: Cell<Option<answer::Answer>>,
 }
 
 impl Port {
@@ -136,7 +141,9 @@ type StatusReply = (oneshot::Sender<answer::Answer>, answer::Answer);
 #[derive(Default)]
 pub(super) struct Delivery {
     // At most one read. Dropping this set cancels an outstanding local CLI process.
-    check: tokio::task::JoinSet<Option<StatusReply>>,
+    check: tokio::task::JoinSet<Option<(StatusReply, Option<TurnId>)>>,
+    // A missing source must not hide the rest of the pending replies.
+    unavailable: Option<TurnId>,
     turn: Option<TurnId>,
     reply: Option<oneshot::Sender<answer::Answer>>,
 }
@@ -144,7 +151,13 @@ pub(super) struct Delivery {
 impl Delivery {
     pub(super) async fn checked(&mut self) -> Result<Option<StatusReply>> {
         if let Some(result) = self.check.join_next().await {
-            Ok(result?)
+            let Some((reply, unavailable)) = result? else {
+                return Ok(None);
+            };
+            if unavailable.is_some() {
+                self.unavailable = unavailable;
+            }
+            Ok(Some(reply))
         } else {
             std::future::pending().await
         }
@@ -156,6 +169,49 @@ impl Delivery {
             port.superseded.set(true);
             *self = Self::default();
         }
+    }
+
+    fn inspect(
+        &mut self,
+        inspection: crate::session::Inspection,
+        view: View,
+        project: Option<String>,
+        turn: Option<&'static str>,
+        transcript: String,
+        mut reply: oneshot::Sender<answer::Answer>,
+    ) {
+        self.check.spawn(async move {
+            let read = async {
+                if view == View::Status {
+                    return answer::status(&inspection, turn, project.as_deref(), &transcript)
+                        .await;
+                }
+                let parent = if let View::Report(id) = &view {
+                    Some(id)
+                } else {
+                    None
+                };
+                let (id, message) = inspection
+                    .finding(
+                        parent,
+                        &transcript,
+                        project.as_deref(),
+                        &crate::orca::Client::local(),
+                    )
+                    .await;
+                answer::Answer::speech(message, id)
+            };
+            tokio::select! {
+                () = reply.closed() => None,
+                response = read => {
+                    let unavailable = match view {
+                        View::Report(id) if !transcript.is_empty() && response.turn.is_none() => Some(id),
+                        _ => None,
+                    };
+                    Some(((reply, response), unavailable))
+                }
+            }
+        });
     }
 
     pub(super) async fn handle(
@@ -185,20 +241,42 @@ impl Delivery {
             Intent::Inspect(View::Status, _) if client.has_current_approval() => {
                 answer::Answer::notice(APPROVAL)
             }
-            Intent::Inspect(View::Status, project) => {
-                let inspection = local.inspection();
-                let turn = busy(client, local);
-                self.check.spawn(async move {
-                    let mut reply = reply;
-                    tokio::select! {
-                        () = reply.closed() => None,
-                        response = answer::status(&inspection, turn, project.as_deref(), &transcript) =>
-                            Some((reply, response))
+            Intent::Inspect(View::LastAnswer, _) => answer::replay(client, local).await?,
+            Intent::Inspect(view, project) => {
+                let view = if view == View::Pending {
+                    let (turn, delegated) = match local
+                        .inspection()
+                        .next_result(text, project.as_deref(), self.unavailable.as_ref())
+                        .await
+                    {
+                        Ok(selection) => selection,
+                        Err(reason) => {
+                            let _ = reply.send(answer::Answer::speech(reason, None));
+                            return Ok(());
+                        }
+                    };
+                    if !delegated {
+                        let response = answer::pending(client, local, &turn).await?;
+                        if response.turn.is_none() {
+                            self.unavailable = Some(turn);
+                        }
+                        let _ = reply.send(response);
+                        return Ok(());
                     }
-                });
+                    View::Report(turn)
+                } else {
+                    view
+                };
+                self.inspect(
+                    local.inspection(),
+                    view,
+                    project,
+                    busy(client, local),
+                    transcript,
+                    reply,
+                );
                 return Ok(());
             }
-            Intent::Inspect(View::LastAnswer, _) => answer::replay(client, local).await?,
             _ if text.is_empty() || text.starts_with('/') => {
                 let state = busy(client, local).unwrap_or("Voice cannot run controls.");
                 answer::Answer::notice(format!("Nothing sent. {state}"))
@@ -352,6 +430,7 @@ pub(super) async fn run(mut switch: watch::Receiver<bool>, port: &Port) -> Resul
                 enabled = *switch.borrow_and_update();
                 #[cfg(target_os = "macos")]
                 if !enabled {
+                    port.foreground.take();
                     port.capsule.set_voice(crate::capsule::Voice::Off);
                 }
                 continue;
@@ -367,7 +446,10 @@ pub(super) async fn run(mut switch: watch::Receiver<bool>, port: &Port) -> Resul
             "Voice off ({error}). Use /voice on to try again."
         )?;
         #[cfg(target_os = "macos")]
-        port.capsule.failed(error);
+        {
+            port.foreground.take();
+            port.capsule.failed(error);
+        }
     }
 }
 

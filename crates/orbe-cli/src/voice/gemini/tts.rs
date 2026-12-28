@@ -17,7 +17,7 @@ pub(in crate::voice) struct Tts(Response);
 
 fn request(client: &Client, key: HeaderValue, text: &str) -> RequestBuilder {
     let body = json!({
-        "model": "gemini-3.8-flash-tts",
+        "model": "gemini-3.8-flash-lite-tts",
         "store": false,
         "stream": true,
         "input": [{"type":"user_input","content":[
@@ -156,7 +156,7 @@ mod tests {
         assert!(request.headers()["x-goog-api-key"].is_sensitive());
         assert!(!format!("{request:?}").contains("redaction-fixture"));
         let body: Value = serde_json::from_slice(request.body().unwrap().as_bytes().unwrap())?;
-        assert_eq!(body["model"], "gemini-3.8-flash-tts");
+        assert_eq!(body["model"], "gemini-3.8-flash-lite-tts");
         assert_eq!(body["store"], false);
         assert_eq!(body["stream"], true);
         assert_eq!(

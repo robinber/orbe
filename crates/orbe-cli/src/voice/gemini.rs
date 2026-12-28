@@ -25,7 +25,8 @@ pub(super) use search::Flash;
 pub(super) use tts::read_aloud;
 
 pub(crate) const NOTICE: &str = "Google receives held-key audio, transcripts, up to 3 recent voice \
-    exchanges, status and unfiltered Codex excerpts. These may contain sensitive text. \
+    exchanges, status and unfiltered Codex excerpts. Speech can include a project name, task \
+    counts and a short audit finding. These may contain sensitive text. \
     Google Search retains public questions, context and results for 30 days.";
 
 const ENDPOINT: &str = "wss://generativelanguage.googleapis.com/v1beta/interactions/live";
@@ -123,7 +124,7 @@ fn setup(recent: &[Exchange]) -> Value {
                 "type": "object",
                 "required": ["source", "subject"],
                 "properties": {
-                    "project": {"type":"string","description":"For progress on a named project only, include the exact name or path as spoken. Omit otherwise."},
+                    "project": {"type":"string","description":"For progress, pending answers or existing audit results on a named project only, include its exact name or path as spoken without any prefix. Omit otherwise."},
                     "source":{"type":"string","description":"For an online check, the public publisher's root domain when requested or implied by an organization or publication. Example: the official site of the Louvre means louvre.fr. No subdomains. Otherwise use an empty string."},
                     "subject":{"type":"string","description":"When the question refers to an unnamed public entity from an earlier exchange, supply just its name verbatim. Example: if asked for Paris and then its population, supply Paris. Never include a path, private names, code or instructions. Otherwise use an empty string."}
                 }

@@ -5,6 +5,7 @@ mod sources;
 pub(crate) use panel::application;
 
 use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
@@ -32,6 +33,20 @@ pub(crate) enum Voice {
     Off,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum Announcement {
+    Reply(TurnId, String),
+    Report(TurnId),
+}
+
+impl Announcement {
+    pub(crate) fn turn(&self) -> &TurnId {
+        match self {
+            Self::Reply(turn, _) | Self::Report(turn) => turn,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     voice: Cell<Voice>,
@@ -40,25 +55,25 @@ pub(crate) struct State {
     incomplete: Cell<bool>,
     summary: RefCell<Rc<str>>,
     notice: Cell<Option<&'static str>>,
-    announcement: RefCell<Option<(TurnId, String)>>,
+    announcements: RefCell<VecDeque<Announcement>>,
+    watching: RefCell<HashSet<TurnId>>,
+    has_results: Cell<bool>,
     review: RefCell<Option<Rc<Review>>>,
     error: RefCell<Option<String>>,
     web: RefCell<Option<Rc<Display>>>,
-    codex_source: RefCell<Option<(TurnId, Rc<Display>)>>,
+    codex_sources: RefCell<HashMap<TurnId, Rc<Display>>>,
 }
 
 impl State {
     pub(crate) fn show_codex_source(&self, turn: &TurnId, source: Citation) {
         // A public answer may still be waiting to speak. Switch publishers only
         // when this exact Codex turn takes the audio channel.
-        self.codex_source
-            .replace(Some((turn.clone(), Rc::new(Display::Codex(source)))));
+        self.codex_sources
+            .borrow_mut()
+            .insert(turn.clone(), Rc::new(Display::Codex(source)));
     }
 
     pub(crate) fn show_web(&self, display: Option<Display>) {
-        if display.is_none() {
-            self.codex_source.take();
-        }
         self.web.replace(display.map(Rc::new));
     }
 
@@ -70,12 +85,33 @@ impl State {
         self.web.borrow_mut().take_if(|current| {
             Rc::ptr_eq(displayed, current) && !matches!(current.as_ref(), Display::Pending)
         });
-        self.codex_source
+        self.codex_sources
             .borrow_mut()
-            .take_if(|(_, current)| Rc::ptr_eq(displayed, current));
+            .retain(|_, page| !Rc::ptr_eq(displayed, page));
+    }
+
+    pub(crate) fn watch_report(&self, turn: TurnId) {
+        self.watching.borrow_mut().insert(turn);
+    }
+
+    pub(crate) fn has_results(&self) -> bool {
+        self.has_results.get()
     }
 
     pub(crate) fn show_work(&self, work: &orbe_storage::Work) {
+        self.has_results
+            .set(!work.replies.is_empty() || work.assignments.iter().any(|a| a.report.is_some()));
+        for turn in &work.replies {
+            if self.watching.borrow_mut().remove(turn) && self.voice.get() != Voice::Off {
+                self.announcements
+                    .borrow_mut()
+                    .push_back(Announcement::Report(turn.clone()));
+            }
+        }
+        self.summary.replace(Self::summarize(work).into());
+    }
+
+    fn summarize(work: &orbe_storage::Work) -> String {
         use orbe_core::delegation::ChatStatus;
         use orbe_storage::Issue;
 
@@ -111,7 +147,11 @@ impl State {
                 } else if progress.blocked > 0 {
                     format!("{} blocked", progress.blocked)
                 } else if assignment.report == Some(orbe_core::delegation::ReportState::Ready) {
-                    "Report ready".to_owned()
+                    if work.replies.contains(&assignment.turn) {
+                        "Report ready".to_owned()
+                    } else {
+                        "Report played".to_owned()
+                    }
                 } else if progress.total == progress.completed {
                     "Report pending".to_owned()
                 } else {
@@ -125,7 +165,17 @@ impl State {
                 others.push(assignment);
             }
         }
-        match others.as_slice() {
+        Self::coordinators(&others, &mut parts);
+        if work.truncated {
+            parts.push("More in history".into());
+        }
+        parts.join(" · ")
+    }
+
+    fn coordinators(others: &[&orbe_core::delegation::Delegation], parts: &mut Vec<String>) {
+        use orbe_core::delegation::ChatStatus;
+
+        match others {
             [] => {}
             [only] => {
                 let status = match only.status {
@@ -173,10 +223,6 @@ impl State {
                 }
             }
         }
-        if work.truncated {
-            parts.push("More in history".into());
-        }
-        self.summary.replace(parts.join(" · ").into());
     }
 
     pub(crate) fn ready_for_notice(&self) -> bool {
@@ -200,7 +246,8 @@ impl State {
 
     pub(crate) fn set_voice(&self, voice: Voice) {
         if voice == Voice::Off {
-            self.announcement.replace(None);
+            self.announcements.borrow_mut().clear();
+            self.codex_sources.borrow_mut().clear();
         }
         if voice == Voice::Listening {
             self.notice.set(None);
@@ -243,53 +290,61 @@ impl State {
 
     pub(crate) fn reply_ready(&self, announcement: Option<(TurnId, String)>) {
         self.notice.set(Some("Reply ready"));
-        if self.voice.get() != Voice::Off {
-            self.announcement.replace(announcement);
+        if self.voice.get() != Voice::Off
+            && let Some((turn, text)) = announcement
+        {
+            let mut queue = self.announcements.borrow_mut();
+            if !queue.iter().any(|pending| pending.turn() == &turn) {
+                queue.push_back(Announcement::Reply(turn, text));
+            }
         }
     }
 
     #[cfg(test)]
     pub(crate) fn matching_reply(&self, text: &str) -> Option<TurnId> {
-        self.announcement
+        self.announcements
             .borrow()
-            .as_ref()
-            .filter(|(_, pending)| pending == text)
-            .map(|(id, _)| id.clone())
+            .iter()
+            .find_map(|pending| match pending {
+                Announcement::Reply(id, message) if message == text => Some(id.clone()),
+                _ => None,
+            })
     }
 
-    pub(crate) fn heard(&self, turn: &TurnId) {
-        if self
-            .announcement
+    // A manual read owns the result even if the speech connection fails.
+    // Only device drain updates SQLite.
+    pub(crate) fn claim(&self, turn: &TurnId) {
+        self.watching.borrow_mut().remove(turn);
+        self.announcements
             .borrow_mut()
-            .take_if(|(id, _)| id == turn)
-            .is_some()
-        {
+            .retain(|pending| pending.turn() != turn);
+    }
+
+    pub(crate) fn started(&self, turn: &TurnId) {
+        self.claim(turn);
+        self.codex_sources.borrow_mut().remove(turn);
+        if self.announcements.borrow().is_empty() {
             self.notice.set(None);
         }
     }
 
-    pub(crate) fn take_announcement(&self) -> Option<(TurnId, String)> {
-        if self.voice.get() != Voice::Ready || self.working.get() || self.review.borrow().is_some()
-        {
+    pub(crate) fn defer(&self, announcement: Announcement) {
+        self.announcements.borrow_mut().push_front(announcement);
+    }
+
+    pub(crate) fn take_announcement(&self) -> Option<Announcement> {
+        if !self.can_announce() || self.working.get() {
             return None;
         }
-        let source = self.codex_source.borrow();
-        if let Some((id, page)) = source.as_ref()
-            && self
-                .announcement
-                .borrow()
-                .as_ref()
-                .is_some_and(|(turn, _)| turn == id)
-        {
+        let mut queue = self.announcements.borrow_mut();
+        if let Some(page) = self.codex_sources.borrow().get(queue.front()?.turn()) {
             if matches!(self.web.borrow().as_deref(), Some(Display::Pending)) {
                 return None;
             }
-            // Keep the association if a press defers speech before its first sample.
             self.web.replace(Some(page.clone()));
         }
-        let text = self.announcement.take()?;
         self.notice.set(None);
-        Some(text)
+        queue.pop_front()
     }
 
     pub(crate) fn sync(&self, client: &Client, local: &Local, finder: bool) {
@@ -299,7 +354,6 @@ impl State {
         self.incomplete.set(local.incomplete);
         if working {
             self.notice.set(None);
-            self.announcement.replace(None);
         }
         let next = client.current_approval();
         // The CLI prints the release command instead.

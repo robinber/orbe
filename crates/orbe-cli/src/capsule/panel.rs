@@ -281,7 +281,11 @@ impl Content {
                 },
             )
         } else if welcome.is_some() {
-            (if summary.is_empty() { 380.0 } else { 520.0 }, 156.0)
+            if summary.is_empty() {
+                (380.0, 176.0)
+            } else {
+                (520.0, 156.0)
+            }
         } else if !summary.is_empty() {
             (520.0, 56.0)
         } else {
@@ -432,7 +436,12 @@ impl Content {
             };
             let text = NSString::from_str(&subtitle);
             self.subtitle.setStringValue(&text);
-            self.subtitle.setToolTip(Some(&text));
+            let hint = if state.has_results() {
+                format!("{subtitle}\nSay “Lis le prochain résultat en attente.”")
+            } else {
+                subtitle
+            };
+            self.subtitle.setToolTip(Some(&NSString::from_str(&hint)));
         }
         let mid = self.title.frame().min().y;
         let mut x = 19.0;

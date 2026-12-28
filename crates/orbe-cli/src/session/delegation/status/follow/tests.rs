@@ -14,6 +14,7 @@ use orbe_storage::SqliteStore;
 
 struct Source {
     project: Project,
+    other: Option<Project>,
     online: Cell<bool>,
     complete: Cell<bool>,
     reads: Cell<usize>,
@@ -24,7 +25,9 @@ impl Worktrees for Source {
 
     fn worktrees(&self) -> impl Future<Output = std::result::Result<Vec<Project>, Self::Error>> {
         ready(if self.online.get() {
-            Ok(vec![self.project.clone()])
+            Ok(std::iter::once(self.project.clone())
+                .chain(self.other.clone())
+                .collect())
         } else {
             Err("offline")
         })
@@ -67,7 +70,7 @@ impl ReceiptObserver for Source {
     }
 }
 
-async fn accepted(home: &Path) -> Result<(Local, Source)> {
+async fn accepted(home: &Path, count: usize) -> Result<(Local, Source)> {
     let cwd = home.join(ASSISTANT);
     let path = home.join("Atlas");
     tokio::fs::create_dir_all(&cwd).await?;
@@ -77,7 +80,7 @@ async fn accepted(home: &Path) -> Result<(Local, Source)> {
     let data = home.join(".orbe");
     let store = SqliteStore::open(&data).await?;
     let chat = ChatId::new("chat")?;
-    for name in ["first", "second"] {
+    for name in ["first", "second"].into_iter().take(count) {
         let (id, parent) = store.record_intent(&main).await?;
         let turn = TurnId::new(name)?;
         let call = CallId::new(name)?;
@@ -114,6 +117,7 @@ async fn accepted(home: &Path) -> Result<(Local, Source)> {
         local,
         Source {
             project,
+            other: None,
             online: Cell::new(true),
             complete: Cell::new(false),
             reads: Cell::new(0),
@@ -125,7 +129,7 @@ async fn accepted(home: &Path) -> Result<(Local, Source)> {
 async fn restart_and_wake_use_read_only_receipts_and_keep_independent_counts() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let home = dir.path().canonicalize()?;
-    let (local, source) = accepted(&home).await?;
+    let (local, source) = accepted(&home, 2).await?;
     let port = Port::default();
     let cwd = home.join(ASSISTANT);
     let verify = async {
@@ -166,4 +170,87 @@ async fn restart_and_wake_use_read_only_receipts_and_keep_independent_counts() -
         () = local.follow(&cwd, &port, true, &source) => panic!("unexpected reader exit"),
         result = timeout(Duration::from_secs(3), verify) => result?,
     }
+}
+
+#[tokio::test]
+async fn a_spoken_finding_requires_the_right_registered_project_and_current_evidence() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().canonicalize()?;
+    let (local, mut source) = accepted(&home, 1).await?;
+    let other = home.join("Blue");
+    tokio::fs::create_dir(&other).await?;
+    source.other = Some(Project::new(other.to_str().unwrap(), "other")?);
+    source.complete.set(true);
+    let read = local.inspection();
+    let turn = TurnId::new("first")?;
+    for (transcript, project) in [
+        ("Audit Blue", None),
+        ("Audit Vulcan", None),
+        ("Atlas and Blue", Some("Atlas")),
+        ("Atlas", Some("Blue")),
+        ("Audit AtlasTwo", Some("Atlas")),
+    ] {
+        let (id, message) = read.finding(None, transcript, project, &source).await;
+        assert!(id.is_none() && !message.contains("Private"));
+    }
+    assert_eq!(source.reads.get(), 0);
+    for project in [None, Some("Projet Atlas"), Some("Atlas")] {
+        let (id, message) = read
+            .finding(None, "Audit du projet Atlas.", project, &source)
+            .await;
+        assert_eq!(id.as_ref(), Some(&turn));
+        assert_eq!(message, "Audit du projet Atlas. Private conclusion");
+    }
+    assert_eq!(read.pending_count().await, 1);
+    let counts = read.spoken_status("Atlas", None, false, &source).await?;
+    assert!(
+        matches!(counts, Some(crate::session::DelegationStatus::Counts(s))
+        if s.contains("5 tâches terminées sur 5") && !s.contains("Private"))
+    );
+    source.online.set(false);
+    let (id, message) = read.finding(Some(&turn), "", None, &source).await;
+    assert!(id.is_none() && !message.contains("Private"));
+    assert_eq!(read.pending_count().await, 1);
+    source.online.set(true);
+    source.complete.set(false);
+    let (id, message) = read.finding(Some(&turn), "", None, &source).await;
+    assert!(id.is_none() && !message.contains("Private"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn unavailable_audit_does_not_hide_later_direct_answers() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().canonicalize()?;
+    let (local, source) = accepted(&home, 1).await?;
+    source.complete.set(true);
+    let read = local.inspection();
+    let audit = TurnId::new("first")?;
+    read.finding(Some(&audit), "", None, &source).await;
+    let main = Conversation::new(ThreadId::new("thread")?, home.join(ASSISTANT));
+    let store = local.store.for_dispatch(false);
+    for name in ["A", "B"] {
+        let (id, parent) = store.record_intent(&main).await?;
+        let turn = TurnId::new(name)?;
+        store.acknowledge(&id, &parent, &turn).await?;
+        store.finish_displayed(&id, &parent, &turn).await?;
+    }
+    assert_eq!(read.pending_count().await, 3);
+    assert_eq!(
+        read.next_result("next", None, None).await?,
+        (audit.clone(), true)
+    );
+    assert!(read.next_result("Blue", Some("Blue"), None).await.is_err());
+    for name in ["A", "B"] {
+        let (id, delegated) = read.next_result("next", None, Some(&audit)).await?;
+        assert!(!delegated);
+        assert_eq!(id.as_str(), name);
+        local.played(&id).await?;
+    }
+    assert_eq!(
+        read.next_result("next", None, Some(&audit)).await?,
+        (audit, true)
+    );
+    Ok(())
 }
