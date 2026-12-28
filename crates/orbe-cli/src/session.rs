@@ -146,11 +146,17 @@ impl Local {
     }
 
     // No turn if Codex refused the request. The next one can be sent right away.
-    pub(super) async fn send(&mut self, client: &mut Client, text: &str) -> Result<Option<TurnId>> {
-        let (session, id, turn) = match dispatch(&self.store, client, text).await {
-            Err(DispatchError::Refused(_)) => return Ok(None),
-            result => result?,
-        };
+    pub(super) async fn send(
+        &mut self,
+        client: &mut Client,
+        text: &str,
+        dialogue: Option<&str>,
+    ) -> Result<Option<TurnId>> {
+        let (session, id, turn) =
+            match dispatch(&self.store, &mut client.with_dialogue(dialogue), text).await {
+                Err(DispatchError::Refused(_)) => return Ok(None),
+                result => result?,
+            };
         self.session = Some(Session {
             id: session,
             thread: client.conversation().thread_id().clone(),

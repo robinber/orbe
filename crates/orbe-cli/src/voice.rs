@@ -12,6 +12,8 @@ use crate::{Local, Result};
 
 mod answer;
 #[cfg(target_os = "macos")]
+mod dialogue;
+#[cfg(target_os = "macos")]
 mod gemini;
 #[cfg(target_os = "macos")]
 pub(super) use gemini::NOTICE;
@@ -28,6 +30,7 @@ pub(crate) mod tests;
 #[derive(PartialEq, Eq)]
 enum Intent {
     Ask,
+    FollowUp(String),
     Inspect(View, Option<String>),
 }
 
@@ -40,7 +43,7 @@ enum View {
 pub(super) struct Request {
     intent: Intent,
     transcript: String,
-    reply: oneshot::Sender<String>,
+    reply: oneshot::Sender<answer::Answer>,
 }
 
 // The terminal offers one slot only while selecting input. If another event
@@ -77,7 +80,7 @@ impl Port {
     }
 
     #[cfg(target_os = "macos")]
-    fn submit(&self, intent: Intent, transcript: String) -> oneshot::Receiver<String> {
+    fn submit(&self, intent: Intent, transcript: String) -> oneshot::Receiver<answer::Answer> {
         let (reply, receive) = oneshot::channel();
         if let Some(slot) = self.slot.take() {
             let _ = slot.send(Request {
@@ -111,7 +114,7 @@ fn busy(client: &Client, local: &Local) -> Option<&'static str> {
 #[derive(Default)]
 pub(super) struct Delivery {
     turn: Option<TurnId>,
-    reply: Option<oneshot::Sender<String>>,
+    reply: Option<oneshot::Sender<answer::Answer>>,
 }
 
 impl Delivery {
@@ -143,26 +146,32 @@ impl Delivery {
             Intent::Inspect(view, project) => {
                 answer::inspect(client, local, view, project.as_deref(), text).await?
             }
-            Intent::Ask if text.is_empty() || text.starts_with('/') => {
+            Intent::Ask | Intent::FollowUp(_) if text.is_empty() || text.starts_with('/') => {
                 let state = busy(client, local).unwrap_or("Voice cannot run controls.");
-                format!("Nothing sent. {state}")
+                answer::Answer::notice(format!("Nothing sent. {state}"))
             }
-            Intent::Ask => match controls::message(client, local, text).await? {
-                Sent::Started(id) => {
-                    writeln!(io::stderr(), "Voice submitted {text:?}")?;
-                    self.turn = Some(id);
-                    self.reply = Some(reply);
-                    return Ok(());
+            Intent::Ask | Intent::FollowUp(_) => {
+                let context = match &intent {
+                    Intent::FollowUp(context) => Some(context.as_str()),
+                    _ => None,
+                };
+                match controls::message(client, local, text, context).await? {
+                    Sent::Started(id) => {
+                        writeln!(io::stderr(), "Voice submitted {text:?}")?;
+                        self.turn = Some(id);
+                        self.reply = Some(reply);
+                        return Ok(());
+                    }
+                    Sent::Refused => {
+                        writeln!(io::stderr(), "{REFUSED}")?;
+                        answer::Answer::notice(REFUSED)
+                    }
+                    Sent::Blocked => {
+                        let state = busy(client, local).unwrap_or("Check Orbe.");
+                        answer::Answer::notice(format!("{state} No new request was sent."))
+                    }
                 }
-                Sent::Refused => {
-                    writeln!(io::stderr(), "{REFUSED}")?;
-                    REFUSED.into()
-                }
-                Sent::Blocked => {
-                    let state = busy(client, local).unwrap_or("Check Orbe.");
-                    format!("{state} No new request was sent.")
-                }
-            },
+            }
         };
         // A new press or a disconnect only withdraws interest in speech.
         let _ = reply.send(result);
@@ -178,7 +187,7 @@ impl Delivery {
             && self.turn.as_ref() == Some(id)
             && let Some(reply) = self.reply.take()
         {
-            let _ = reply.send(APPROVAL.into());
+            let _ = reply.send(answer::Answer::notice(APPROVAL));
         }
     }
 
@@ -212,7 +221,7 @@ impl Delivery {
             port.reply_ready(started_here.then(|| (id.clone(), answer.message.clone())));
         }
         if let Some(reply) = pending {
-            let _ = reply.send(answer.message);
+            let _ = reply.send(answer);
         }
         Ok(())
     }
@@ -289,7 +298,7 @@ async fn listen(port: &Port) -> Result<()> {
     Box::pin(session::listen(
         audio,
         port,
-        || gemini::connect(&client),
+        async |recent| gemini::connect(&client, recent).await,
         async |text| gemini::read_aloud(&client, text).await,
     ))
     .await

@@ -107,7 +107,7 @@ async fn background_work_announces_only_a_verified_reply_unless_replayed_first()
                 }
                 drop(pending);
                 let status = crate::voice::tests::status(port).await?;
-                assert!(status.contains("working"));
+                assert!(status.message.contains("working"));
                 state.set_voice(Voice::Speaking);
                 server
                     .send(json!({"method":"item/agentMessage/delta",
@@ -133,7 +133,7 @@ async fn background_work_announces_only_a_verified_reply_unless_replayed_first()
                 state.set_voice(Voice::Listening);
                 let replay = crate::voice::tests::replay(port);
                 server.answer(history, "Tests passed.").await?;
-                assert_eq!(replay.await?, expected);
+                assert_eq!(replay.await?.message, expected);
                 if replay_first {
                     state.heard(&state.matching_reply(expected).unwrap());
                 }
@@ -190,7 +190,7 @@ async fn a_turn_joined_after_restart_stays_silent_and_can_be_replayed() -> Resul
             assert!(port.capsule.take_announcement().is_none());
             let replay = crate::voice::tests::replay(port);
             server.answer("second", "Done.").await?;
-            assert_eq!(replay.await?, "Done.");
+            assert_eq!(replay.await?.message, "Done.");
             clicks.send("/detach".into()).await?;
             clicks.closed().await;
             Ok(())
@@ -214,7 +214,7 @@ async fn finder_stays_open_after_a_failed_or_refused_request() -> Result<()> {
             server
                 .send(json!({"id":start["id"],"error":{"code":-32600,"message":"private"}}))
                 .await?;
-            assert_eq!(refused.await?, crate::controls::REFUSED);
+            assert_eq!(refused.await?.message, crate::controls::REFUSED);
             assert_eq!(port.capsule.label(), "Ready");
 
             let failed = crate::voice::tests::ask(port, "Fail this");
@@ -223,7 +223,7 @@ async fn finder_stays_open_after_a_failed_or_refused_request() -> Result<()> {
                 .send(json!({"method":"turn/completed",
                     "params":{"threadId":"session","turn":{"id":"first","status":"failed"}}}))
                 .await?;
-            assert!(failed.await?.contains("did not complete"));
+            assert!(failed.await?.message.contains("did not complete"));
             assert_eq!(port.capsule.label(), "Turn failed");
             assert!(port.capsule.take_announcement().is_none());
 
@@ -241,7 +241,7 @@ async fn finder_stays_open_after_a_failed_or_refused_request() -> Result<()> {
                     "params":{"threadId":"session","turn":{"id":"second","status":"completed"}}}))
                 .await?;
             server.answer("second", "Done").await?;
-            assert_eq!(answer.await?, "Done");
+            assert_eq!(answer.await?.message, "Done");
             let turn = port.capsule.matching_reply("Done").unwrap();
             assert_eq!(turn.as_str(), "second");
             port.capsule.heard(&turn);
@@ -303,7 +303,10 @@ async fn finder_releases_an_unconfirmed_send_only_on_a_click() -> Result<()> {
             assert_eq!(card.action(false), None);
 
             let blocked = crate::voice::tests::ask(port, "Do not send").await?;
-            assert!(blocked.contains("unconfirmed") && blocked.contains("No new request"));
+            assert!(
+                blocked.message.contains("unconfirmed")
+                    && blocked.message.contains("No new request")
+            );
             let pending = store.load(&finder.cwd).await?.unwrap().pending.unwrap();
             assert_eq!(pending.id, request);
 
@@ -610,7 +613,7 @@ async fn finder_keeps_the_spoken_answer_after_a_project_write_decision() -> Resu
                 "No edits."
             };
             server.answer(turn, summary).await?;
-            assert_eq!(reply.await?, summary);
+            assert_eq!(reply.await?.message, summary);
             clicks.send("/detach".into()).await?;
             clicks.closed().await;
             Result::Ok(())
