@@ -28,7 +28,7 @@ pub(crate) const NOTICE: &str = "Google receives held-key audio, transcripts, up
 const ENDPOINT: &str = "wss://generativelanguage.googleapis.com/v1beta/interactions/live";
 const TOOL: &str = "route_request";
 const INSTRUCTION: &str = "You are Orbe's French voice interface. Speak natural, concise French unless \
-    asked for another language. For translations, including follow-ups, give the translation in \
+    asked for another language. For translations, including follow-ups, introduce the translation in French and then give it in \
     the requested language. Call route_request exactly once BEFORE speaking for every request. \
     Orbe already has your user's words. Do not \
     retry. Remain silent until the tool returns.\n\
