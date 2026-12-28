@@ -80,7 +80,14 @@ async fn upgrades_v1_without_losing_an_open_request_and_recovers_the_chat() -> R
             "observed_at",
             "project",
             "instance_id",
-            "tracked"
+            "tracked",
+            "report",
+            "run_id",
+            "total",
+            "completed",
+            "failed",
+            "blocked",
+            "progress_at"
         ]
     );
     Ok(())
@@ -442,6 +449,108 @@ async fn an_unsent_call_stays_claimed_and_cannot_acquire_a_late_chat() -> Result
         store
             .begin_delegation(&session, &parent, &turn, &call, Target::New)
             .await,
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn each_run_stays_with_one_receipt_across_restarts_and_stale_observations()
+-> Result<(), Error> {
+    let root = tempdir()?;
+    let data = root.path().join("data");
+    let store = SqliteStore::open(&data).await?;
+    let conversation = project(&root, "main").await?;
+    let workspace = Project::new("/Atlas", "instance")?;
+    let chat = ChatId::new("same")?;
+    for name in ["first", "second"] {
+        let (id, parent) = store.record_intent(&conversation).await?;
+        let turn = TurnId::new(name)?;
+        let call = CallId::new(name)?;
+        let receipt = ReceiptId::new(name)?;
+        store.acknowledge(&id, &parent, &turn).await?;
+        let target = if name == "first" {
+            Target::New
+        } else {
+            Target::FollowUp(&chat)
+        };
+        store
+            .begin_for_project(&id, &parent, &turn, &call, target, Some(&workspace))
+            .await?;
+        store.expect_report(&id, &call).await?;
+        if name == "first" {
+            store.record_chat(&id, &call, &chat).await?;
+        }
+        store.record_receipt(&id, &call, &chat, &receipt).await?;
+        store
+            .observe_chat(&id, &chat, &receipt, ChatStatus::Shared)
+            .await?;
+        store.finish_displayed(&id, &parent, &turn).await?;
+    }
+    let id = store.load(conversation.workspace()).await?.unwrap().id;
+    let work = store.work(&id).await?;
+    let [first, second] = work.assignments.as_slice() else {
+        panic!("expected two receipts")
+    };
+    let mut tasks = Progress {
+        run: RunId::new("run_000000000001")?,
+        total: 4,
+        completed: 3,
+        failed: 1,
+        blocked: 0,
+    };
+    denied(
+        store
+            .record_progress(&id, first, &tasks, ReportState::Ready)
+            .await,
+    );
+    store
+        .record_progress(&id, first, &tasks, ReportState::Waiting)
+        .await?;
+    assert!(
+        store
+            .record_progress(&id, second, &tasks, ReportState::Waiting)
+            .await
+            .is_err()
+    );
+    tasks.total = 5;
+    tasks.completed = 5;
+    tasks.failed = 0;
+    store
+        .record_progress(&id, first, &tasks, ReportState::Ready)
+        .await?;
+    denied(
+        store
+            .record_progress(&id, first, &tasks, ReportState::Waiting)
+            .await,
+    );
+    tasks.run = RunId::new("run_000000000002")?;
+    denied(
+        store
+            .record_progress(&id, first, &tasks, ReportState::Ready)
+            .await,
+    );
+    store
+        .record_progress(&id, second, &tasks, ReportState::Ready)
+        .await?;
+    store.pool.close().await;
+
+    let store = SqliteStore::open(&data).await?;
+    let work = store.work(&id).await?;
+    assert_eq!(work.assignments[0].report, Some(ReportState::Ready));
+    assert_ne!(work.assignments[0].progress, work.assignments[1].progress);
+    assert_eq!(work.assignments[1].progress.as_ref(), Some(&tasks));
+    assert!(work.assignments[0].progress_at.is_some());
+    store
+        .observe_chat(&id, &chat, &ReceiptId::new("second")?, ChatStatus::Fenced)
+        .await?;
+    denied(
+        store
+            .record_progress(&id, second, &tasks, ReportState::Ready)
+            .await,
+    );
+    assert_ne!(
+        store.work(&id).await?.assignments[1].report,
+        Some(ReportState::Ready)
     );
     Ok(())
 }

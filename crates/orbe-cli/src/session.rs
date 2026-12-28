@@ -11,7 +11,7 @@ use orbe_core::{DispatchError, Runtime, TurnId, dispatch};
 use orbe_storage::{Completion, SqliteStore};
 
 use crate::{Options, Result};
-pub(crate) use delegation::status::{DelegationStatus, Observation, ReceiptObserver};
+pub(crate) use delegation::status::{DelegationStatus, Inspection, Observation, ReceiptObserver};
 pub(crate) use projects::Worktrees;
 
 pub(super) const ASSISTANT: &str = "Library/Application Support/Orbe/Assistant";

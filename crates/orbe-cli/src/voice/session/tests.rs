@@ -626,6 +626,33 @@ async fn preserves_early_syllables_and_accepts_either_event_order() -> Result<()
 }
 
 #[tokio::test(start_paused = true)]
+async fn duplicate_conversation_call_requests_clarification_without_dispatch() -> Result<()> {
+    let port = Port::default();
+    let mut request = port.ready();
+    let mut script = Script {
+        events: [call(), transcript()].into(),
+        duplicate: Some(Duplicate::Replied),
+        ..Script::default()
+    };
+    let mut timer = time::interval(POLL);
+    press(
+        &mut microphone(),
+        &mut timer,
+        ready(Ok((&mut script, Route::Live))),
+        &port,
+    )
+    .await?;
+    assert!(request.try_recv().is_err());
+    assert!(
+        port.search
+            .notice
+            .take()
+            .is_some_and(|text| text.contains("reformuler"))
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_duplicate_before_or_after_the_result_ends_only_this_press() -> Result<()> {
     let port = Port::default();
     for duplicate in [Some(Duplicate::Waiting), Some(Duplicate::Replied), None] {

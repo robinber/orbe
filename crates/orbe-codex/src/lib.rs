@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use approvals::Approvals;
 pub use approvals::{Approval, Decision};
-pub use orca::{OrcaAction, OrcaCall};
+pub use orca::{Coordination, OrcaAction, OrcaCall};
 use rpc::Rpc;
 
 const ANSWER_GUIDANCE: &str = "When compatible with the user's requested format, start the final \
@@ -179,7 +179,7 @@ fn verify(thread: &Value, cwd: &str, expected: Option<&ThreadId>) -> Result<Thre
 pub struct Client {
     rpc: Rpc,
     conversation: Conversation,
-    resumed_assistant: Option<String>,
+    resumed_context: Option<(&'static str, String)>,
     approvals: Approvals,
     // History can report completion before the live terminal event arrives.
     terminal_seen: bool,
@@ -298,6 +298,7 @@ impl Client {
             };
             ("untrusted", text.to_owned(), Approvals::default())
         };
+        let guidance = format!("{guidance}\n{}", orca::ORCHESTRATION);
         let instructions = format!("{guidance}\n{ANSWER_GUIDANCE}\n{DIALOGUE_GUIDANCE}");
         let opened = if let Some(id) = resume {
             let read = rpc
@@ -359,7 +360,13 @@ impl Client {
         let mut client = Self {
             rpc,
             conversation: Conversation::new(id, workspace.to_owned()),
-            resumed_assistant: (assistant && resume.is_some()).then_some(guidance),
+            resumed_context: resume.map(|_| {
+                if assistant {
+                    ("orbe", guidance)
+                } else {
+                    ("orbe_orchestration", orca::ORCHESTRATION.to_owned())
+                }
+            }),
             approvals,
             terminal_seen: false,
             rejoined: false,
@@ -604,10 +611,10 @@ impl Runtime for Turn<'_> {
             // Omitting the map would retain context from the previous turn.
             "additionalContext": {}
         });
-        if let Some(guidance) = &client.resumed_assistant {
+        if let Some((name, guidance)) = &client.resumed_context {
             // Resume can retain an earlier developer message in model history.
             // Use one stable application context key, separate from the user's text.
-            params["additionalContext"]["orbe"] = json!({
+            params["additionalContext"][*name] = json!({
                 "kind":"application", "value":guidance
             });
         }

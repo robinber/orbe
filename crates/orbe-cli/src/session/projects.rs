@@ -114,6 +114,21 @@ pub(super) fn candidates(projects: &[Project]) -> String {
     )
 }
 
+// Explicit orchestrations in a project CLI use the same local registry as Finder.
+// The CLI can only ask for its own working directory.
+pub(super) async fn cli_project(
+    source: &impl Worktrees,
+    workspace: &Path,
+) -> Result<Project, &'static str> {
+    let home = super::home().map_err(|_| "Cannot verify the home directory.")?;
+    let path = workspace
+        .to_str()
+        .ok_or("Cannot verify the project path.")?;
+    resolve(source, &home, path)
+        .await
+        .map_err(|_| "Cannot verify this project in Orca. No assignment sent.")
+}
+
 pub(super) async fn resolve(
     source: &impl Worktrees,
     home: &Path,

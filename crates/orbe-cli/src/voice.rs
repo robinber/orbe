@@ -60,6 +60,7 @@ pub(super) struct Port {
     superseded: Cell<bool>,
     pub(super) wake: tokio::sync::Notify,
     pub(super) playback: tokio::sync::Notify,
+    pub(super) follow: tokio::sync::Notify,
     pub(super) played: Cell<Vec<TurnId>>,
     #[cfg(target_os = "macos")]
     pub(super) capsule: crate::capsule::State,
@@ -128,15 +129,27 @@ fn busy(client: &Client, local: &Local) -> Option<&'static str> {
     }
 }
 
+type StatusReply = (oneshot::Sender<answer::Answer>, answer::Answer);
+
 // A later press can drop the reply channel without ending this turn.
 // Only work accepted in this session can trigger an announcement.
 #[derive(Default)]
 pub(super) struct Delivery {
+    // At most one read. Dropping this set cancels an outstanding local CLI process.
+    check: tokio::task::JoinSet<Option<StatusReply>>,
     turn: Option<TurnId>,
     reply: Option<oneshot::Sender<answer::Answer>>,
 }
 
 impl Delivery {
+    pub(super) async fn checked(&mut self) -> Result<Option<StatusReply>> {
+        if let Some(result) = self.check.join_next().await {
+            Ok(result?)
+        } else {
+            std::future::pending().await
+        }
+    }
+
     // Supersede even an answer already queued for playback.
     pub(super) fn typed(&mut self, port: &Port, line: &str) {
         if !matches!(line.trim(), "" | "/status" | "/history") {
@@ -153,6 +166,7 @@ impl Delivery {
         port: &Port,
     ) -> Result<()> {
         self.reply = None;
+        self.check.shutdown().await;
         let Request {
             intent,
             transcript,
@@ -163,9 +177,28 @@ impl Delivery {
         }
         let text = transcript.trim();
         let result = match intent {
-            Intent::Inspect(view, project) => {
-                answer::inspect(client, local, view, project.as_deref(), text).await?
+            Intent::Inspect(_, ref project)
+                if !answer::project_matches(client, local, project.as_deref()) =>
+            {
+                answer::Answer::notice("This CLI conversation belongs to a different project.")
             }
+            Intent::Inspect(View::Status, _) if client.has_current_approval() => {
+                answer::Answer::notice(APPROVAL)
+            }
+            Intent::Inspect(View::Status, project) => {
+                let inspection = local.inspection();
+                let turn = busy(client, local);
+                self.check.spawn(async move {
+                    let mut reply = reply;
+                    tokio::select! {
+                        () = reply.closed() => None,
+                        response = answer::status(&inspection, turn, project.as_deref(), &transcript) =>
+                            Some((reply, response))
+                    }
+                });
+                return Ok(());
+            }
+            Intent::Inspect(View::LastAnswer, _) => answer::replay(client, local).await?,
             _ if text.is_empty() || text.starts_with('/') => {
                 let state = busy(client, local).unwrap_or("Voice cannot run controls.");
                 answer::Answer::notice(format!("Nothing sent. {state}"))

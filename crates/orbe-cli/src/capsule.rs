@@ -96,12 +96,42 @@ impl State {
             1 => parts.push("1 reply pending".into()),
             count => parts.push(format!("{count} replies pending")),
         }
-        match work.assignments.as_slice() {
+        let mut others = Vec::new();
+        for assignment in &work.assignments {
+            if assignment.report.is_some()
+                && matches!(
+                    assignment.status,
+                    ChatStatus::TimedOut | ChatStatus::Replied | ChatStatus::Shared
+                )
+                && let Some(progress) = &assignment.progress
+            {
+                let name = assignment.project.as_ref().map_or("Orca", |p| p.name());
+                let label = if progress.failed > 0 {
+                    format!("{} failed", progress.failed)
+                } else if progress.blocked > 0 {
+                    format!("{} blocked", progress.blocked)
+                } else if assignment.report == Some(orbe_core::delegation::ReportState::Ready) {
+                    "Report ready".to_owned()
+                } else if progress.total == progress.completed {
+                    "Report pending".to_owned()
+                } else {
+                    "In progress".to_owned()
+                };
+                parts.push(format!(
+                    "{name} · {}/{} · {label}",
+                    progress.completed, progress.total
+                ));
+            } else {
+                others.push(assignment);
+            }
+        }
+        match others.as_slice() {
             [] => {}
             [only] => {
                 let status = match only.status {
                     ChatStatus::Unconfirmed => "Delivery unconfirmed",
                     ChatStatus::Accepted => "Assignment accepted",
+                    ChatStatus::TimedOut if only.report.is_some() => "Awaiting coordinator",
                     ChatStatus::TimedOut => "Wait timed out",
                     ChatStatus::Replied | ChatStatus::Shared => {
                         "Coordinator replied · Workers unverified"
@@ -339,11 +369,11 @@ struct Review {
 impl Review {
     fn new(request: &Approval, workspace: &Path, local: &Local) -> Option<Self> {
         let (title, details, accept, decline) = if let Some(call) = &request.orca {
-            let destination = local.destination(request, call, workspace)?;
+            let (destination, text) = local.destination(request, call, workspace)?;
             // Distinguish invisible characters from their literal escape sequences.
             // Only the preview is escaped. Orca receives the original assignment.
             let mut assignment = String::new();
-            for ch in call.assignment.chars() {
+            for ch in text.chars() {
                 match ch {
                     '\n' | '\'' | '"' => assignment.push(ch),
                     _ => assignment.extend(ch.escape_debug()),

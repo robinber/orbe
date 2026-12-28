@@ -23,6 +23,7 @@ impl ReceiptObserver for Registry {
         &self,
         chat: &ChatId,
         receipt: &ReceiptId,
+        _audit: Option<&orbe_core::storage::RequestId>,
     ) -> impl Future<Output = std::result::Result<Observation<Self::Error>, Self::Error>> {
         assert_eq!(chat.as_str(), "first");
         assert_eq!(receipt.as_str(), "first");
@@ -119,7 +120,8 @@ async fn spoken_project_checks_never_fall_back_to_the_latest_other_chat() -> Res
                 incomplete: false,
                 #[cfg(target_os = "macos")]
                 verification: None,
-            };
+            }
+            .inspection();
             assert!(
                 local
                     .spoken_status("What about Boreal?", None, false, &registry)
@@ -150,7 +152,8 @@ async fn spoken_project_checks_never_fall_back_to_the_latest_other_chat() -> Res
         incomplete: false,
         #[cfg(target_os = "macos")]
         verification: None,
-    };
+    }
+    .inspection();
     for (utterance, selector, progress) in [
         ("Results for Atlas?", Some("atlas"), false),
         ("And ATLAS?", None, false),

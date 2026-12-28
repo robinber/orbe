@@ -5,6 +5,13 @@ use serde_json::{Value, json};
 
 use crate::approvals::unsafe_character;
 
+pub(super) const ORCHESTRATION: &str = concat!(
+    "For an explicit orchestration or multiple agents, start the assignment field of orbe_orca ",
+    "with the exact line ORBE_ORCHESTRATE followed by a newline and the full assignment. ",
+    "This applies to start and follow_up. Never include that line in ordinary chat or status. ",
+    "Orbe adds the local run and report instructions before user approval."
+);
+
 pub(super) const INSTRUCTIONS: &str = concat!(
     "Always use the orbe_orca tool for Orca. Send one combined assignment for all requested reviewers. ",
     "Keep the main conversation available while workers run. Never invoke Orca in the shell or through other tools."
@@ -15,6 +22,7 @@ pub(super) const ASSISTANT: &str = concat!(
     "These instructions replace earlier restrictions on project discovery and delegation. ",
     "Only your first line is spoken. Give the actual answer there in one short, self-contained plain sentence, ",
     "including the project names when asked for a list, never just a count or a preamble. ",
+    "Requests addressed to Codex are for this conversation and require no project by default. ",
     "Answer general questions here. On request, find local projects with read-only shell commands. ",
     "Verify an explicit path directly. For names or lists, orbe_orca status with empty project and assignment ",
     "lists only registered Orca projects. If unavailable, empty or missing the requested project, ",
@@ -95,6 +103,15 @@ pub enum OrcaAction {
     Status,
 }
 
+/// The coordinator's role in this proposal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Coordination {
+    /// An ordinary message or status check.
+    Chat,
+    /// An explicit request to orchestrate workers.
+    Workers,
+}
+
 /// One validated tool call. A proposal alone grants no permission to act.
 #[derive(Clone)]
 pub struct OrcaCall {
@@ -102,7 +119,9 @@ pub struct OrcaCall {
     pub call: CallId,
     /// Operation requested by the runtime.
     pub action: OrcaAction,
-    /// Exact assignment to preview. Empty for a status check.
+    /// Whether Orbe must include the worker protocol in the preview.
+    pub coordination: Coordination,
+    /// Proposed assignment without its protocol line. Empty for a status check.
     pub assignment: String,
     /// Project selector from a main conversation. CLI threads have no selector.
     pub project: Option<String>,
@@ -149,9 +168,15 @@ impl OrcaCall {
             "status" if assignment.is_empty() => OrcaAction::Status,
             _ => return None,
         };
+        let (coordination, assignment) = match assignment.strip_prefix("ORBE_ORCHESTRATE\n") {
+            Some(body) if !body.trim().is_empty() => (Coordination::Workers, body),
+            None if assignment != "ORBE_ORCHESTRATE" => (Coordination::Chat, assignment),
+            _ => return None,
+        };
         Some(Self {
             call,
             action,
+            coordination,
             assignment: assignment.to_owned(),
             project,
         })
@@ -167,6 +192,25 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{OrcaAction, OrcaCall};
+
+    #[test]
+    fn only_a_protocol_line_can_request_workers() {
+        let mut input = json!({"tool":"orbe_orca","namespace":null,"callId":"id",
+            "arguments":{"action":"follow_up","assignment":"ORBE_ORCHESTRATE\nAudit"}});
+        let call = OrcaCall::parse(&input).unwrap();
+        assert_eq!(call.coordination, super::Coordination::Workers);
+        assert_eq!(call.assignment, "Audit");
+        input["arguments"]["action"] = json!("status");
+        assert!(OrcaCall::parse(&input).is_none());
+        input["arguments"]["action"] = json!("start");
+        input["arguments"]["assignment"] = json!("ORBE_ORCHESTRATE\n ");
+        assert!(OrcaCall::parse(&input).is_none());
+        input["arguments"]["assignment"] = json!("Explain\nORBE_ORCHESTRATE\nAudit");
+        assert_eq!(
+            OrcaCall::parse(&input).unwrap().coordination,
+            super::Coordination::Chat
+        );
+    }
 
     #[test]
     fn the_main_tool_accepts_a_project_but_no_chat_or_unsafe_selector() {

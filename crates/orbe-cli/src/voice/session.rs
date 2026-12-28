@@ -352,6 +352,11 @@ async fn exchange<P: Provider, R: Router>(
         Ok(false) => return Ok(()),
         Ok(true) => {}
         Err(error) if error.is::<DuplicateCall>() => {
+            if pending.as_ref().is_some_and(|entry| !entry.from_tool) {
+                port.search
+                    .notice
+                    .set(Some("Peux-tu reformuler ta demande ? Je n’ai rien envoyé."));
+            }
             // Drop this socket without a second action. The next press starts fresh.
             writeln!(
                 io::stderr(),

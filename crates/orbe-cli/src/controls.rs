@@ -161,7 +161,7 @@ pub(super) async fn handle<'a>(
         ("/detach", "") => return Ok(Outcome::Detach),
         ("/status", "") => {
             status(client, local)?;
-            local.refresh_delegation().await?;
+            local.inspection().refresh_delegation().await?;
         }
         ("/history", "") => history(client).await?,
         ("/approve" | "/decline", id) if !id.is_empty() && !id.contains(char::is_whitespace) => {
