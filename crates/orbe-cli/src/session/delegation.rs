@@ -329,6 +329,46 @@ impl Local {
         Report::unconfirmed(error)
     }
 
+    async fn claim_delegation(
+        &self,
+        id: &SessionId,
+        parent: &orbe_core::storage::RequestId,
+        turn: &orbe_core::TurnId,
+        preview: &Preview,
+        call: &OrcaCall,
+        target: Target<'_>,
+    ) -> Option<Report> {
+        if self
+            .store
+            .begin_for_project(
+                id,
+                parent,
+                turn,
+                &call.call,
+                target,
+                preview.project.as_ref(),
+            )
+            .await
+            .is_err()
+        {
+            return Some(Report::failed(
+                "Orca target changed or assignment already recorded. No retry.",
+            ));
+        }
+        if call.coordination == Coordination::Workers
+            && self.store.expect_report(id, &call.call).await.is_err()
+        {
+            return Some(
+                if self.store.record_not_sent(id, &call.call).await.is_err() {
+                    Report::unconfirmed("could not register the orchestration")
+                } else {
+                    Report::failed("Could not register the orchestration. No assignment sent.")
+                },
+            );
+        }
+        None
+    }
+
     async fn delegate(
         &self,
         client: &mut Client,
@@ -348,24 +388,11 @@ impl Local {
             .active_turn()
             .ok_or(Error::StaleApproval)?;
         let target = preview.target(call.action)?;
-        let saved = self
-            .store
-            .begin_for_project(
-                id,
-                &parent.id,
-                turn,
-                &call.call,
-                target,
-                preview.project.as_ref(),
-            )
-            .await;
-        if saved.is_err()
-            || (call.coordination == Coordination::Workers
-                && self.store.expect_report(id, &call.call).await.is_err())
+        if let Some(report) = self
+            .claim_delegation(id, &parent.id, turn, preview, call, target)
+            .await
         {
-            return Ok(Report::failed(
-                "Orca target changed or assignment already recorded. No retry.",
-            ));
+            return Ok(report);
         }
         let orca = orca::Client::local();
         let home = self.assistant_home.as_deref();

@@ -573,3 +573,58 @@ async fn each_run_stays_with_one_receipt_across_restarts_and_stale_observations(
     assert_eq!(store.work(&id).await?.replies, [] as [TurnId; 0]);
     Ok(())
 }
+
+#[tokio::test]
+async fn record_not_sent_and_record_receipt_survive_parent_turn_completion() -> Result<(), Error> {
+    let root = tempdir()?;
+    let store = SqliteStore::open(&root.path().join("data")).await?;
+    let conversation = project(&root, "project").await?;
+
+    // Unsent rollback still succeeds and clears tracked/report after parent finishes.
+    let (session, first_req) = store.record_intent(&conversation).await?;
+    let first_turn = TurnId::new("first")?;
+    let first_call = CallId::new("first-call")?;
+    store.acknowledge(&session, &first_req, &first_turn).await?;
+    store
+        .begin_delegation(&session, &first_req, &first_turn, &first_call, Target::New)
+        .await?;
+    store.expect_report(&session, &first_call).await?;
+    store
+        .finish_displayed(&session, &first_req, &first_turn)
+        .await?;
+    store.record_not_sent(&session, &first_call).await?;
+    assert_eq!(
+        store.work(&session).await?.assignments,
+        [] as [Delegation; 0]
+    );
+
+    // An accepted Orca receipt is still recorded if the parent turn finished concurrently.
+    let (_, second_req) = store.record_intent(&conversation).await?;
+    let second_turn = TurnId::new("second")?;
+    let second_call = CallId::new("second-call")?;
+    let chat = ChatId::new("chat-late")?;
+    let receipt = ReceiptId::new("receipt-late")?;
+    store
+        .acknowledge(&session, &second_req, &second_turn)
+        .await?;
+    store
+        .begin_delegation(
+            &session,
+            &second_req,
+            &second_turn,
+            &second_call,
+            Target::New,
+        )
+        .await?;
+    store
+        .finish_displayed(&session, &second_req, &second_turn)
+        .await?;
+    store.record_chat(&session, &second_call, &chat).await?;
+    store
+        .record_receipt(&session, &second_call, &chat, &receipt)
+        .await?;
+    let saved = store.latest_delegation(&session).await?.unwrap();
+    assert_eq!(saved.status, ChatStatus::Accepted);
+    assert_eq!(saved.receipt, Some(receipt));
+    Ok(())
+}

@@ -64,7 +64,8 @@ impl DelegationStore for SqliteStore {
 
     async fn record_not_sent(&self, session: &SessionId, call: &CallId) -> Result<(), Error> {
         let result = sqlx::query(
-            "UPDATE delegations SET status = 'not_sent', observed_at = unixepoch()
+            "UPDATE delegations SET status = 'not_sent', tracked = 0, report = NULL,
+                    observed_at = unixepoch()
              WHERE call_id = ? AND status = 'unconfirmed'
                AND parent_id IN (SELECT id FROM requests WHERE session_id = ?)",
         )
@@ -84,7 +85,7 @@ impl DelegationStore for SqliteStore {
         let result = sqlx::query(
             "UPDATE delegations SET chat_id = ?1, observed_at = unixepoch()
              WHERE call_id = ?2 AND chat_id IS NULL AND status = 'unconfirmed'
-               AND parent_id IN (SELECT id FROM requests WHERE session_id = ?3 AND state = 'pending')
+               AND parent_id IN (SELECT id FROM requests WHERE session_id = ?3)
                AND NOT EXISTS (SELECT 1 FROM delegations WHERE chat_id = ?1)",
         )
         .bind(chat.as_str())

@@ -189,7 +189,7 @@ impl Client {
                 if history.status == Status::InProgress {
                     self.conversation.begin(&thread, history.id.clone())?;
                     self.rejoined = true;
-                } else if self.conversation.active_turn().is_some() {
+                } else if self.conversation.active_turn() == Some(&history.id) {
                     self.finish(&thread, &history.id)?;
                 }
             }

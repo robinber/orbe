@@ -87,11 +87,25 @@ pub(super) async fn replay(client: &mut Client, local: &Local) -> Result<Answer>
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+pub(super) enum Outcome {
+    #[default]
+    Other,
+    Approval,
+    Refused,
+    Blocked,
+    Failed,
+    #[cfg(target_os = "macos")]
+    Unverified,
+}
+
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) struct Answer {
     pub(crate) message: String,
     pub(super) turn: Option<TurnId>,
     pub(super) speech: bool,
+    pub(super) outcome: Outcome,
 }
 
 impl Answer {
@@ -100,14 +114,20 @@ impl Answer {
             message: message.into(),
             turn,
             speech: true,
+            outcome: Outcome::Other,
         }
     }
 
     pub(super) fn notice(message: impl Into<String>) -> Self {
+        Self::outcome(message, Outcome::Other)
+    }
+
+    pub(super) fn outcome(message: impl Into<String>, outcome: Outcome) -> Self {
         Self {
             message: message.into(),
             turn: None,
             speech: false,
+            outcome,
         }
     }
 }
@@ -154,22 +174,25 @@ pub(super) async fn read(
     if local.needs_web_proof(id).await? {
         if let Some(searched) = client.offline_search(id) {
             if searched {
-                return Ok(Answer::notice(
+                return Ok(Answer::outcome(
                     "Codex used web search despite the prohibition.",
+                    Outcome::Unverified,
                 ));
             }
         } else {
             let Some((_, requirement)) = local.verification.as_ref().filter(|(turn, _)| turn == id)
             else {
-                return Ok(Answer::notice(
+                return Ok(Answer::outcome(
                     "No verified source is available for this reply.",
+                    Outcome::Unverified,
                 ));
             };
             let Some(source) =
                 super::search::codex_source(client, id, requirement, reply.unwrap_or_default())
             else {
-                return Ok(Answer::notice(
+                return Ok(Answer::outcome(
                     "Codex did not supply a matching verified source.",
+                    Outcome::Unverified,
                 ));
             };
             if let Some(port) = notify {
@@ -269,6 +292,7 @@ fn spoken(reply: &str, id: &TurnId) -> Answer {
         message,
         turn: Some(id.clone()),
         speech: false,
+        outcome: Outcome::Other,
     }
 }
 

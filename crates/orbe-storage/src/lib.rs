@@ -13,7 +13,7 @@ use sqlx::{Row, SqlitePool};
 use std::io;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use tokio::fs;
 
 /// Failures opening the store or applying a session transition.
@@ -154,18 +154,77 @@ impl SqliteStore {
     }
 }
 
+fn normalize_storage_dir(directory: &Path) -> Result<PathBuf, Error> {
+    if !directory.is_absolute() {
+        return Err(Error::InsecurePath);
+    }
+    let mut clean = PathBuf::new();
+    for component in directory.components() {
+        match component {
+            Component::ParentDir => return Err(Error::InsecurePath),
+            Component::CurDir => {}
+            other => clean.push(other),
+        }
+    }
+    if clean == Path::new("/") {
+        return Err(Error::InsecurePath);
+    }
+    Ok(clean)
+}
+
+fn verify_dir_component(
+    prefix: &Path,
+    clean: &Path,
+    meta: &std::fs::Metadata,
+) -> Result<(), Error> {
+    if meta.file_type().is_symlink() {
+        // macOS mounts /var and /tmp as root-owned top-level symlinks.
+        let os_root_link =
+            prefix != clean && prefix.parent() == Some(Path::new("/")) && meta.uid() == 0;
+        if !os_root_link {
+            return Err(Error::InsecurePath);
+        }
+    } else if !meta.is_dir() {
+        return Err(Error::InsecurePath);
+    }
+    Ok(())
+}
+
+async fn create_private_dir(clean: &Path) -> Result<(), Error> {
+    let mut prefix = PathBuf::new();
+    for component in clean.components() {
+        prefix.push(component);
+        if prefix == Path::new("/") {
+            continue;
+        }
+        match fs::symlink_metadata(&prefix).await {
+            Ok(meta) => verify_dir_component(&prefix, clean, &meta)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match fs::DirBuilder::new().mode(0o700).create(&prefix).await {
+                    Ok(()) => {}
+                    Err(create) if create.kind() == io::ErrorKind::AlreadyExists => {
+                        let meta = fs::symlink_metadata(&prefix).await?;
+                        verify_dir_component(&prefix, clean, &meta)?;
+                    }
+                    Err(create) => return Err(create.into()),
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
 async fn private_database(directory: &Path) -> Result<PathBuf, Error> {
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .recursive(true)
-        .create(directory)
-        .await?;
-    let dir = fs::symlink_metadata(directory).await?;
-    if !dir.is_dir() || dir.mode() & 0o077 != 0 {
+    let clean = normalize_storage_dir(directory)?;
+    create_private_dir(&clean).await?;
+
+    let dir = fs::symlink_metadata(&clean).await?;
+    if dir.file_type().is_symlink() || !dir.is_dir() || dir.mode() & 0o077 != 0 {
         return Err(Error::InsecurePath);
     }
 
-    let path = fs::canonicalize(directory).await?.join("orbe.sqlite3");
+    let path = fs::canonicalize(&clean).await?.join("orbe.sqlite3");
     if let Err(error) = fs::OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -177,7 +236,12 @@ async fn private_database(directory: &Path) -> Result<PathBuf, Error> {
         return Err(error.into());
     }
     let file = fs::symlink_metadata(&path).await?;
-    if !file.is_file() || file.nlink() != 1 || file.mode() & 0o077 != 0 {
+    if file.file_type().is_symlink()
+        || !file.is_file()
+        || file.nlink() != 1
+        || file.mode() & 0o077 != 0
+        || file.uid() != dir.uid()
+    {
         return Err(Error::InsecurePath);
     }
     Ok(path)
@@ -241,7 +305,7 @@ impl Storage for SqliteStore {
     ) -> Result<(SessionId, RequestId), Error> {
         let workspace = project_key(conversation.workspace()).await?;
         let thread = conversation.thread_id().as_str();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
             "INSERT INTO sessions (workspace, runtime, thread_id) VALUES (?, 'codex', ?)
              ON CONFLICT DO NOTHING",

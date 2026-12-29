@@ -1,8 +1,8 @@
 mod permissions;
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
-use std::hash::{BuildHasher, RandomState};
+use std::hash::{BuildHasher, Hash, RandomState};
 use std::path::{Path, PathBuf};
 
 use orbe_core::TurnId;
@@ -126,12 +126,55 @@ impl Approval {
     }
 }
 
+const MAX_SEEN: usize = 1024;
+
+struct BoundedSet<T> {
+    set: HashSet<T>,
+    order: VecDeque<T>,
+}
+
+impl<T> Default for BoundedSet<T> {
+    fn default() -> Self {
+        Self {
+            set: HashSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+}
+
+impl<T: Eq + Hash + Clone> BoundedSet<T> {
+    fn insert(&mut self, value: &T, is_active: impl Fn(&T) -> bool) -> Result<bool, Error> {
+        if self.set.contains(value) {
+            return Ok(false);
+        }
+        if self.set.len() >= MAX_SEEN {
+            // Evict the oldest inactive entry so long-lived connections never
+            // overflow; still reject a flood of open approvals.
+            let Some(pos) = self.order.iter().position(|old| !is_active(old)) else {
+                return Err(Error::Overflow);
+            };
+            if let Some(evicted) = self.order.remove(pos) {
+                self.set.remove(&evicted);
+            }
+        }
+        self.set.insert(value.clone());
+        self.order.push_back(value.clone());
+        Ok(true)
+    }
+
+    fn remove(&mut self, value: &T) {
+        if self.set.remove(value) {
+            self.order.retain(|item| item != value);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Approvals {
     finder: Option<permissions::Finder>,
     tokens: RandomState,
-    seen: HashSet<Value>,
-    calls: HashSet<CallId>,
+    seen: BoundedSet<Value>,
+    calls: BoundedSet<CallId>,
     pending: Vec<Approval>,
 }
 
@@ -151,10 +194,16 @@ impl Approvals {
         {
             return Err(Error::Protocol);
         }
-        if self.seen.len() >= 1024 && !self.seen.contains(id) {
-            return Err(Error::Overflow);
-        }
-        Ok(self.seen.insert(id.clone()))
+        self.seen
+            .insert(id, |old| self.pending.iter().any(|a| a.server_id == *old))
+    }
+
+    fn remember_call(&mut self, call: &CallId) -> Result<bool, Error> {
+        self.calls.insert(call, |old| {
+            self.pending
+                .iter()
+                .any(|a| a.orca.as_ref().is_some_and(|p| p.call == *old))
+        })
     }
 
     fn token(&self, message: &Value) -> String {
@@ -219,7 +268,7 @@ impl Approvals {
             finder.review(message, workspace, &mut approval);
         }
         if let Some(proposal) = &approval.orca
-            && !self.calls.insert(proposal.call.clone())
+            && !self.remember_call(&proposal.call)?
         {
             self.pending
                 .retain(|a| a.orca.as_ref().is_none_or(|p| p.call != proposal.call));

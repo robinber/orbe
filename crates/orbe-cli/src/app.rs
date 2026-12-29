@@ -13,7 +13,7 @@ use objc2::{MainThreadMarker, rc::autoreleasepool};
 use objc2_app_kit::NSAlert;
 use objc2_foundation::{NSString, ns_string};
 use rustix::fs::{Mode, OFlags, fstat, mkdirat, open, openat};
-use rustix::process::{Pid, Signal, geteuid, kill_process};
+use rustix::process::{Pid, Signal, geteuid, kill_process_group};
 use tokio::process::Child;
 use tokio::time::{sleep, timeout};
 
@@ -27,9 +27,11 @@ pub(super) fn run() -> Result<()> {
     let result = launch(mtm);
     if let Err(error) = &result {
         autoreleasepool(|_| {
+            let _ = capsule::application(mtm);
             let alert = NSAlert::new(mtm);
             alert.setMessageText(ns_string!("Orbe could not continue"));
             alert.setInformativeText(&NSString::from_str(&error.to_string()));
+            alert.window().orderFrontRegardless();
             alert.runModal();
         });
     }
@@ -78,6 +80,7 @@ fn launch(mtm: MainThreadMarker) -> Result<()> {
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
+                .process_group(0)
                 .kill_on_drop(true)
                 .spawn()
                 .map_err(|error| {
@@ -114,8 +117,15 @@ pub(super) fn workspace(home: &Path) -> Result<PathBuf> {
 }
 
 async fn supervise(server: &mut Child, session: impl Future<Output = Result<()>>) -> Result<()> {
+    let group = server
+        .id()
+        .and_then(|id| i32::try_from(id).ok())
+        .and_then(Pid::from_raw);
     let result = tokio::select! {
         status = server.wait() => {
+            if let Some(pid) = group {
+                let _ = kill_process_group(pid, Signal::KILL);
+            }
             return Err(format!("Codex App Server stopped ({}). Check your Codex installation and account.", status?).into());
         }
         result = session => result,
@@ -127,21 +137,24 @@ async fn supervise(server: &mut Child, session: impl Future<Output = Result<()>>
 }
 
 async fn stop(server: &mut Child) -> Result<()> {
-    // Only signal our own unreaped child. Let Codex remove its socket target.
+    // Only signal our own unreaped child's process group. Let Codex remove its socket target.
     let Some(id) = server.id() else { return Ok(()) };
     let pid = Pid::from_raw(i32::try_from(id)?).ok_or("invalid Codex child ID")?;
-    match kill_process(pid, Signal::INT) {
+    match kill_process_group(pid, Signal::INT) {
         Ok(()) | Err(rustix::io::Errno::SRCH) => {
             if let Ok(status) = timeout(Duration::from_secs(3), server.wait()).await {
+                let _ = kill_process_group(pid, Signal::KILL);
                 status?;
                 return Ok(());
             }
         }
         Err(error) => {
+            let _ = kill_process_group(pid, Signal::KILL);
             server.kill().await?;
             return Err(error.into());
         }
     }
+    let _ = kill_process_group(pid, Signal::KILL);
     Ok(server.kill().await?)
 }
 
@@ -227,6 +240,7 @@ mod tests {
         std::fs::write(&socket, [])?;
         let mut child = tokio::process::Command::new("/bin/sleep")
             .arg("30")
+            .process_group(0)
             .kill_on_drop(true)
             .spawn()?;
         let error = supervise(&mut child, wait_for_socket(&socket))
@@ -245,11 +259,40 @@ mod tests {
         let mut child = tokio::process::Command::new("/bin/sh")
             .args(["-c", "trap '' INT; printf x; exec /bin/sleep 120"])
             .stdout(Stdio::piped())
+            .process_group(0)
             .kill_on_drop(true)
             .spawn()?;
         assert_eq!(child.stdout.take().unwrap().read_u8().await?, b'x');
         stop(&mut child).await?;
         assert_eq!(child.wait().await?.signal(), Some(Signal::KILL.as_raw()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_also_cleans_up_surviving_process_group_members() -> Result<()> {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "(trap '' INT; exec /bin/sleep 120) & echo $!; exec /bin/sleep 120",
+            ])
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .await?;
+        let grandchild = Pid::from_raw(line.trim().parse::<i32>()?).ok_or("invalid grandchild")?;
+        assert!(rustix::process::test_kill_process(grandchild).is_ok());
+        stop(&mut child).await?;
+        timeout(Duration::from_secs(2), async {
+            while rustix::process::test_kill_process(grandchild) != Err(rustix::io::Errno::SRCH) {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
         Ok(())
     }
 }

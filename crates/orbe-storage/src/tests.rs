@@ -211,6 +211,31 @@ async fn reject_public_or_redirected_storage() -> Result<(), Error> {
         SqliteStore::open(&alias).await,
         Err(Error::InsecurePath)
     ));
+    let trailing = PathBuf::from(format!("{}/", alias.display()));
+    assert!(matches!(
+        SqliteStore::open(&trailing).await,
+        Err(Error::InsecurePath)
+    ));
+    let nested = alias.join("child");
+    assert!(matches!(
+        SqliteStore::open(&nested).await,
+        Err(Error::InsecurePath)
+    ));
+    assert!(!data.join("child").exists());
+    assert!(matches!(
+        SqliteStore::open(&data.join("..").join("data")).await,
+        Err(Error::InsecurePath)
+    ));
+    assert!(matches!(
+        SqliteStore::open(Path::new("relative/data")).await,
+        Err(Error::InsecurePath)
+    ));
+    let blocker = root.path().join("blocker");
+    fs::write(&blocker, b"not a directory").await?;
+    assert!(matches!(
+        SqliteStore::open(&blocker.join("data")).await,
+        Err(Error::InsecurePath)
+    ));
     fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).await?;
     assert!(matches!(
         SqliteStore::open(&data).await,
@@ -492,5 +517,70 @@ async fn earlier_playback_and_recovery_cannot_move_a_newer_cursor() -> Result<()
             .last_displayed,
         Some(latest)
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn work_isolates_pending_replies_from_unverified_turns_and_tracked_delegations()
+-> Result<(), Error> {
+    use orbe_core::delegation::{CallId, DelegationStore, Target};
+
+    let root = tempdir()?;
+    let data = root.path().join("data");
+    let workspace = root.path().join("project");
+    fs::create_dir(&workspace).await?;
+    let store = SqliteStore::open(&data).await?;
+    let project = Conversation::new(ThreadId::new("thread-work-cap")?, workspace);
+
+    // Record one genuinely playable direct voice reply early in the session.
+    let (session, reply_req) = store.for_dispatch(false).record_intent(&project).await?;
+    let reply_turn = TurnId::new("playable-first")?;
+    store.acknowledge(&session, &reply_req, &reply_turn).await?;
+    store
+        .finish(&session, &reply_req, &reply_turn, Completion::Completed)
+        .await?;
+
+    // Add an unverified web turn that can never be marked played.
+    let (_, web_req) = store.for_dispatch(true).record_intent(&project).await?;
+    let web_turn = TurnId::new("unverified-web")?;
+    store.acknowledge(&session, &web_req, &web_turn).await?;
+    store
+        .finish(&session, &web_req, &web_turn, Completion::Completed)
+        .await?;
+
+    // Add 260 tracked delegations (exceeding the 256-item delegation cap).
+    for index in 0..260 {
+        let (_, req) = store.record_intent(&project).await?;
+        let turn = TurnId::new(format!("delegation-{index}"))?;
+        store.acknowledge(&session, &req, &turn).await?;
+        store
+            .begin_delegation(
+                &session,
+                &req,
+                &turn,
+                &CallId::new(format!("call-{index}"))?,
+                Target::New,
+            )
+            .await?;
+        store
+            .finish(&session, &req, &turn, Completion::Completed)
+            .await?;
+    }
+
+    // Add one idle completed typed turn as the latest row.
+    let (_, latest_req) = store.record_intent(&project).await?;
+    let latest_turn = TurnId::new("idle-latest")?;
+    store
+        .acknowledge(&session, &latest_req, &latest_turn)
+        .await?;
+    store
+        .finish(&session, &latest_req, &latest_turn, Completion::Completed)
+        .await?;
+
+    let snapshot = store.work(&session).await?;
+    assert_eq!(snapshot.issue, None);
+    assert_eq!(snapshot.replies, [reply_turn]);
+    assert_eq!(snapshot.assignments.len(), 256);
+    assert!(snapshot.truncated);
     Ok(())
 }

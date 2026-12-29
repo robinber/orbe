@@ -9,6 +9,9 @@ struct Device {
     idle_polls: usize,
     played: Vec<i16>,
     playback_started: bool,
+    speech_finished: usize,
+    fail_poll_after: Option<usize>,
+    stuck_speaking: bool,
     queued: usize,
     peak: usize,
 }
@@ -17,7 +20,7 @@ impl Audio for Device {
     fn finished(&mut self) {}
 
     fn speaking(&self) -> bool {
-        self.queued > 0
+        self.stuck_speaking || self.queued > 0
     }
 
     fn can_buffer_speech(&self) -> bool {
@@ -25,7 +28,15 @@ impl Audio for Device {
     }
 
     fn poll(&mut self) -> Result<Option<Input>> {
-        self.queued = self.queued.saturating_sub(240);
+        if let Some(remaining) = &mut self.fail_poll_after {
+            if *remaining == 0 {
+                return Err("audio device disconnected".into());
+            }
+            *remaining -= 1;
+        }
+        if !self.stuck_speaking {
+            self.queued = self.queued.saturating_sub(240);
+        }
         if self.idle_polls > 0 {
             self.idle_polls -= 1;
             return Ok(None);
@@ -38,6 +49,11 @@ impl Audio for Device {
         self.peak = self.peak.max(self.queued);
         self.playback_started = true;
         self.played.extend_from_slice(pcm);
+        Ok(())
+    }
+
+    fn finish_speech(&mut self) -> Result<()> {
+        self.speech_finished += 1;
         Ok(())
     }
 
@@ -164,6 +180,7 @@ fn answer(message: &str) -> Answer {
         message: message.into(),
         turn: Some(TurnId::new("one").unwrap()),
         speech: false,
+        outcome: Outcome::Other,
     }
 }
 
@@ -1170,5 +1187,340 @@ async fn audit_counts_and_findings_only_reach_the_speech_channel() -> Result<()>
         assert_eq!(reading.text(&port).await?, "Private answer");
         assert_eq!(reading.turn().is_some(), route != Route::Status);
     }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn long_live_reply_is_paced_through_the_fifteen_second_speaker_buffer() -> Result<()> {
+    // 30 chunks of 3 seconds (90s total) exercise the full ANNOUNCEMENT_LIMIT
+    // and backpressure on the speaker channel when draining starts.
+    let port = Port::default();
+    let mut timer = time::interval(POLL);
+    let mut audio = microphone();
+    let mut reply = Vec::new();
+    for _ in 0..30 {
+        reply.push(Incoming::Samples(vec![1; 3 * 24_000]));
+    }
+    reply.push(Incoming::Idle);
+    let mut script = Script {
+        events: [call(), transcript()].into(),
+        reply,
+        ..Script::default()
+    };
+    let restart = press(
+        &mut audio,
+        &mut timer,
+        ready(Ok((&mut script, Route::Live))),
+        &port,
+    )
+    .await?;
+    assert!(!restart);
+    assert_eq!(audio.played.len(), 90 * 24_000);
+    assert!(audio.peak < 15 * 24_000);
+    assert_eq!(audio.speech_finished, 1);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn transient_press_failure_keeps_voice_ready_while_fatal_errors_stop_it() -> Result<()> {
+    let port = Port::default();
+    port.capsule.set_voice(crate::capsule::Voice::Ready);
+    let mut good = Script {
+        events: [call(), transcript()].into(),
+        reply: vec![Incoming::Samples(vec![54]), Incoming::Idle],
+        ..Script::default()
+    };
+    let good_cell = Cell::new(Some(&mut good));
+    let attempts = Cell::new(0usize);
+    let mut audio = Device::default();
+    audio.events.push_back(Input::Press);
+    audio.events.extend(microphone().events);
+    let failed_loop = listen(
+        audio,
+        &port,
+        |_: &[Exchange]| {
+            attempts.set(attempts.get() + 1);
+            ready(Result::<(&mut Script, Route)>::Err(
+                "could not connect to Gemini Live".into(),
+            ))
+        },
+        |_: &str| pending::<Result<&mut Script>>(),
+    );
+    assert!(
+        timeout(Duration::from_millis(100), failed_loop)
+            .await
+            .is_err()
+    );
+    assert_eq!(attempts.get(), 1);
+    assert_eq!(port.capsule.label_for_test(), "Voice failed");
+
+    let mut second_audio = Device::default();
+    second_audio.events.push_back(Input::Press);
+    second_audio.events.extend(microphone().events);
+    let recovered = listen(
+        second_audio,
+        &port,
+        |_: &[Exchange]| {
+            attempts.set(attempts.get() + 1);
+            ready(Ok((good_cell.take().unwrap(), Route::Live)))
+        },
+        |_: &str| pending::<Result<&mut Script>>(),
+    );
+    assert!(
+        timeout(Duration::from_millis(150), recovered)
+            .await
+            .is_err()
+    );
+    assert_eq!(attempts.get(), 2);
+    assert!(matches!(good.sent.last(), Some(Outgoing::Finish)));
+
+    let mut fatal_audio = Device::default();
+    fatal_audio.events.push_back(Input::Press);
+    fatal_audio.events.extend(microphone().events);
+    let err = listen(
+        fatal_audio,
+        &port,
+        |_: &[Exchange]| {
+            ready(Result::<(&mut Script, Route)>::Err(
+                Fatal("access denied").into(),
+            ))
+        },
+        |_: &str| pending::<Result<&mut Script>>(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.to_string(), "access denied");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn audio_fault_and_drain_timeout_stop_voice() -> Result<()> {
+    let port = Port::default();
+    // Fail poll() on the second call so Input::Press enters press()/drive()
+    // and AudioFault propagates out of listen().
+    let mut broken_audio = Device {
+        fail_poll_after: Some(1),
+        ..Device::default()
+    };
+    broken_audio.events.push_back(Input::Press);
+    let err = listen(
+        broken_audio,
+        &port,
+        |_: &[Exchange]| pending::<Result<(&mut Script, Route)>>(),
+        |_: &str| pending::<Result<&mut Script>>(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.to_string(), "audio device disconnected");
+
+    // A stalled output callback that never drains is an AudioFault, not a transient error.
+    let mut stuck_audio = Device {
+        stuck_speaking: true,
+        ..Device::default()
+    };
+    stuck_audio.events.push_back(Input::Press);
+    stuck_audio.events.extend(microphone().events);
+    let mut stuck_script = Script {
+        events: [call(), transcript()].into(),
+        reply: vec![Incoming::Samples(vec![1]), Incoming::Idle],
+        ..Script::default()
+    };
+    let stuck_cell = Cell::new(Some(&mut stuck_script));
+    let err = listen(
+        stuck_audio,
+        &port,
+        |_: &[Exchange]| ready(Ok((stuck_cell.take().unwrap(), Route::Live))),
+        |_: &str| pending::<Result<&mut Script>>(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.to_string(), "voice playback did not drain");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn verify_surfaces_approval_and_refusal_instead_of_verification_failure() -> Result<()> {
+    for (outcome, expected) in [
+        (Outcome::Approval, "capsule"),
+        (Outcome::Refused, "refusé"),
+        (Outcome::Unverified, "confirmer"),
+        (Outcome::Other, "confirmer"),
+    ] {
+        let port = Port::default();
+        let request = port.ready();
+        let mut script = Script {
+            events: [call(), transcript()].into(),
+            ..Script::default()
+        };
+        let terminal = async {
+            request
+                .await?
+                .reply
+                .send(Answer::outcome("Codex notice", outcome))
+                .map_err(|_| "closed")?;
+            Result::Ok(())
+        };
+        let mut audio = microphone();
+        let mut timer = time::interval(POLL);
+        tokio::try_join!(
+            press(
+                &mut audio,
+                &mut timer,
+                ready(Ok((
+                    &mut script,
+                    Route::Verify {
+                        linked: false,
+                        named: false
+                    }
+                ))),
+                &port
+            ),
+            terminal
+        )?;
+        let notice = port.search.notice.take().unwrap();
+        assert!(
+            notice.contains(expected),
+            "{notice:?} did not contain {expected:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn offline_preserves_status_and_timeout_notices_while_flagging_violations() -> Result<()> {
+    // Offline approval and 2-minute timeout surface as status rather than an offline violation.
+    for send_reply in [true, false] {
+        let port = Port::default();
+        let request = port.ready();
+        let mut script = Script {
+            events: [call(), transcript()].into(),
+            reply: vec![Incoming::Samples(vec![7]), Incoming::Idle],
+            ..Script::default()
+        };
+        let mut audio = microphone();
+        let mut timer = time::interval(POLL);
+        if send_reply {
+            let terminal = async {
+                request
+                    .await?
+                    .reply
+                    .send(Answer::outcome(crate::voice::APPROVAL, Outcome::Approval))
+                    .map_err(|_| "closed")?;
+                Result::Ok(())
+            };
+            tokio::try_join!(
+                press(
+                    &mut audio,
+                    &mut timer,
+                    ready(Ok((&mut script, Route::Offline { linked: false }))),
+                    &port
+                ),
+                terminal
+            )?;
+        } else {
+            let _keep_open = request;
+            press(
+                &mut audio,
+                &mut timer,
+                ready(Ok((&mut script, Route::Offline { linked: false }))),
+                &port,
+            )
+            .await?;
+            assert!(matches!(
+                &script.sent[4],
+                Outgoing::Reply { response: Response::Status(message), .. }
+                if message.contains("two-minute")
+            ));
+        }
+        assert_eq!(audio.played, [7]);
+        assert!(port.search.notice.take().is_none());
+    }
+
+    // An actual offline prohibition violation still triggers the local French notice.
+    let port = Port::default();
+    let request = port.ready();
+    let mut script = Script {
+        events: [call(), transcript()].into(),
+        ..Script::default()
+    };
+    let terminal = async {
+        request
+            .await?
+            .reply
+            .send(Answer::outcome(
+                "Codex used web search.",
+                Outcome::Unverified,
+            ))
+            .map_err(|_| "closed")?;
+        Result::Ok(())
+    };
+    let mut audio = microphone();
+    let mut timer = time::interval(POLL);
+    tokio::try_join!(
+        press(
+            &mut audio,
+            &mut timer,
+            ready(Ok((&mut script, Route::Offline { linked: false }))),
+            &port
+        ),
+        terminal
+    )?;
+    assert!(
+        port.search
+            .notice
+            .take()
+            .is_some_and(|message| message.contains("hors ligne"))
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn new_press_discards_stale_notice_and_dismiss_clears_search_announcement() -> Result<()> {
+    let port = Port::default();
+    port.capsule.set_voice(crate::capsule::Voice::Ready);
+    port.search.notice.set(Some(REPEAT));
+    let mut first = Script::default();
+    let mut second = Script {
+        events: [call(), transcript()].into(),
+        reply: vec![Incoming::Samples(vec![54]), Incoming::Idle],
+        ..Script::default()
+    };
+    let next = Cell::new(Some(&mut second));
+    let speech = RefCell::new(VecDeque::from([&mut first]));
+    let mut audio = microphone();
+    audio.idle_polls = 1;
+    audio.events.push_front(Input::Press);
+    let spoken_texts = RefCell::new(Vec::<String>::new());
+    let listen_task = listen(
+        audio,
+        &port,
+        |_: &[Exchange]| ready(Ok((next.take().unwrap(), Route::Live))),
+        |text: &str| {
+            spoken_texts.borrow_mut().push(text.to_owned());
+            ready(Ok(speech.borrow_mut().pop_front().unwrap()))
+        },
+    );
+    assert!(
+        timeout(Duration::from_millis(150), listen_task)
+            .await
+            .is_err()
+    );
+    assert_eq!(spoken_texts.borrow().len(), 1);
+    assert!(port.search.notice.take().is_none());
+
+    let page = crate::voice::search::Page {
+        answer: "Réponse publique.".into(),
+        sources: Vec::new(),
+        suggestions: Vec::new(),
+    };
+    port.capsule
+        .show_web(Some(crate::voice::search::Display::Found(page)));
+    port.search
+        .announcement
+        .set(Some("Réponse publique.".into()));
+    let displayed = port.capsule.displayed_web().unwrap();
+    port.capsule.dismiss_web(&displayed);
+    assert!(Reading::take(&port).is_none());
+    assert!(port.search.announcement.take().is_none());
     Ok(())
 }

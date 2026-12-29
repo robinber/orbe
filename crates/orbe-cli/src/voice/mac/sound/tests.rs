@@ -12,18 +12,39 @@ fn stereo_input_is_mixed_and_overrun_discards_the_utterance() {
 #[test]
 fn a_new_press_discards_only_prior_speech_and_underrun_is_silent() -> Result<()> {
     let (mut writer, mut reader) = RingBuffer::new(10);
-    writer.push_entire_slice(&[0.125, -0.25, 0.875])?;
-    let skip = AtomicUsize::new(0);
+    writer.push_entire_slice(&[(0, 0.125), (0, -0.25), (0, 0.875)])?;
+    let generation = AtomicU32::new(0);
     let mut frames = [0.0; 2];
-    render(&mut frames, 2, &mut reader, &skip);
+    render(&mut frames, 2, &mut reader, &generation);
     assert_eq!(frames, [0.125; 2]);
-    skip.store(2, Ordering::Release);
-    writer.push_entire_slice(&[0.75, -0.625])?;
+    // Advance generation while stale frames remain, then push new-generation audio.
+    generation.store(1, Ordering::Release);
+    writer.push_entire_slice(&[(1, 0.75), (1, -0.625)])?;
     let mut frames = [1.0; 6];
-    render(&mut frames, 2, &mut reader, &skip);
+    render(&mut frames, 2, &mut reader, &generation);
     assert_eq!(frames, [0.75, 0.75, -0.625, -0.625, 0.0, 0.0]);
     assert!(reader.is_empty());
-    assert_eq!(skip.load(Ordering::Relaxed), 0);
+    assert_eq!(generation.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[test]
+fn repeated_flushes_drain_all_stale_generations_without_truncating_new_speech() -> Result<()> {
+    let (mut writer, mut reader) = RingBuffer::new(16);
+    writer.push_entire_slice(&[(1, 0.1), (1, 0.2), (2, 0.3), (2, 0.4), (3, 0.9)])?;
+    let generation = AtomicU32::new(3);
+    let mut frames = [0.0; 4];
+    render(&mut frames, 2, &mut reader, &generation);
+    assert_eq!(frames, [0.9, 0.9, 0.0, 0.0]);
+    assert!(reader.is_empty());
+
+    // Flushing with no new speech drains every stale sample and outputs silence.
+    writer.push_entire_slice(&[(3, 0.5), (3, -0.5)])?;
+    generation.store(4, Ordering::Release);
+    let mut silence = [1.0; 2];
+    render(&mut silence, 2, &mut reader, &generation);
+    assert_eq!(silence, [0.0, 0.0]);
+    assert!(reader.is_empty());
     Ok(())
 }
 

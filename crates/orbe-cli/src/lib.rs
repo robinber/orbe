@@ -158,6 +158,12 @@ async fn restore_work(
     Ok(())
 }
 
+enum Control {
+    Continue,
+    Break,
+    Recovered(History),
+}
+
 async fn control(
     client: &mut orbe_codex::Client,
     local: &mut Local,
@@ -165,7 +171,7 @@ async fn control(
     port: &voice::Port,
     finder: bool,
     voice: bool,
-) -> Result<bool> {
+) -> Result<Control> {
     if finder
         && let Some(id) = line.strip_prefix("/abandon ")
         && local
@@ -173,14 +179,17 @@ async fn control(
             .is_none_or(|request| request.as_str() != id)
     {
         // A wake lookup can resolve delivery while this click is queued.
-        return Ok(false);
+        return Ok(Control::Continue);
     }
     #[cfg(target_os = "macos")]
     let approved = line
         .strip_prefix("/approve ")
         .and_then(|id| client.orca_call(id).ok())
         .map(|proposal| proposal.call.clone());
-    let outcome = controls::handle(client, local, line).await?;
+    let outcome = controls::handle(client, local, line, finder).await?;
+    if let controls::Outcome::Recovered(history) = outcome {
+        return Ok(Control::Recovered(history));
+    }
     if line.starts_with("/approve ") {
         port.follow.notify_one();
     }
@@ -199,9 +208,9 @@ async fn control(
     #[cfg(not(target_os = "macos"))]
     let _ = (port, voice);
     match outcome {
-        controls::Outcome::Continue => {}
+        controls::Outcome::Continue | controls::Outcome::Recovered(_) => {}
         controls::Outcome::Released if finder => {}
-        controls::Outcome::Released | controls::Outcome::Detach => return Ok(true),
+        controls::Outcome::Released | controls::Outcome::Detach => return Ok(Control::Break),
         controls::Outcome::StopRejected(id) => {
             writeln!(
                 io::stderr(),
@@ -211,7 +220,7 @@ async fn control(
             port.capsule.stop_rejected(id);
         }
     }
-    Ok(false)
+    Ok(Control::Continue)
 }
 
 async fn interact(
@@ -241,6 +250,31 @@ async fn interact(
     }
 }
 
+#[derive(Default)]
+struct StreamState {
+    fallback: Option<String>,
+    streamed: bool,
+    delivery: voice::Delivery,
+}
+
+impl StreamState {
+    async fn apply_recovery(
+        &mut self,
+        history: Option<History>,
+        local: &mut Local,
+        client: &mut orbe_codex::Client,
+        port: &voice::Port,
+        finder: bool,
+    ) -> Result<()> {
+        if let Some(history) = history {
+            self.fallback = restore(Some(history), local, finder, port).await?;
+            self.streamed = false;
+            self.delivery = voice::Delivery::default();
+        }
+        restore_work(local, client, port, finder).await
+    }
+}
+
 async fn foreground(
     options: &Options,
     mut local: Local,
@@ -248,14 +282,16 @@ async fn foreground(
     mut lines: input::Lines,
     voice: watch::Sender<bool>,
     port: &voice::Port,
-    mut fallback: Option<String>,
+    fallback: Option<String>,
 ) -> Result<()> {
     let finder = lines.finder();
     if options.voice {
         voice.send_replace(true);
     }
-    let mut streamed = false;
-    let mut delivery = voice::Delivery::default();
+    let mut state = StreamState {
+        fallback,
+        ..StreamState::default()
+    };
     let mut eof = false;
     while !eof || (client.conversation().active_turn().is_some() && !client.has_current_approval())
     {
@@ -268,13 +304,13 @@ async fn foreground(
             biased;
             event = client.next_event() => match event? {
                 Event::Text(text) => {
-                    fallback = None;
+                    state.fallback = None;
                     display(&text)?;
-                    streamed |= !text.is_empty();
+                    state.streamed |= !text.is_empty();
                 }
                 Event::ApprovalPending => {
                     controls::review(&mut client, &mut local).await?;
-                    delivery.approval(&client);
+                    state.delivery.approval(&client);
                 }
                 Event::UnsupportedTool(id) => {
                     controls::report(client.reject_tool(&id).await, "Unsupported tool request refused.")?;
@@ -284,27 +320,27 @@ async fn foreground(
                 }
                 Event::Finished(id, status) => {
                     // A client message ID can first appear in history at completion.
-                    if local.unconfirmed() || (!streamed && fallback.is_none() && status == Status::Completed) {
+                    if local.unconfirmed() || (!state.streamed && state.fallback.is_none() && status == Status::Completed) {
                         let found = local.recover(&mut client, Some(&id), finder).await?;
-                        if !streamed {
-                            fallback = found.and_then(|turn| turn.reply).or(fallback);
+                        if !state.streamed {
+                            state.fallback = found.and_then(|turn| turn.reply).or(state.fallback);
                         }
                     }
-                    if let Some(reply) = fallback.take() {
+                    if let Some(reply) = state.fallback.take() {
                         display(&reply)?;
                     }
-                    streamed = false;
+                    state.streamed = false;
                     display("\n")?;
                     writeln!(io::stderr(), "turn {} {status:?}", id.as_str().escape_debug())?;
                     let saved = local.displayed(&id, status).await?;
                     let notify = (saved && (finder || client.web_results(&id).is_some())).then_some(port);
-                    delivery.finished(&mut client, &local, &id, status, notify).await?;
+                    state.delivery.finished(&mut client, &local, &id, status, notify).await?;
                     if status == Status::Failed {
                         turn_failed(finder, port)?;
                     }
                 }
             },
-            checked = delivery.checked() => {
+            checked = state.delivery.checked() => {
                 #[cfg(target_os = "macos")]
                 port.capsule.show_work(&local.work().await?);
                 if let Some((reply, answer)) = checked? {
@@ -320,31 +356,48 @@ async fn foreground(
             }
             () = port.wake.notified() => {
                 let recovered = local.recover(&mut client, None, finder).await?;
-                if let Some(history) = recovered {
-                    fallback = restore(Some(history), &mut local, finder, port).await?;
-                    streamed = false;
-                    delivery = voice::Delivery::default();
-                }
-                restore_work(&local, &mut client, port, finder).await?;
+                state.apply_recovery(recovered, &mut local, &mut client, port, finder).await?;
             }
             line = lines.recv(), if !eof => {
                 let Some(line) = line else { eof = true; continue };
                 if !finder {
-                    delivery.typed(port, &line);
+                    state.delivery.typed(port, &line);
                 }
                 if voice::toggle(&line, options.voice, &voice)? {
                     continue;
                 }
-                if control(&mut client, &mut local, &line, port, finder, options.voice).await? {
-                    break;
+                match control(&mut client, &mut local, &line, port, finder, options.voice).await? {
+                    Control::Continue => {}
+                    Control::Break => break,
+                    Control::Recovered(history) => {
+                        state.apply_recovery(Some(history), &mut local, &mut client, port, finder).await?;
+                    }
                 }
             }
             Ok(request) = port.receive(), if options.voice && !eof && *voice.borrow() => {
-                delivery.handle(request, &mut client, &mut local, port).await?;
+                state.delivery.handle(request, &mut client, &mut local, port).await?;
             }
         }
     }
     Ok(())
+}
+
+async fn shutdown_signal() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        let mut hup = signal(SignalKind::hangup())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = term.recv() => Ok(()),
+            _ = hup.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await
+    }
 }
 
 async fn run_session(
@@ -379,7 +432,7 @@ async fn run_session(
         result = session => result,
         result = voice::run(enabled, &port) => result,
         result = ui => result,
-        signal = tokio::signal::ctrl_c() => Ok(signal?),
+        signal = shutdown_signal() => Ok(signal?),
     }
 }
 

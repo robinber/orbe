@@ -1,9 +1,9 @@
 use std::io::{self, Write};
 
-use orbe_codex::{Approval, Client, Decision, Error};
+use orbe_codex::{Approval, Client, Decision, Error, History};
 use orbe_core::{ConversationError, Runtime, TurnId};
 
-use crate::session::Local;
+use crate::session::{Abandon, Local};
 use crate::{Result, display};
 
 pub(super) const HELP: &str = "Use /status, /history, /steer TEXT, /interrupt, /approve ID, /decline ID or /detach.\nWith --voice, use /voice off or /voice on.";
@@ -144,6 +144,7 @@ pub(super) enum Outcome<'a> {
     Continue,
     Detach,
     Released,
+    Recovered(History),
     StopRejected(&'a str),
 }
 
@@ -151,6 +152,7 @@ pub(super) async fn handle<'a>(
     client: &mut Client,
     local: &mut Local,
     line: &'a str,
+    finder: bool,
 ) -> Result<Outcome<'a>> {
     let text = line.trim();
     let (name, args) = text
@@ -199,8 +201,11 @@ pub(super) async fn handle<'a>(
             }
         }
         ("/abandon", id) if client.conversation().active_turn().is_none() && !id.is_empty() => {
-            local.abandon(client, id).await?;
-            return Ok(Outcome::Released);
+            match local.abandon(client, id, finder).await? {
+                Abandon::Released => return Ok(Outcome::Released),
+                Abandon::Incomplete => {}
+                Abandon::Recovered(history) => return Ok(Outcome::Recovered(history)),
+            }
         }
         _ if text.starts_with('/') => writeln!(io::stderr(), "{HELP}")?,
         _ => {

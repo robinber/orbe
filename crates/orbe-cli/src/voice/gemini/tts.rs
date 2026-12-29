@@ -35,8 +35,12 @@ fn request(client: &Client, key: HeaderValue, text: &str) -> RequestBuilder {
         .body(body.to_string())
 }
 
-pub(in crate::voice) async fn read_aloud(client: &Client, text: &str) -> Result<Tts> {
-    let response = request(client, super::credentials().await?, text)
+pub(in crate::voice) async fn read_aloud(
+    client: &Client,
+    credentials: &super::Credentials,
+    text: &str,
+) -> Result<Tts> {
+    let response = request(client, credentials.get().await?, text)
         .send()
         .await
         .map_err(|_| "could not connect to Gemini speech")?;

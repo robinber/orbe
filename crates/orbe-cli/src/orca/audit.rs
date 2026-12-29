@@ -142,6 +142,14 @@ fn replies<'a>(entries: &'a [Value], parent: &RequestId) -> Result<&'a [Value], 
     replies.ok_or(Error::Unproven)
 }
 
+fn unsafe_character(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
 fn conclusion(
     entries: &[Value],
     parent: &RequestId,
@@ -182,7 +190,7 @@ fn conclusion(
                 || value.contains(['<', '>'])
                 || value.contains("ORBE_FINAL")
                 || value.contains(parent.as_str())
-                || value.chars().any(char::is_control)
+                || value.chars().any(unsafe_character)
             {
                 return None;
             }

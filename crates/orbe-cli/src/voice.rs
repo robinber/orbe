@@ -214,6 +214,55 @@ impl Delivery {
         });
     }
 
+    async fn dispatch_work(
+        &mut self,
+        intent: Intent,
+        text: &str,
+        reply: oneshot::Sender<answer::Answer>,
+        client: &mut Client,
+        local: &mut Local,
+        port: &Port,
+    ) -> Result<()> {
+        use orbe_codex::WebAccess;
+        let (context, web) = match &intent {
+            Intent::FollowUp(context) => (Some(context.as_str()), WebAccess::Default),
+            #[cfg(target_os = "macos")]
+            Intent::Offline(context) => (context.as_deref(), WebAccess::Prohibited),
+            #[cfg(target_os = "macos")]
+            Intent::Verify(context, _) => (context.as_deref(), WebAccess::Required),
+            _ => (None, WebAccess::Default),
+        };
+        let result = match controls::message(client, local, text, context, Some(web)).await? {
+            Sent::Started(id) => {
+                #[cfg(target_os = "macos")]
+                if let Intent::Verify(_, requirement) = intent {
+                    local.verification = Some((id.clone(), requirement));
+                }
+                writeln!(io::stderr(), "Voice submitted {text:?}")?;
+                self.turn = Some(id);
+                self.reply = Some(reply);
+                return Ok(());
+            }
+            Sent::Refused => {
+                #[cfg(target_os = "macos")]
+                port.capsule.show_work(&local.work().await?);
+                #[cfg(not(target_os = "macos"))]
+                let _ = port;
+                writeln!(io::stderr(), "{REFUSED}")?;
+                answer::Answer::outcome(REFUSED, answer::Outcome::Refused)
+            }
+            Sent::Blocked => {
+                let state = busy(client, local).unwrap_or("Check Orbe.");
+                answer::Answer::outcome(
+                    format!("{state} No new request was sent."),
+                    answer::Outcome::Blocked,
+                )
+            }
+        };
+        let _ = reply.send(result);
+        Ok(())
+    }
+
     pub(super) async fn handle(
         &mut self,
         request: Request,
@@ -282,39 +331,9 @@ impl Delivery {
                 answer::Answer::notice(format!("Nothing sent. {state}"))
             }
             _ => {
-                use orbe_codex::WebAccess;
-                let (context, web) = match &intent {
-                    Intent::FollowUp(context) => (Some(context.as_str()), WebAccess::Default),
-                    #[cfg(target_os = "macos")]
-                    Intent::Offline(context) => (context.as_deref(), WebAccess::Prohibited),
-                    #[cfg(target_os = "macos")]
-                    Intent::Verify(context, _) => (context.as_deref(), WebAccess::Required),
-                    _ => (None, WebAccess::Default),
-                };
-                match controls::message(client, local, text, context, Some(web)).await? {
-                    Sent::Started(id) => {
-                        #[cfg(target_os = "macos")]
-                        if let Intent::Verify(_, requirement) = intent {
-                            local.verification = Some((id.clone(), requirement));
-                        }
-                        writeln!(io::stderr(), "Voice submitted {text:?}")?;
-                        self.turn = Some(id);
-                        self.reply = Some(reply);
-                        return Ok(());
-                    }
-                    Sent::Refused => {
-                        #[cfg(target_os = "macos")]
-                        port.capsule.show_work(&local.work().await?);
-                        #[cfg(not(target_os = "macos"))]
-                        let _ = port;
-                        writeln!(io::stderr(), "{REFUSED}")?;
-                        answer::Answer::notice(REFUSED)
-                    }
-                    Sent::Blocked => {
-                        let state = busy(client, local).unwrap_or("Check Orbe.");
-                        answer::Answer::notice(format!("{state} No new request was sent."))
-                    }
-                }
+                return self
+                    .dispatch_work(intent, text, reply, client, local, port)
+                    .await;
             }
         };
         // A new press or a disconnect only withdraws interest in speech.
@@ -331,7 +350,7 @@ impl Delivery {
             && self.turn.as_ref() == Some(id)
             && let Some(reply) = self.reply.take()
         {
-            let _ = reply.send(answer::Answer::notice(APPROVAL));
+            let _ = reply.send(answer::Answer::outcome(APPROVAL, answer::Outcome::Approval));
         }
     }
 
@@ -358,7 +377,10 @@ impl Delivery {
         let answer = if status == Status::Completed {
             answer::read(client, local, answer::Target::Exact(id), notify).await?
         } else {
-            answer::Answer::notice("Codex did not complete the request.")
+            answer::Answer::outcome(
+                "Codex did not complete the request.",
+                answer::Outcome::Failed,
+            )
         };
         #[cfg(target_os = "macos")]
         if answer.turn.is_none()
@@ -473,13 +495,14 @@ async fn listen(port: &Port) -> Result<()> {
         "Hold {shortcut:?} to speak. Use /voice off to stop."
     )?;
     let client = gemini::client()?;
+    let credentials = gemini::Credentials::default();
     tokio::select! {
-        result = search::run(port, gemini::Flash(&client)) => result,
+        result = search::run(port, gemini::Flash(&client, &credentials)) => result,
         result = Box::pin(session::listen(
             audio,
             port,
-            async |recent| gemini::connect(&client, recent).await,
-            async |text| gemini::read_aloud(&client, text).await,
+            async |recent| gemini::connect(&client, &credentials, recent).await,
+            async |text| gemini::read_aloud(&client, &credentials, text).await,
         )) => result,
     }
 }

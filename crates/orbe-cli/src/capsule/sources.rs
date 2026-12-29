@@ -1,5 +1,5 @@
 //! The native panel shows only the publisher. Display the full Google answer,
-//! citations and original suggestions together, on demand, in the default browser.
+//! citations and Google search suggestions together, on demand, in the default browser.
 
 use std::{
     fs::{OpenOptions, Permissions},
@@ -21,6 +21,7 @@ fn escape(text: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+        .replace('\'', "&#x27;")
 }
 
 fn document(page: &Page) -> String {
@@ -29,19 +30,27 @@ fn document(page: &Page) -> String {
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer"><meta name="color-scheme" content="light dark">
 <title>Orbe · Google Search</title>
-<style>body{max-width:48rem;margin:3rem auto;padding:0 1rem;font:1.2rem/1.6 system-ui}</style></head><body><p>"#,
+<style>body{max-width:48rem;margin:3rem auto;padding:0 1rem;font:1.2rem/1.6 system-ui}.chips{display:flex;flex-wrap:wrap;gap:.5rem;margin-top:1.5rem}.chip{display:inline-block;padding:.35rem .8rem;border:1px solid currentColor;border-radius:999px;text-decoration:none;font-size:.95rem}</style></head><body><p>"#,
     );
     html.push_str(&escape(&page.answer));
     html.push_str("</p>");
     for source in &page.sources {
         html.push_str(r#"<p><a rel="noopener noreferrer" href=""#);
-        html.push_str(&escape(&source.url));
+        html.push_str(&escape(source.url.as_str()));
         html.push_str(r#"">"#);
         html.push_str(&escape(&source.title));
         html.push_str("</a></p>");
     }
-    for suggestions in &page.suggestions {
-        html.push_str(suggestions);
+    if !page.suggestions.is_empty() {
+        html.push_str(r#"<div class="chips">"#);
+        for chip in &page.suggestions {
+            html.push_str(r#"<a class="chip" rel="noopener noreferrer" href=""#);
+            html.push_str(&escape(chip.url.as_str()));
+            html.push_str(r#"">"#);
+            html.push_str(&escape(&chip.title));
+            html.push_str("</a>");
+        }
+        html.push_str("</div>");
     }
     html.push_str("</body></html>");
     html
@@ -86,7 +95,7 @@ impl Display {
                     .join("sources.html");
                 NSURL::fileURLWithPath(&NSString::from_str(path.to_str().ok_or("invalid path")?))
             }
-            Self::Codex(source) => NSURL::URLWithString(&NSString::from_str(&source.url))
+            Self::Codex(source) => NSURL::URLWithString(&NSString::from_str(source.url.as_str()))
                 .ok_or("invalid source link")?,
             Self::Pending | Self::Failed(_) => return Ok(()),
         };
@@ -100,18 +109,20 @@ impl Display {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::voice::search::Citation;
+    use crate::voice::search::{Citation, HttpsUrl};
 
     #[test]
     fn the_private_page_escapes_text_keeps_chips_and_disappears_on_drop() -> Result<()> {
-        let html = r#"<a href="https://www.google.com/search?q=stars">stars</a>"#;
         let page = Page {
-            answer: "<script>alert(0)</script>".into(),
+            answer: "<script>alert('0')</script>".into(),
             sources: vec![Citation {
                 title: "example.org".into(),
-                url: "https://example.org/?a=1&b=2".into(),
+                url: HttpsUrl::parse("https://example.org/?a=1&b=2").unwrap(),
             }],
-            suggestions: vec![html.into()],
+            suggestions: vec![Citation {
+                title: "<b>stars</b>".into(),
+                url: HttpsUrl::parse("https://www.google.com/search?q=stars").unwrap(),
+            }],
         };
         let directory = write_page(&page)?;
         let path = directory.path().join("sources.html");
@@ -122,8 +133,12 @@ mod tests {
             0
         );
         assert!(body.contains("default-src 'none'") && !body.contains("<script>"));
-        assert!(body.contains("&lt;script&gt;") && body.contains(html));
+        assert!(body.contains("&lt;script&gt;alert(&#x27;0&#x27;)&lt;/script&gt;"));
         assert!(body.contains(r#"href="https://example.org/?a=1&amp;b=2">example.org</a>"#));
+        assert!(body.contains(
+            r#"<a class="chip" rel="noopener noreferrer" href="https://www.google.com/search?q=stars">&lt;b&gt;stars&lt;/b&gt;</a>"#
+        ));
+        assert_eq!(body.matches("<style>").count(), 1);
         drop(directory);
         assert!(!path.try_exists()?);
         Ok(())

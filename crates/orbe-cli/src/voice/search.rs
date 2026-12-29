@@ -73,7 +73,7 @@ pub(super) fn domain(host: &str) -> bool {
             .is_some_and(|s| s.len() > 1 && s.bytes().all(|b| b.is_ascii_alphabetic()))
 }
 
-pub(super) fn https(link: &str) -> Option<Url> {
+fn https(link: &str) -> Option<Url> {
     if link.len() > 8192
         || link.contains(['\\', '<', '>', '"'])
         || link.contains(char::is_whitespace)
@@ -90,15 +90,36 @@ pub(super) fn https(link: &str) -> Option<Url> {
     .then_some(url)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HttpsUrl(Url);
+
+impl HttpsUrl {
+    pub(crate) fn parse(link: &str) -> Option<Self> {
+        https(link).map(Self)
+    }
+
+    pub(super) fn domain(&self) -> Option<&str> {
+        self.0.domain()
+    }
+
+    pub(super) fn path(&self) -> &str {
+        self.0.path()
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
 pub(crate) struct Citation {
     pub(crate) title: String,
-    pub(crate) url: String,
+    pub(crate) url: HttpsUrl,
 }
 
 pub(crate) struct Page {
     pub(crate) answer: String,
     pub(crate) sources: Vec<Citation>,
-    pub(crate) suggestions: Vec<String>,
+    pub(crate) suggestions: Vec<Citation>,
 }
 
 pub(crate) enum Display {
@@ -121,15 +142,12 @@ pub(super) fn codex_source(
     reply: &str,
 ) -> Option<Citation> {
     client.web_results(turn)?.iter().find_map(|link| {
-        let url = https(link)?;
-        let host = url.domain()?;
+        let url = HttpsUrl::parse(link)?;
+        let host = url.domain()?.to_owned();
         let cited = reply
             .split([' ', '\n', '\r', '\t', '(', ')', '<', '>'])
             .any(|token| token == link);
-        (cited && requirement.accepts(host)).then(|| Citation {
-            title: host.into(),
-            url: link.clone(),
-        })
+        (cited && requirement.accepts(&host)).then_some(Citation { title: host, url })
     })
 }
 
@@ -142,6 +160,9 @@ pub(super) struct Lookup {
 
 impl Port {
     pub(super) fn lookup(&self, question: Question) -> bool {
+        if self.capsule.take_web_dismissed() {
+            self.search.announcement.take();
+        }
         if let Some(text) = self.search.announcement.take() {
             self.search.announcement.set(Some(text));
             self.search.notice.set(Some(

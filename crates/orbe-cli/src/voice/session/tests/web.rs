@@ -15,7 +15,7 @@ impl Search for Slow<'_> {
             answer: "Une réponse vérifiée.".into(),
             sources: vec![Citation {
                 title: "example.org".into(),
-                url: "https://example.org/news".into(),
+                url: search::HttpsUrl::parse("https://example.org/news").unwrap(),
             }],
             suggestions: Vec::new(),
         })

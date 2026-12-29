@@ -177,4 +177,9 @@ async fn shared_chat_correlates_each_receipt_across_pages_without_using_the_late
         &json!({"nextCursor":"next","runs":[{"id":NEXT,"objective":format!("Orbe:{id}"),"legacy":false}]}),
     );
     assert!(check().await.is_err());
+
+    let tasks = HashSet::from(["task_000000000001"]);
+    let run = RunId::new(RUN).unwrap();
+    let entries = [final_line(&id, RUN, "Result \u{202e}spoofed.")];
+    assert!(conclusion(&entries, &id, &run, &tasks).is_none());
 }
