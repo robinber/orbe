@@ -14,8 +14,9 @@ use objc2::rc::autoreleasepool;
 use orbe_codex::{Approval, Client};
 use orbe_core::storage::RequestId;
 use orbe_core::{Runtime, TurnId};
+use tokio::sync::Notify;
 use tokio::sync::mpsc::Sender;
-use tokio::time::{self, MissedTickBehavior};
+use tokio::time;
 
 use crate::{
     Local, Result,
@@ -63,9 +64,15 @@ pub(crate) struct State {
     web: RefCell<Option<Rc<Display>>>,
     web_dismissed: Cell<bool>,
     codex_sources: RefCell<HashMap<TurnId, Rc<Display>>>,
+    ui_wake: Notify,
+    pub(crate) reading_ready: Notify,
 }
 
 impl State {
+    pub(crate) fn wake_reading(&self) {
+        self.reading_ready.notify_one();
+    }
+
     pub(crate) fn show_codex_source(&self, turn: &TurnId, source: Citation) {
         // A public answer may still be waiting to speak. Switch publishers only
         // when this exact Codex turn takes the audio channel.
@@ -75,10 +82,15 @@ impl State {
     }
 
     pub(crate) fn show_web(&self, display: Option<Display>) {
+        let pending = matches!(display, Some(Display::Pending));
         if display.is_some() {
             self.web_dismissed.set(false);
         }
         self.web.replace(display.map(Rc::new));
+        self.ui_wake.notify_one();
+        if !pending {
+            self.reading_ready.notify_one();
+        }
     }
 
     pub(crate) fn displayed_web(&self) -> Option<Rc<Display>> {
@@ -99,6 +111,7 @@ impl State {
         self.codex_sources
             .borrow_mut()
             .retain(|_, page| !Rc::ptr_eq(displayed, page));
+        self.ui_wake.notify_one();
     }
 
     pub(crate) fn watch_report(&self, turn: TurnId) {
@@ -112,14 +125,23 @@ impl State {
     pub(crate) fn show_work(&self, work: &orbe_storage::Work) {
         self.has_results
             .set(!work.replies.is_empty() || work.assignments.iter().any(|a| a.report.is_some()));
+        let mut queued = false;
         for turn in &work.replies {
             if self.watching.borrow_mut().remove(turn) && self.voice.get() != Voice::Off {
                 self.announcements
                     .borrow_mut()
                     .push_back(Announcement::Report(turn.clone()));
+                queued = true;
             }
         }
-        self.summary.replace(Self::summarize(work).into());
+        let next: Rc<str> = Self::summarize(work).into();
+        if *self.summary.borrow() != next {
+            self.summary.replace(next);
+            self.ui_wake.notify_one();
+        }
+        if queued {
+            self.reading_ready.notify_one();
+        }
     }
 
     fn summarize(work: &orbe_storage::Work) -> String {
@@ -263,15 +285,21 @@ impl State {
         if voice == Voice::Listening {
             self.notice.set(None);
         }
-        if self.voice.replace(voice) != voice || voice == Voice::Off {
+        let changed = self.voice.replace(voice) != voice;
+        if changed || voice == Voice::Off {
             self.level.set(0.0);
             self.error.replace(None);
+            self.ui_wake.notify_one();
+            if voice == Voice::Ready {
+                self.reading_ready.notify_one();
+            }
         }
     }
 
     pub(crate) fn failed(&self, message: String) {
         self.set_voice(Voice::Off);
         self.error.replace(Some(message));
+        self.ui_wake.notify_one();
     }
 
     pub(crate) fn meter(&self, pcm: &[i16]) {
@@ -287,10 +315,12 @@ impl State {
 
     pub(crate) fn turn_failed(&self) {
         self.notice.set(Some("Turn failed"));
+        self.ui_wake.notify_one();
     }
 
     pub(crate) fn voice_failed(&self) {
         self.notice.set(Some("Voice failed"));
+        self.ui_wake.notify_one();
     }
 
     #[cfg(test)]
@@ -300,22 +330,26 @@ impl State {
 
     pub(crate) fn reply_unavailable(&self) {
         self.notice.set(Some("Reply unavailable"));
+        self.ui_wake.notify_one();
     }
 
     pub(crate) fn read_failed(&self) {
         if !self.working.get() && self.notice.get().is_none() {
             self.notice.set(Some("Reply ready"));
+            self.ui_wake.notify_one();
         }
     }
 
     pub(crate) fn reply_ready(&self, announcement: Option<(TurnId, String)>) {
         self.notice.set(Some("Reply ready"));
+        self.ui_wake.notify_one();
         if self.voice.get() != Voice::Off
             && let Some((turn, text)) = announcement
         {
             let mut queue = self.announcements.borrow_mut();
             if !queue.iter().any(|pending| pending.turn() == &turn) {
                 queue.push_back(Announcement::Reply(turn, text));
+                self.reading_ready.notify_one();
             }
         }
     }
@@ -350,6 +384,19 @@ impl State {
 
     pub(crate) fn defer(&self, announcement: Announcement) {
         self.announcements.borrow_mut().push_front(announcement);
+        self.reading_ready.notify_one();
+    }
+
+    pub(crate) fn has_announcement(&self) -> bool {
+        if !self.can_announce() || self.working.get() {
+            return false;
+        }
+        let queue = self.announcements.borrow();
+        let Some(front) = queue.front() else {
+            return false;
+        };
+        !(self.codex_sources.borrow().contains_key(front.turn())
+            && matches!(self.web.borrow().as_deref(), Some(Display::Pending)))
     }
 
     pub(crate) fn take_announcement(&self) -> Option<Announcement> {
@@ -370,8 +417,8 @@ impl State {
     pub(crate) fn sync(&self, client: &Client, local: &Local, finder: bool) {
         let conversation = client.conversation();
         let working = conversation.active_turn().is_some();
-        self.working.set(working);
-        self.incomplete.set(local.incomplete);
+        let prev_working = self.working.replace(working);
+        let prev_incomplete = self.incomplete.replace(local.incomplete);
         if working {
             self.notice.set(None);
         }
@@ -382,11 +429,21 @@ impl State {
             .filter(|_| finder && !working)
             .map(RequestId::as_str);
         let mut current = self.review.borrow_mut();
-        if current.as_ref().map(|r| r.id.as_str()) != next.map(|r| r.id.as_str()).or(unconfirmed) {
+        let review_changed =
+            current.as_ref().map(|r| r.id.as_str()) != next.map(|r| r.id.as_str()).or(unconfirmed);
+        if review_changed {
             *current = next
                 .and_then(|r| Review::new(r, conversation.workspace(), local))
                 .or_else(|| unconfirmed.map(Review::unconfirmed))
                 .map(Rc::new);
+        }
+        let review_cleared = review_changed && current.is_none();
+        drop(current);
+        if review_changed || prev_working != working || prev_incomplete != local.incomplete {
+            self.ui_wake.notify_one();
+        }
+        if review_cleared || (prev_working && !working) {
+            self.reading_ready.notify_one();
         }
     }
 
@@ -395,6 +452,7 @@ impl State {
         if let Some(review) = current.as_mut().filter(|r| r.id == id) {
             // Replace the panel's snapshot only on an explicit rejection.
             Rc::make_mut(review).title = "Stop rejected. Review this command again.";
+            self.ui_wake.notify_one();
         }
     }
 
@@ -575,6 +633,9 @@ fn dispatch_action(
     }
 }
 
+const ACTIVE_TICK: Duration = Duration::from_millis(16);
+const IDLE_TICK: Duration = Duration::from_millis(50);
+
 pub(super) async fn run(
     project: Option<&Path>,
     state: &State,
@@ -586,11 +647,17 @@ pub(super) async fn run(
             .to_string_lossy()
     });
     let mut panel = autoreleasepool(|_| panel::Panel::open(name.as_deref()))?;
-    let mut timer = time::interval(Duration::from_millis(16));
-    timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut pending = None;
     loop {
-        timer.tick().await;
+        if panel.active(state) || pending.is_some() {
+            time::sleep(ACTIVE_TICK).await;
+        } else {
+            tokio::select! {
+                biased;
+                () = state.ui_wake.notified() => {}
+                () = time::sleep(IDLE_TICK) => {}
+            }
+        }
         let incoming = autoreleasepool(|_| panel.pump(state, pending.is_none()))?;
         match dispatch_action(&actions, &mut pending, incoming) {
             Dispatch::Continue => {}

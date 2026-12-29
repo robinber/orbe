@@ -62,6 +62,11 @@ fn hardware_format_limits_bound_buffers() {
     assert!(check(44_100, 2).is_ok());
     assert!(check(192_000, 1).is_ok());
     assert!(check(192_001, 1).is_err());
+    for sample_rate in [8_000, 16_000, 44_100, 48_000, 96_000, 192_000] {
+        let chunk = capture_chunk(sample_rate);
+        assert_eq!(chunk * 25, sample_rate);
+        assert!(chunk < sample_rate / 2);
+    }
 }
 
 #[test]

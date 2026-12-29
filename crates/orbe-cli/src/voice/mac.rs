@@ -21,6 +21,7 @@ pub(super) struct Mac<'a> {
     devices: Option<Devices>,
     desktop: Desktop,
     capsule: &'a State,
+    activity: Option<rightkit_power::Activity>,
     thinking: bool,
     opening: JoinSet<std::result::Result<Devices, &'static str>>,
     started: Instant,
@@ -50,6 +51,7 @@ impl<'a> Mac<'a> {
         Ok(Self {
             desktop,
             capsule,
+            activity: None,
             thinking: false,
             opening,
             started: Instant::now(),
@@ -64,9 +66,36 @@ impl<'a> Mac<'a> {
         self.last_poll = Instant::now();
         self.last_wall = SystemTime::now();
     }
+
+    fn sync_activity(&mut self) {
+        let active = self.thinking
+            || self
+                .devices
+                .as_ref()
+                .is_some_and(|devices| devices.recording() || devices.speaking());
+        if active {
+            self.activity
+                .get_or_insert_with(|| rightkit_power::Activity::begin("Orbe voice"));
+        } else {
+            self.activity = None;
+        }
+    }
 }
 
 impl Audio for Mac<'_> {
+    fn idle(&self) -> bool {
+        !self.thinking
+            && !self.release_due
+            && self
+                .devices
+                .as_ref()
+                .is_some_and(|devices| !devices.recording() && !devices.speaking())
+    }
+
+    async fn wait_wake(&self) {
+        self.desktop.wait_event().await;
+    }
+
     fn poll(&mut self) -> Result<Option<Input>> {
         let monotonic = self.last_poll.elapsed();
         let wall = self.last_wall.elapsed();
@@ -91,9 +120,10 @@ impl Audio for Mac<'_> {
             return Err("voice paused after a gap in keyboard events".into());
         }
         if std::mem::take(&mut self.release_due) {
+            self.sync_activity();
             return Ok(Some(Input::Release));
         }
-        match self.desktop.take_edge()? {
+        let outcome = match self.desktop.take_edge()? {
             Some(Input::Press) => {
                 devices.start()?;
                 // Switching Bluetooth headsets to HFP can exceed MAX_GAP synchronously.
@@ -140,12 +170,15 @@ impl Audio for Mac<'_> {
                 });
                 Ok(None)
             }
-        }
+        };
+        self.sync_activity();
+        outcome
     }
 
     fn play(&mut self, pcm: &[i16]) -> Result<()> {
         let result = self.devices.as_mut().ok_or("audio unavailable")?.play(pcm);
         self.reset_clock();
+        self.sync_activity();
         result
     }
 
@@ -172,6 +205,7 @@ impl Audio for Mac<'_> {
         if let Some(devices) = &mut self.devices {
             devices.flush();
         }
+        self.sync_activity();
     }
 
     fn finished(&mut self) {
@@ -184,6 +218,7 @@ impl Audio for Mac<'_> {
             let _ = devices.samples(true);
             self.reset_clock();
         }
+        self.sync_activity();
     }
 }
 

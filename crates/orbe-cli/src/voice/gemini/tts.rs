@@ -9,7 +9,8 @@ use crate::Result;
 
 const ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1beta/interactions";
 const INVALID: &str = "invalid Gemini speech stream";
-const MAX_EVENT: usize = 64 * 1024;
+// Allow multi-second base64 24 kHz PCM audio chunks in a single SSE event.
+const MAX_EVENT: usize = 512 * 1024;
 // Ninety seconds at 24 kHz mono, including base64 and event metadata.
 const MAX_STREAM: usize = 8 * 1024 * 1024;
 
@@ -24,7 +25,7 @@ fn request(client: &Client, key: HeaderValue, text: &str) -> RequestBuilder {
             {"type":"text","text":text}
         ]}],
         "response_format": {"type":"audio","mime_type":"audio/l16"},
-        "generation_config": {"speech_config":[{"voice":"Fola"}]}
+        "generation_config": {"speech_config":[{"voice":"Fola","language":"fr"}]}
     });
     client
         .post(ENDPOINT)
@@ -99,8 +100,8 @@ impl Speech for Tts {
     }
 }
 
-// HTTP chunks can split a line anywhere or contain several events. Gemini
-// emits one event name and one JSON data line, ending with a blank line.
+// HTTP chunks can split a line anywhere or contain several SSE events.
+// Accept standard SSE comments, id/retry fields, and multi-line data blocks.
 fn record(frame: &mut Vec<u8>, part: &[u8]) -> Result<Option<Value>> {
     if part.len() > MAX_EVENT - frame.len() {
         return Err(INVALID.into());
@@ -109,19 +110,40 @@ fn record(frame: &mut Vec<u8>, part: &[u8]) -> Result<Option<Value>> {
     if !frame.ends_with(b"\n\n") && !frame.ends_with(b"\r\n\r\n") {
         return Ok(None);
     }
-    let mut lines = std::str::from_utf8(frame.trim_ascii())
-        .map_err(|_| INVALID)?
-        .lines();
-    let kind = lines
-        .next()
-        .and_then(|s| s.strip_prefix("event:"))
+    let text = std::str::from_utf8(frame).map_err(|_| INVALID)?;
+    let mut kind: Option<&str> = None;
+    let mut data = String::new();
+    let mut has_data = false;
+    for raw in text.lines() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if line.is_empty() || line.starts_with(':') {
+            continue;
+        }
+        let (field, value) = line.split_once(':').ok_or(INVALID)?;
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        match field {
+            "event" => kind = Some(value.trim()),
+            "data" => {
+                if has_data {
+                    data.push('\n');
+                }
+                data.push_str(value);
+                has_data = true;
+            }
+            "id" | "retry" => {}
+            _ => return Err(INVALID.into()),
+        }
+    }
+    if !has_data {
+        frame.clear();
+        return Ok(None);
+    }
+    let event: Value = serde_json::from_str(&data).map_err(|_| INVALID)?;
+    let event_type = event["event_type"]
+        .as_str()
+        .filter(|s| !s.is_empty())
         .ok_or(INVALID)?;
-    let data = lines
-        .next()
-        .and_then(|s| s.strip_prefix("data:"))
-        .ok_or(INVALID)?;
-    let event: Value = serde_json::from_str(data).map_err(|_| INVALID)?;
-    if lines.next().is_some() || event["event_type"] != kind.trim() {
+    if kind.is_some_and(|expected| expected != event_type) {
         return Err(INVALID.into());
     }
     frame.clear();
@@ -175,7 +197,7 @@ mod tests {
         );
         assert_eq!(
             body["generation_config"]["speech_config"],
-            json!([{"voice":"Fola"}])
+            json!([{"voice":"Fola","language":"fr"}])
         );
         assert!(body.get("tools").is_none());
         Ok(())
@@ -199,6 +221,39 @@ mod tests {
         }
         let mut frame = vec![b' '; MAX_EVENT];
         assert!(record(&mut frame, b"x").is_err());
+
+        // Accept SSE keep-alive comments, id/retry fields, data-only frames,
+        // multi-line data blocks, and >64 KiB audio chunks.
+        let big_pcm = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            vec![0u8; 72 * 1024],
+        );
+        let rich = format!(
+            concat!(
+                ": keep-alive\n\n",
+                "id: 1\nretry: 3000\ndata: {{\"event_type\":\"step.delta\",\"delta\":{{\"type\":\"audio\",\"mime_type\":\"audio/l16\",\"sample_rate\":24000,\"channels\":1,\"data\":\"{}\"}}}}\nevent: step.delta\n\n",
+                "data: {{\"event_type\":\"interaction.completed\",\n",
+                "data: \"interaction\":{{\"status\":\"completed\"}}}}\n\n"
+            ),
+            big_pcm
+        );
+        assert!(rich.len() > 64 * 1024);
+        let mut frame = Vec::new();
+        let mut kinds = Vec::new();
+        for part in rich.as_bytes().split_inclusive(|&byte| byte == b'\n') {
+            if let Some(event) = record(&mut frame, part)? {
+                kinds.push(event["event_type"].as_str().unwrap().to_owned());
+            }
+        }
+        assert_eq!(kinds, ["step.delta", "interaction.completed"]);
+
+        for bad in [
+            "event: other\ndata: {\"event_type\":\"step.delta\"}\n\n",
+            "unknown: field\ndata: {\"event_type\":\"step.delta\"}\n\n",
+        ] {
+            let mut frame = Vec::new();
+            assert!(record(&mut frame, bad.as_bytes()).is_err(), "{bad}");
+        }
         Ok(())
     }
 

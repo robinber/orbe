@@ -28,7 +28,7 @@ global-hotkey = "0.11.0"
 macos-privacy = { version = "0.1.0", default-features = false }
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
-    "std", "NSApplication", "NSResponder", "NSStatusBar", "NSStatusBarButton",
+    "std", "NSAppearance", "NSApplication", "NSResponder", "NSStatusBar", "NSStatusBarButton",
     "NSStatusItem", "NSButton", "NSControl", "NSView", "NSEvent",
     "NSAlert", "NSBox", "NSButtonCell", "NSCell", "NSColor", "NSFont",
     "NSPanel", "NSScreen", "NSScrollView",

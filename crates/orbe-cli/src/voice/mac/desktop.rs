@@ -6,7 +6,8 @@ use global_hotkey::{
 };
 use macos_privacy::{AuthorizationStatus, Permission};
 use rightkit_power::{Event, Power};
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
 use tokio::sync::Notify;
 
 use super::Input;
@@ -47,6 +48,34 @@ impl PowerWatch {
     }
 }
 
+struct HotkeyBus {
+    queue: Mutex<VecDeque<GlobalHotKeyEvent>>,
+    notify: Notify,
+}
+
+fn hotkey_bus() -> &'static HotkeyBus {
+    static BUS: OnceLock<HotkeyBus> = OnceLock::new();
+    static HANDLER: Once = Once::new();
+    let bus = BUS.get_or_init(|| HotkeyBus {
+        queue: Mutex::new(VecDeque::new()),
+        notify: Notify::new(),
+    });
+    HANDLER.call_once(|| {
+        GlobalHotKeyEvent::set_event_handler(Some(|event| {
+            let bus = hotkey_bus();
+            let mut queue = bus.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            // Retaining 33 events triggers take_edge's >32 overflow check while
+            // letting the next Desktop::open drain the remainder on retry.
+            if queue.len() < 34 {
+                queue.push_back(event);
+            }
+            drop(queue);
+            bus.notify.notify_one();
+        }));
+    });
+    bus
+}
+
 #[must_use = "dropping Desktop removes the shortcut"]
 pub(super) struct Desktop {
     _manager: GlobalHotKeyManager,
@@ -68,9 +97,18 @@ impl Desktop {
         }
 
         let manager = GlobalHotKeyManager::new()?;
+        let bus = hotkey_bus();
         // The global queue outlives each individual voice session.
-        for _ in GlobalHotKeyEvent::receiver().try_iter().take(32) {}
-        if !GlobalHotKeyEvent::receiver().is_empty() {
+        let overflow = {
+            let mut queue = bus.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            for _ in 0..32 {
+                if queue.pop_front().is_none() {
+                    break;
+                }
+            }
+            !queue.is_empty()
+        };
+        if overflow {
             return Err("keyboard event backlog".into());
         }
         manager.register(shortcut)?;
@@ -82,14 +120,42 @@ impl Desktop {
         })
     }
 
+    pub(super) async fn wait_event(&self) {
+        let bus = hotkey_bus();
+        let notified = bus.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let has_event = !bus
+            .queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty();
+        if !has_event {
+            notified.await;
+        }
+    }
+
     pub(super) fn take_edge(&mut self) -> Result<Option<Input>> {
-        let receiver = GlobalHotKeyEvent::receiver();
-        let events = receiver
-            .try_iter()
-            .take(32)
-            .filter(|e| e.id == self.shortcut.id());
-        let input = edge(&mut self.held, events.map(|event| event.state));
-        if !receiver.is_empty() {
+        let bus = hotkey_bus();
+        let mut batch = Vec::new();
+        let overflow = {
+            let mut queue = bus.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            for _ in 0..32 {
+                let Some(event) = queue.pop_front() else {
+                    break;
+                };
+                batch.push(event);
+            }
+            !queue.is_empty()
+        };
+        let input = edge(
+            &mut self.held,
+            batch
+                .into_iter()
+                .filter(|e| e.id == self.shortcut.id())
+                .map(|event| event.state),
+        );
+        if overflow {
             return Err("keyboard event backlog".into());
         }
         Ok(input)

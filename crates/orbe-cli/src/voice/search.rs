@@ -158,14 +158,22 @@ pub(super) struct Lookup {
     pub(super) notice: Cell<Option<&'static str>>,
 }
 
+impl Lookup {
+    pub(super) fn has_announcement(&self) -> bool {
+        let value = self.announcement.take();
+        let present = value.is_some();
+        self.announcement.set(value);
+        present
+    }
+}
+
 impl Port {
     pub(super) fn lookup(&self, question: Question) -> bool {
         if self.capsule.take_web_dismissed() {
             self.search.announcement.take();
         }
-        if let Some(text) = self.search.announcement.take() {
-            self.search.announcement.set(Some(text));
-            self.search.notice.set(Some(
+        if self.search.has_announcement() {
+            self.set_notice(Some(
                 "Une réponse attend encore d’être lue. Aucune autre recherche lancée.",
             ));
             return false;
@@ -180,7 +188,7 @@ impl Port {
             self.capsule.show_web(Some(Display::Pending));
             true
         } else {
-            self.search.notice.set(Some(
+            self.set_notice(Some(
                 "Une recherche est déjà en cours. Aucune autre recherche lancée.",
             ));
             false
@@ -223,5 +231,6 @@ pub(super) async fn run(port: &Port, provider: impl Search) -> Result<()> {
         )?;
         port.capsule.show_web(Some(display));
         port.search.announcement.set(Some(speech));
+        port.capsule.wake_reading();
     }
 }

@@ -18,6 +18,9 @@ use crate::Result;
 use crate::capsule::Announcement;
 
 const POLL: Duration = Duration::from_millis(10);
+// Poll gently while idle (still well under the 750 ms sleep/disconnect watchdog);
+// hotkeys and new announcements wake listen() immediately.
+const IDLE_POLL: Duration = Duration::from_millis(250);
 const CONNECT_LIMIT: Duration = Duration::from_secs(10);
 const HOLD_LIMIT: Duration = Duration::from_secs(120);
 const RESPONSE_LIMIT: Duration = Duration::from_secs(30);
@@ -31,6 +34,12 @@ const INPUT_BLOCKS: usize = 500;
 
 pub(super) trait Audio: Sized {
     fn poll(&mut self) -> Result<Option<Input>>;
+    fn idle(&self) -> bool {
+        false
+    }
+    fn wait_wake(&self) -> impl Future<Output = ()> {
+        std::future::pending()
+    }
     fn can_buffer_speech(&self) -> bool;
     fn speaking(&self) -> bool;
     fn play(&mut self, pcm: &[i16]) -> Result<()>;
@@ -144,6 +153,16 @@ enum Reading {
 }
 
 impl Reading {
+    fn available(port: &Port) -> bool {
+        if port.capsule.ready_for_notice() && port.search.notice.get().is_some() {
+            return true;
+        }
+        if !port.capsule.can_announce() {
+            return false;
+        }
+        port.has_foreground() || port.search.has_announcement() || port.capsule.has_announcement()
+    }
+
     fn take(port: &Port) -> Option<Self> {
         if port.capsule.ready_for_notice()
             && let Some(message) = port.search.notice.take()
@@ -202,9 +221,12 @@ impl Reading {
 
     fn defer(self, port: &Port) {
         match self {
-            Self::Foreground(answer) => port.foreground.set(Some(answer)),
-            Self::Notice(message) => port.search.notice.set(Some(message)),
-            Self::Search(text) => port.search.announcement.set(Some(text)),
+            Self::Foreground(answer) => port.set_foreground(Some(answer)),
+            Self::Notice(message) => port.set_notice(Some(message)),
+            Self::Search(text) => {
+                port.search.announcement.set(Some(text));
+                port.capsule.wake_reading();
+            }
             Self::Background(item) => port.capsule.defer(item),
         }
     }
@@ -228,7 +250,21 @@ pub(super) async fn listen<P: Provider, R: Router, S: Speech>(
     let mut timer = time::interval(POLL);
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
-        timer.tick().await;
+        if audio.idle() {
+            let reading = port.capsule.reading_ready.notified();
+            tokio::pin!(reading);
+            reading.as_mut().enable();
+            if !Reading::available(port) {
+                tokio::select! {
+                    biased;
+                    () = audio.wait_wake() => {}
+                    () = &mut reading => {}
+                    () = time::sleep(IDLE_POLL) => {}
+                }
+            }
+        } else {
+            timer.tick().await;
+        }
         match audio.poll()? {
             Some(Input::Press) => {}
             Some(Input::Cancel) => {
@@ -514,7 +550,7 @@ async fn exchange<P: Provider, R: Router>(
         Ok(true) => {}
         Err(error) if error.is::<DuplicateCall>() => {
             if pending.as_ref().is_some_and(|entry| !entry.from_tool) {
-                port.search.notice.set(Some(REPEAT));
+                port.set_notice(Some(REPEAT));
             }
             // Drop this socket without a second action. The next press starts fresh.
             writeln!(
@@ -663,9 +699,7 @@ fn lookup(port: &Port, mut question: Question, linked: bool, recent: &[Exchange]
                 && dialogue::public_subject(recent, value)
         });
         if subject.is_none() {
-            port.search
-                .notice
-                .set(Some("Quel sujet public dois-je vérifier ?"));
+            port.set_notice(Some("Quel sujet public dois-je vérifier ?"));
             return;
         }
     } else {
@@ -684,9 +718,7 @@ async fn verify(
     recent: &[Exchange],
 ) {
     if linked && recent.is_empty() {
-        port.search
-            .notice
-            .set(Some("Quel sujet dois-je demander à Codex de vérifier ?"));
+        port.set_notice(Some("Quel sujet dois-je demander à Codex de vérifier ?"));
         return;
     }
     let intent = Intent::Verify(
@@ -709,7 +741,7 @@ async fn verify(
         Err(_) => Some("Codex n’a pas encore donné de réponse vérifiée."),
     };
     if notice.is_some() {
-        port.search.notice.set(notice);
+        port.set_notice(notice);
     }
 }
 
@@ -750,14 +782,12 @@ async fn inspect(
     .await;
     match answer {
         Ok(Ok(reply)) if reply.speech => {
-            port.foreground.set(Some(reply));
+            port.set_foreground(Some(reply));
             None
         }
         Ok(Ok(reply)) => Some(reply.message),
         _ => {
-            port.search
-                .notice
-                .set(Some("Je n’ai pas pu vérifier cette demande."));
+            port.set_notice(Some("Je n’ai pas pu vérifier cette demande."));
             None
         }
     }
@@ -796,7 +826,7 @@ async fn respond(
     } = request;
     port.superseded.set(false);
     if let Some(message) = notice(port, route) {
-        port.search.notice.set(Some(message));
+        port.set_notice(Some(message));
         return Ok(false);
     }
     let entry = Exchange::new(&text);
@@ -822,7 +852,7 @@ async fn respond(
             return Ok(false);
         }
         Some(Route::Status) if id.is_none() && !port.capsule.has_results() => {
-            port.search.notice.set(Some(REPEAT));
+            port.set_notice(Some(REPEAT));
             return Ok(true);
         }
         Some(route @ (Route::AuditResult | Route::PendingResult | Route::Status)) => {
@@ -830,13 +860,13 @@ async fn respond(
                 return Ok(false);
             };
             if id.is_none() {
-                port.search.notice.set(Some(REPEAT));
+                port.set_notice(Some(REPEAT));
                 return Ok(false);
             }
             Response::Status(status)
         }
         _ if id.is_none() => {
-            port.search.notice.set(Some(REPEAT));
+            port.set_notice(Some(REPEAT));
             return Ok(true);
         }
         Some(Route::Live) => Response::Conversation,
@@ -851,7 +881,7 @@ async fn respond(
             } else if matches!(route, Some(Route::Offline { .. }))
                 && answer.outcome == Outcome::Unverified
             {
-                port.search.notice.set(Some(
+                port.set_notice(Some(
                     "Je n’ai pas de réponse confirmée hors ligne de Codex.",
                 ));
                 return Ok(false);
@@ -862,16 +892,14 @@ async fn respond(
         Some(Route::Replay) if project.is_none() => {
             let answer = submit(Intent::Inspect(View::LastAnswer, None), text).await?;
             if answer.turn.is_none() {
-                port.search
-                    .notice
-                    .set(Some("Je n’ai pas de réponse confirmée de Codex à relire."));
+                port.set_notice(Some("Je n’ai pas de réponse confirmée de Codex à relire."));
                 return Ok(false);
             }
             turn = answer.turn;
             Response::Replay(answer.message)
         }
         Some(Route::Replay | Route::Conflict) | None => {
-            port.search.notice.set(Some(REPEAT));
+            port.set_notice(Some(REPEAT));
             return Ok(false);
         }
     };

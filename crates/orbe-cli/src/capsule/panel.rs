@@ -6,12 +6,12 @@ use std::{rc::Rc, sync::Once};
 
 use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSBezelStyle, NSBox,
-    NSBoxType, NSButton, NSButtonType, NSColor, NSControlStateValueOff, NSControlStateValueOn,
-    NSEvent, NSEventMask, NSEventType, NSFont, NSPanel, NSStatusBar, NSStatusBarButton,
-    NSStatusItem, NSStatusWindowLevel, NSTextField, NSTextView, NSTitlePosition,
-    NSVariableStatusItemLength, NSView, NSWindowAnimationBehavior, NSWindowCollectionBehavior,
-    NSWindowStyleMask,
+    NSAppearance, NSAppearanceCustomization, NSApplication, NSApplicationActivationPolicy,
+    NSBackingStoreType, NSBezelStyle, NSBox, NSBoxType, NSButton, NSButtonType, NSColor,
+    NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventMask, NSEventType, NSFont,
+    NSPanel, NSStatusBar, NSStatusBarButton, NSStatusItem, NSStatusWindowLevel, NSTextField,
+    NSTextView, NSTitlePosition, NSVariableStatusItemLength, NSView, NSWindowAnimationBehavior,
+    NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{NSDate, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, ns_string};
 use placement::Placement;
@@ -82,7 +82,7 @@ fn details(view: &NSView, frame: NSRect, value: &str) -> Result<Details> {
         .and_then(|v| v.downcast::<NSTextView>().ok())
         .ok_or("approval text view unavailable")?;
     text.setEditable(false);
-    text.setSelectable(false);
+    text.setSelectable(true);
     text.setDrawsBackground(false);
     text.setTextContainerInset(NSSize::new(4.0, 7.0));
     text.setString(&NSString::from_str(value));
@@ -184,13 +184,16 @@ impl Panel {
     pub(super) fn open(project: Option<&str>) -> Result<Self> {
         let mtm = MainThreadMarker::new().ok_or("the capsule needs the macOS main thread")?;
         let app = application(mtm)?;
-        let placement = Placement::restore(mtm).ok_or("no display available")?;
+        let placement = Placement::restore(mtm);
         let window = NSPanel::initWithContentRect_styleMask_backing_defer(
             NSPanel::alloc(mtm),
             rect(0.0, 0.0, 228.0, 56.0),
             NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
             NSBackingStoreType::Buffered,
             false,
+        );
+        window.setAppearance(
+            NSAppearance::appearanceNamed(ns_string!("NSAppearanceNameDarkAqua")).as_deref(),
         );
         window.setOpaque(false);
         window.setBackgroundColor(Some(&NSColor::clearColor()));
@@ -240,6 +243,10 @@ impl Panel {
         self.content = None;
     }
 
+    pub(super) fn active(&self, state: &State) -> bool {
+        state.voice.get() == Voice::Listening || self.placement.dragging()
+    }
+
     pub(super) fn pump(&mut self, state: &State, allow_action: bool) -> Result<Option<String>> {
         if state.voice.get() == Voice::Listening
             && self.welcome.take().is_some()
@@ -248,7 +255,9 @@ impl Panel {
             self.content = None;
         }
         let web = state.displayed_web();
-        self.placement.check_screen(&self.window);
+        if self.placement.check_screen(&self.window) && self.placement.attached {
+            self.content = None;
+        }
         if !self
             .sources
             .as_ref()
@@ -410,7 +419,11 @@ impl Content {
         content.populate(&view, welcome)?;
         window.setFrame_display(placement.resize(window.frame(), frame.size), false);
         window.setContentView(Some(&view));
-        window.orderFrontRegardless();
+        if placement.attached {
+            window.orderFrontRegardless();
+        } else {
+            window.orderOut(None);
+        }
         content.shown = NSProcessInfo::processInfo().systemUptime();
         Ok(content)
     }

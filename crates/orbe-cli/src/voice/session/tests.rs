@@ -1524,3 +1524,104 @@ async fn new_press_discards_stale_notice_and_dismiss_clears_search_announcement(
     assert!(port.search.announcement.take().is_none());
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn idle_listener_sleeps_at_idle_cadence_and_wakes_immediately_on_hotkey_or_reading()
+-> Result<()> {
+    struct IdleDevice<'a> {
+        inner: Device,
+        polls: &'a Cell<usize>,
+        wake: &'a tokio::sync::Notify,
+    }
+
+    impl Audio for IdleDevice<'_> {
+        fn poll(&mut self) -> Result<Option<Input>> {
+            self.polls.set(self.polls.get() + 1);
+            self.inner.poll()
+        }
+
+        fn idle(&self) -> bool {
+            !self.inner.speaking() && self.inner.events.is_empty()
+        }
+
+        async fn wait_wake(&self) {
+            self.wake.notified().await;
+        }
+
+        fn can_buffer_speech(&self) -> bool {
+            self.inner.can_buffer_speech()
+        }
+
+        fn speaking(&self) -> bool {
+            self.inner.speaking()
+        }
+
+        fn play(&mut self, pcm: &[i16]) -> Result<()> {
+            self.inner.play(pcm)
+        }
+
+        fn flush(&mut self) {
+            self.inner.flush();
+        }
+
+        fn finished(&mut self) {
+            self.inner.finished();
+        }
+    }
+
+    // Idle polling stays at IDLE_POLL (4 Hz) instead of 100 Hz.
+    let port = Port::default();
+    port.capsule.set_voice(crate::capsule::Voice::Ready);
+    let polls = Cell::new(0usize);
+    let wake = tokio::sync::Notify::new();
+    let device = IdleDevice {
+        inner: Device::default(),
+        polls: &polls,
+        wake: &wake,
+    };
+    let loop_task = listen(
+        device,
+        &port,
+        |_: &[Exchange]| pending::<Result<(&mut Script, Route)>>(),
+        |_: &str| pending::<Result<&mut Script>>(),
+    );
+    assert!(timeout(Duration::from_secs(1), loop_task).await.is_err());
+    assert!(
+        polls.get() <= 5,
+        "expected <= 5 idle polls in 1s, got {}",
+        polls.get()
+    );
+
+    // Queuing a new reading wakes an idle listener immediately (well under IDLE_POLL).
+    let port = Port::default();
+    port.capsule.set_voice(crate::capsule::Voice::Ready);
+    let polls = Cell::new(0usize);
+    let wake = tokio::sync::Notify::new();
+    let device = IdleDevice {
+        inner: Device::default(),
+        polls: &polls,
+        wake: &wake,
+    };
+    let mut script = Script {
+        events: [Incoming::Samples(vec![7]), Incoming::Idle].into(),
+        ..Script::default()
+    };
+    let spoken = Cell::new(Some(&mut script));
+    let trigger = async {
+        time::sleep(Duration::from_millis(20)).await;
+        port.reply_ready(Some((TurnId::new("one").unwrap(), "Done.".into())));
+        time::sleep(Duration::from_millis(60)).await;
+    };
+    let loop_task = listen(
+        device,
+        &port,
+        |_: &[Exchange]| pending::<Result<(&mut Script, Route)>>(),
+        |_: &str| ready(Ok(spoken.take().unwrap())),
+    );
+    tokio::select! {
+        _ = loop_task => {}
+        () = trigger => {}
+    }
+    assert!(script.spoken);
+    Ok(())
+}

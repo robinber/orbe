@@ -170,6 +170,21 @@ fn parse_suggestions(html: &str) -> Option<Vec<Citation>> {
     (!in_style && open_link.is_none() && !links.is_empty()).then_some(links)
 }
 
+fn covers_alphanumerics(text: &str, mut spans: Vec<(usize, usize)>) -> bool {
+    if spans.is_empty() {
+        return false;
+    }
+    spans.sort_unstable();
+    let mut covered_end = 0;
+    for (start, end) in spans {
+        if start > covered_end && text[covered_end..start].contains(char::is_alphanumeric) {
+            return false;
+        }
+        covered_end = covered_end.max(end);
+    }
+    !text[covered_end..].contains(char::is_alphanumeric)
+}
+
 fn evidence(data: &Value, required: &Requirement) -> Option<Page> {
     if data["status"] != "completed" {
         return None;
@@ -223,6 +238,7 @@ fn evidence(data: &Value, required: &Requirement) -> Option<Page> {
     }
     let mut sources = Vec::new();
     let mut supporting = None;
+    let mut covered = Vec::new();
     for annotation in part["annotations"].as_array()? {
         if annotation["type"] != "url_citation" {
             continue;
@@ -249,19 +265,19 @@ fn evidence(data: &Value, required: &Requirement) -> Option<Page> {
         if !domain(title) || !matches_publisher {
             return None;
         }
-        // The spoken response must be one supported sentence. A citation on
-        // a preamble cannot justify an uncovered conclusion or vice versa.
-        if supporting.is_none()
-            && required.accepts(title)
-            && !text[..start].contains(char::is_alphanumeric)
-            && !text[end..].contains(char::is_alphanumeric)
-        {
-            supporting = Some(sources.len());
+        if required.accepts(title) {
+            supporting.get_or_insert(sources.len());
+            covered.push((start, end));
         }
         sources.push(Citation {
             title: title.into(),
             url,
         });
+    }
+    // The spoken response must be fully backed by matching citations, whether
+    // from one span or several contiguous spans across the sentence.
+    if !covers_alphanumerics(text, covered) {
+        return None;
     }
     sources.swap(0, supporting?);
     Some(Page {
@@ -388,6 +404,21 @@ mod tests {
             *invalid.pointer_mut(path).unwrap() = replacement;
             assert!(evidence(&invalid, &required).is_none(), "{path}");
         }
+
+        // Multiple adjacent matching citations can cover a single sentence together,
+        // while an uncovered word in a gap or a mismatched domain still fails.
+        let split = TEXT.find("Alpha").unwrap();
+        let mut multi = data.clone();
+        multi["steps"][3]["content"][0]["annotations"] = json!([
+            {"type":"url_citation","start_index":0,"end_index":split,"title":"example.org","url":LINK},
+            {"type":"url_citation","start_index":split,"end_index":TEXT.len(),"title":"other.org","url":LINK}
+        ]);
+        assert!(evidence(&multi, &Requirement::Any).is_some());
+        assert!(evidence(&multi, &required).is_none());
+        multi["steps"][3]["content"][0]["annotations"][1]["title"] = json!("sub.example.org");
+        assert!(evidence(&multi, &required).is_some());
+        multi["steps"][3]["content"][0]["annotations"][0]["end_index"] = json!(split - 5);
+        assert!(evidence(&multi, &required).is_none());
     }
 
     #[test]

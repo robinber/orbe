@@ -1,8 +1,11 @@
 //! Finder launch. One main conversation, one private Codex child, no terminal.
 
 use std::env;
+use std::ffi::OsString;
 use std::fs::Permissions;
 use std::io;
+use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -12,7 +15,7 @@ use std::time::Duration;
 use objc2::{MainThreadMarker, rc::autoreleasepool};
 use objc2_app_kit::NSAlert;
 use objc2_foundation::{NSString, ns_string};
-use rustix::fs::{Mode, OFlags, fstat, mkdirat, open, openat};
+use rustix::fs::{FileType, FlockOperation, Mode, OFlags, flock, fstat, mkdirat, open, openat};
 use rustix::process::{Pid, Signal, geteuid, kill_process_group};
 use tokio::process::Child;
 use tokio::time::{sleep, timeout};
@@ -21,6 +24,61 @@ use crate::{Options, Result, capsule, run_session, session, with_runtime};
 
 const FINDER: &str = "--finder";
 const BINARIES: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+const USER_BINARIES: [&str; 5] = [
+    ".local/bin",
+    ".cargo/bin",
+    ".volta/bin",
+    ".local/share/mise/shims",
+    ".asdf/shims",
+];
+
+fn finder_path(home: Option<&Path>) -> OsString {
+    let mut entries: Vec<PathBuf> = Vec::new();
+    if let Some(home) = home.filter(|path| path.is_absolute()) {
+        for relative in USER_BINARIES {
+            let candidate = home.join(relative);
+            let bytes = candidate.as_os_str().as_bytes();
+            if !bytes.contains(&b':') && !bytes.contains(&0) && candidate.is_dir() {
+                entries.push(candidate);
+            }
+        }
+    }
+    entries.extend(env::split_paths(BINARIES));
+    env::join_paths(entries).unwrap_or_else(|_| OsString::from(BINARIES))
+}
+
+#[must_use = "dropping InstanceLock releases the single-instance file lock"]
+struct InstanceLock {
+    _fd: OwnedFd,
+}
+
+fn acquire_instance_lock(assistant_cwd: &Path) -> Result<InstanceLock> {
+    let orbe_dir = assistant_cwd
+        .parent()
+        .ok_or("missing Orbe application support directory")?;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir = open(orbe_dir, flags, Mode::empty())?;
+    let fd = openat(
+        &dir,
+        "app.lock",
+        OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?;
+    let meta = fstat(&fd)?;
+    if meta.st_uid != geteuid().as_raw()
+        || FileType::from_raw_mode(meta.st_mode) != FileType::RegularFile
+        || meta.st_mode & 0o077 != 0
+    {
+        return Err("invalid Orbe instance lock file".into());
+    }
+    match flock(&fd, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(InstanceLock { _fd: fd }),
+        Err(rustix::io::Errno::WOULDBLOCK) => {
+            Err("Orbe is already running. Check the menu bar or capsule.".into())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
 
 pub(super) fn run() -> Result<()> {
     let mtm = MainThreadMarker::new().ok_or("launch Orbe on the macOS main thread")?;
@@ -42,9 +100,10 @@ fn launch(mtm: MainThreadMarker) -> Result<()> {
     // Replace this process once, before AppKit or Tokio starts. Finder has no
     // shell profile. Keep prompts, transcripts and answers out of Console.
     if env::args_os().nth(1).as_deref() != Some(FINDER.as_ref()) {
+        let home = env::var_os("HOME").map(PathBuf::from);
         return Err(Command::new(env::current_exe()?)
             .arg(FINDER)
-            .env("PATH", BINARIES)
+            .env("PATH", finder_path(home.as_deref()))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -56,6 +115,7 @@ fn launch(mtm: MainThreadMarker) -> Result<()> {
     let cwd = workspace(&home).map_err(|error| {
         format!("Cannot open Orbe’s private assistant folder. Check permissions and symbolic links. {error}")
     })?;
+    let _instance = acquire_instance_lock(&cwd)?;
     let directory = session::data_directory(&home, &cwd)?;
     let private = tempfile::Builder::new()
         .prefix("orbe-")
@@ -293,6 +353,50 @@ mod tests {
             }
         })
         .await?;
+        Ok(())
+    }
+
+    #[test]
+    fn finder_path_prepends_existing_user_tool_dirs_before_system_binaries() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().canonicalize()?;
+        let local_bin = home.join(".local/bin");
+        let cargo_bin = home.join(".cargo/bin");
+        std::fs::create_dir_all(&local_bin)?;
+        std::fs::create_dir_all(&cargo_bin)?;
+
+        let paths: Vec<_> = env::split_paths(&finder_path(Some(&home))).collect();
+        assert_eq!(paths[0], local_bin);
+        assert_eq!(paths[1], cargo_bin);
+        assert_eq!(paths[2], PathBuf::from("/opt/homebrew/bin"));
+        assert!(!paths.contains(&home.join(".volta/bin")));
+
+        assert_eq!(finder_path(None), OsString::from(BINARIES));
+        Ok(())
+    }
+
+    #[test]
+    fn instance_lock_prevents_concurrent_finder_launches() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().canonicalize()?;
+        let cwd = workspace(&home)?;
+        let first = acquire_instance_lock(&cwd)?;
+        let second = acquire_instance_lock(&cwd);
+        assert!(
+            second
+                .err()
+                .is_some_and(|error| error.to_string().contains("already running"))
+        );
+        drop(first);
+        let third = acquire_instance_lock(&cwd)?;
+        drop(third);
+
+        let lock = cwd.parent().unwrap().join("app.lock");
+        std::fs::remove_file(&lock)?;
+        let decoy = home.join("decoy");
+        std::fs::write(&decoy, b"")?;
+        symlink(&decoy, &lock)?;
+        assert!(acquire_instance_lock(&cwd).is_err());
         Ok(())
     }
 }

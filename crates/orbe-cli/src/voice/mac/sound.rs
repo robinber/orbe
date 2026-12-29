@@ -31,6 +31,7 @@ pub(super) struct Devices {
     input: Stream,
     recording_since: Option<Instant>,
     capture: Consumer<f32>,
+    capture_chunk: usize,
     microphone: Converter,
     output: Stream,
     output_state: OutputState,
@@ -109,6 +110,7 @@ impl Devices {
             recording_since: None,
             output_state: OutputState::Idle,
             capture,
+            capture_chunk: capture_chunk(source_rate),
             playback,
             failed,
             generation: 0,
@@ -226,7 +228,7 @@ impl Devices {
 
     pub(super) fn samples(&mut self, finish: bool) -> Result<Option<Vec<i16>>> {
         let count = self.capture.slots();
-        if count == 0 && !finish {
+        if !finish && count < self.capture_chunk {
             return Ok(None);
         }
         let mut frames = vec![0.0; count];
@@ -286,6 +288,12 @@ impl Devices {
         self.output_state = OutputState::Playing { empty_since: None };
         Ok(())
     }
+}
+
+fn capture_chunk(source_rate: usize) -> usize {
+    // 40 ms batches cut live WebSocket/TLS framing overhead 4x while staying
+    // responsive; release flushes all remaining samples immediately.
+    source_rate / 25
 }
 
 fn rate(config: &StreamConfig) -> Setup<usize> {

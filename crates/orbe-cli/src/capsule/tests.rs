@@ -691,12 +691,14 @@ fn web_sources_follow_the_announced_turn_and_failed_speech_preserves_a_newer_rep
     assert_eq!(state.displayed_web().unwrap().label(), "example.org");
     state.defer(deferred);
     state.show_web(Some(Display::Pending));
+    assert!(!state.has_announcement());
     assert!(state.take_announcement().is_none());
     assert!(matches!(
         state.displayed_web().as_deref(),
         Some(Display::Pending)
     ));
     state.show_web(Some(Display::Failed("Search unavailable")));
+    assert!(state.has_announcement());
     assert_eq!(state.take_announcement().unwrap().turn(), &turn);
     assert_eq!(state.displayed_web().unwrap().label(), "example.org");
     state.read_failed();
