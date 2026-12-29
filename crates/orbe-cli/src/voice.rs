@@ -105,6 +105,31 @@ impl Port {
     }
 
     #[cfg(target_os = "macos")]
+    pub(super) fn set_notice(&self, message: Option<&'static str>) {
+        self.search.notice.set(message);
+        if message.is_some() {
+            self.capsule.wake_reading();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn set_foreground(&self, answer: Option<answer::Answer>) {
+        let wake = answer.is_some();
+        self.foreground.set(answer);
+        if wake {
+            self.capsule.wake_reading();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn has_foreground(&self) -> bool {
+        let value = self.foreground.take();
+        let present = value.is_some();
+        self.foreground.set(value);
+        present
+    }
+
+    #[cfg(target_os = "macos")]
     fn submit(&self, intent: Intent, transcript: String) -> oneshot::Receiver<answer::Answer> {
         let (reply, receive) = oneshot::channel();
         if let Some(slot) = self.slot.take() {
@@ -389,7 +414,7 @@ impl Delivery {
             && let Some(port) = notify
             && pending.as_ref().is_none_or(oneshot::Sender::is_closed)
         {
-            port.search.notice.set(Some(
+            port.set_notice(Some(
                 "Codex n’a pas pu confirmer cette réponse avec une source.",
             ));
         }
@@ -486,16 +511,19 @@ pub(super) fn shortcut() -> Result<String> {
 
 #[cfg(target_os = "macos")]
 async fn listen(port: &Port) -> Result<()> {
-    port.capsule.set_voice(crate::capsule::Voice::Starting);
+    use crate::capsule::Voice;
+
     let shortcut = shortcut()?;
     writeln!(io::stderr(), "{NOTICE}")?;
+    port.capsule.set_voice(Voice::Keychain);
+    let credentials = gemini::Credentials::load().await?;
+    port.capsule.set_voice(Voice::Starting);
     let audio = mac::Mac::open(&port.capsule, &shortcut)?;
     writeln!(
         io::stderr(),
         "Hold {shortcut:?} to speak. Use /voice off to stop."
     )?;
     let client = gemini::client()?;
-    let credentials = gemini::Credentials::default();
     tokio::select! {
         result = search::run(port, gemini::Flash(&client, &credentials)) => result,
         result = Box::pin(session::listen(

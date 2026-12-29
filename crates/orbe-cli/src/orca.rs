@@ -247,7 +247,15 @@ impl Client {
     }
 
     async fn run(&self, args: &[&str]) -> Result<(i32, Value), Error> {
-        let mut child = Command::new(&self.program)
+        let mut command = Command::new(&self.program);
+        #[cfg(target_os = "macos")]
+        if let Some(path) = crate::app::child_path() {
+            if self.program == Path::new("orca") {
+                command = Command::new(crate::app::resolve_binary("orca", path));
+            }
+            command.env("PATH", path);
+        }
+        let mut child = command
             .args(args)
             .args(["--environment", HOST, "--json"])
             .stdin(Stdio::null())

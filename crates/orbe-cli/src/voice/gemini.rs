@@ -7,7 +7,7 @@ use futures_util::{SinkExt, StreamExt};
 use security_framework::passwords::{PasswordOptions, generic_password};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
-use tokio::sync::{OnceCell, Semaphore};
+use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::{
     Message, client::IntoClientRequest, handshake::client::Request, http::HeaderValue,
@@ -110,32 +110,30 @@ fn request(header: HeaderValue) -> Result<Request> {
     Ok(request)
 }
 
-/// Lazily loads the Gemini API key once per active voice session and coalesces
-/// concurrent callers (PTT, Flash search and TTS) without stacking Keychain prompts.
-#[derive(Default)]
-pub(super) struct Credentials {
-    cached: OnceCell<HeaderValue>,
-}
+/// Resolve one Keychain prompt before accepting audio. Live, search and speech
+/// share the same sensitive header for the lifetime of this voice session.
+pub(super) struct Credentials(HeaderValue);
 
 impl Credentials {
-    pub(super) async fn get(&self) -> Result<HeaderValue> {
-        self.get_with(keychain_lookup).await
+    pub(super) async fn load() -> Result<Self> {
+        Self::load_with(keychain_lookup()).await
     }
 
-    async fn get_with<F, Fut>(&self, load: F) -> Result<HeaderValue>
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<HeaderValue>>,
-    {
-        let header = self.cached.get_or_try_init(load).await?;
-        Ok(header.clone())
+    async fn load_with(lookup: impl Future<Output = Result<HeaderValue>>) -> Result<Self> {
+        let header = timeout(Duration::from_secs(600), lookup)
+            .await
+            .map_err(|_| Fatal("Keychain approval timed out. Retry voice."))??;
+        Ok(Self(header))
+    }
+
+    fn header(&self) -> HeaderValue {
+        self.0.clone()
     }
 }
 
 async fn keychain_lookup() -> Result<HeaderValue> {
-    // A native Keychain prompt can outlive a canceled connect. Keep the permit
-    // inside the blocking operation so another press cannot stack prompts, while
-    // allowing brief concurrent overlap to wait instead of failing immediately.
+    // A native prompt can outlive a canceled session. The blocking operation
+    // owns the permit so a retry cannot stack another prompt.
     static LOOKUP: Semaphore = Semaphore::const_new(1);
     let permit = timeout(Duration::from_secs(2), LOOKUP.acquire())
         .await
@@ -252,7 +250,7 @@ pub(super) async fn connect<'a>(
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_FRAME))
         .max_frame_size(Some(MAX_FRAME));
-    let key = credentials.get().await?;
+    let key = credentials.header();
     let handshake = request(key.clone())?;
     // Handshake errors can contain arbitrary headers and response bodies.
     let (socket, _) = connect_async_with_config(handshake, Some(config), true)

@@ -1,26 +1,110 @@
 //! Finder launch. One main conversation, one private Codex child, no terminal.
 
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs::Permissions;
 use std::io;
+use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use objc2::{MainThreadMarker, rc::autoreleasepool};
 use objc2_app_kit::NSAlert;
 use objc2_foundation::{NSString, ns_string};
-use rustix::fs::{Mode, OFlags, fstat, mkdirat, open, openat};
+use rustix::fs::{FileType, FlockOperation, Mode, OFlags, flock, fstat, mkdirat, open, openat};
 use rustix::process::{Pid, Signal, geteuid, kill_process_group};
 use tokio::process::Child;
 use tokio::time::{sleep, timeout};
 
 use crate::{Options, Result, capsule, run_session, session, with_runtime};
 
-const FINDER: &str = "--finder";
 const BINARIES: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+const USER_BINARIES: [&str; 5] = [
+    ".local/bin",
+    ".cargo/bin",
+    ".volta/bin",
+    ".local/share/mise/shims",
+    ".asdf/shims",
+];
+static CHILD_PATH: OnceLock<OsString> = OnceLock::new();
+
+pub(crate) fn child_path() -> Option<&'static OsStr> {
+    CHILD_PATH.get().map(OsString::as_os_str)
+}
+
+pub(crate) fn resolve_binary(name: &str, path: &OsStr) -> PathBuf {
+    env::split_paths(path)
+        .map(|dir| dir.join(name))
+        .find(|candidate| {
+            candidate
+                .metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        })
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+
+fn silence_stdio() -> Result<()> {
+    // Redirect standard streams in-place instead of calling exec(). Replacing
+    // the process image increments XNU's pidversion, which causes RunningBoard
+    // and MenuBarAgent on macOS to reject the app's NSStatusItem XPC scenes.
+    let null = open("/dev/null", OFlags::RDWR | OFlags::CLOEXEC, Mode::empty())?;
+    rustix::stdio::dup2_stdin(&null)?;
+    rustix::stdio::dup2_stdout(&null)?;
+    rustix::stdio::dup2_stderr(&null)?;
+    Ok(())
+}
+
+fn finder_path(home: Option<&Path>) -> OsString {
+    let mut entries: Vec<PathBuf> = Vec::new();
+    if let Some(home) = home.filter(|path| path.is_absolute()) {
+        for relative in USER_BINARIES {
+            let candidate = home.join(relative);
+            let bytes = candidate.as_os_str().as_bytes();
+            if !bytes.contains(&b':') && !bytes.contains(&0) && candidate.is_dir() {
+                entries.push(candidate);
+            }
+        }
+    }
+    entries.extend(env::split_paths(BINARIES));
+    env::join_paths(entries).unwrap_or_else(|_| OsString::from(BINARIES))
+}
+
+#[must_use = "dropping InstanceLock releases the single-instance file lock"]
+struct InstanceLock {
+    _fd: OwnedFd,
+}
+
+fn acquire_instance_lock(assistant_cwd: &Path) -> Result<InstanceLock> {
+    let orbe_dir = assistant_cwd
+        .parent()
+        .ok_or("missing Orbe application support directory")?;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir = open(orbe_dir, flags, Mode::empty())?;
+    let fd = openat(
+        &dir,
+        "app.lock",
+        OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?;
+    let meta = fstat(&fd)?;
+    if meta.st_uid != geteuid().as_raw()
+        || FileType::from_raw_mode(meta.st_mode) != FileType::RegularFile
+        || meta.st_mode & 0o077 != 0
+    {
+        return Err("invalid Orbe instance lock file".into());
+    }
+    match flock(&fd, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(InstanceLock { _fd: fd }),
+        Err(rustix::io::Errno::WOULDBLOCK) => {
+            Err("Orbe is already running. Check the menu bar or capsule.".into())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
 
 pub(super) fn run() -> Result<()> {
     let mtm = MainThreadMarker::new().ok_or("launch Orbe on the macOS main thread")?;
@@ -39,23 +123,16 @@ pub(super) fn run() -> Result<()> {
 }
 
 fn launch(mtm: MainThreadMarker) -> Result<()> {
-    // Replace this process once, before AppKit or Tokio starts. Finder has no
-    // shell profile. Keep prompts, transcripts and answers out of Console.
-    if env::args_os().nth(1).as_deref() != Some(FINDER.as_ref()) {
-        return Err(Command::new(env::current_exe()?)
-            .arg(FINDER)
-            .env("PATH", BINARIES)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .exec()
-            .into());
-    }
+    // Finder has no shell profile. Keep prompts, transcripts and answers out of
+    // Console without exec(), so RunningBoard keeps the bundle's pidversion.
+    silence_stdio()?;
     autoreleasepool(|_| capsule::application(mtm))?;
     let home = session::home()?;
+    let path = CHILD_PATH.get_or_init(|| finder_path(Some(&home)));
     let cwd = workspace(&home).map_err(|error| {
         format!("Cannot open Orbe’s private assistant folder. Check permissions and symbolic links. {error}")
     })?;
+    let _instance = acquire_instance_lock(&cwd)?;
     let directory = session::data_directory(&home, &cwd)?;
     let private = tempfile::Builder::new()
         .prefix("orbe-")
@@ -68,7 +145,8 @@ fn launch(mtm: MainThreadMarker) -> Result<()> {
     };
     let result = with_runtime(|runtime| {
         runtime.block_on(async {
-            let mut server = tokio::process::Command::new("codex")
+            let mut server = tokio::process::Command::new(resolve_binary("codex", path))
+                .env("PATH", path)
                 .current_dir(&cwd)
                 .args([
                     "app-server",
@@ -293,6 +371,70 @@ mod tests {
             }
         })
         .await?;
+        Ok(())
+    }
+
+    #[test]
+    fn finder_path_prepends_existing_user_tool_dirs_before_system_binaries() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().canonicalize()?;
+        let local_bin = home.join(".local/bin");
+        let cargo_bin = home.join(".cargo/bin");
+        std::fs::create_dir_all(&local_bin)?;
+        std::fs::create_dir_all(&cargo_bin)?;
+
+        let paths: Vec<_> = env::split_paths(&finder_path(Some(&home))).collect();
+        assert_eq!(paths[0], local_bin);
+        assert_eq!(paths[1], cargo_bin);
+        assert_eq!(paths[2], PathBuf::from("/opt/homebrew/bin"));
+        assert!(!paths.contains(&home.join(".volta/bin")));
+
+        assert_eq!(finder_path(None), OsString::from(BINARIES));
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_binary_skips_directories_and_non_executables() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        std::fs::create_dir_all(first.join("codex"))?;
+        std::fs::create_dir_all(&second)?;
+        let non_exec = first.join("orca");
+        std::fs::write(&non_exec, b"#!/bin/sh\n")?;
+        std::fs::set_permissions(&non_exec, Permissions::from_mode(0o600))?;
+        let exec_codex = second.join("codex");
+        std::fs::write(&exec_codex, b"#!/bin/sh\n")?;
+        std::fs::set_permissions(&exec_codex, Permissions::from_mode(0o700))?;
+
+        let path = env::join_paths([&first, &second])?;
+        assert_eq!(resolve_binary("codex", &path), exec_codex);
+        assert_eq!(resolve_binary("orca", &path), PathBuf::from("orca"));
+        Ok(())
+    }
+
+    #[test]
+    fn instance_lock_prevents_concurrent_finder_launches() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().canonicalize()?;
+        let cwd = workspace(&home)?;
+        let first = acquire_instance_lock(&cwd)?;
+        let second = acquire_instance_lock(&cwd);
+        assert!(
+            second
+                .err()
+                .is_some_and(|error| error.to_string().contains("already running"))
+        );
+        drop(first);
+        let third = acquire_instance_lock(&cwd)?;
+        drop(third);
+
+        let lock = cwd.parent().unwrap().join("app.lock");
+        std::fs::remove_file(&lock)?;
+        let decoy = home.join("decoy");
+        std::fs::write(&decoy, b"")?;
+        symlink(&decoy, &lock)?;
+        assert!(acquire_instance_lock(&cwd).is_err());
         Ok(())
     }
 }

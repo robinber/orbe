@@ -12,21 +12,63 @@ use crate::Result;
 use crate::capsule::{State, Voice};
 use desktop::Desktop;
 pub(super) use desktop::PowerWatch;
-use sound::Devices;
+use sound::{Devices, Route, Setup};
 
 const MAX_GAP: Duration = Duration::from_millis(750);
+const RECONNECT_INTERVAL: Duration = Duration::from_secs(2);
 
 pub(super) struct Mac<'a> {
     // Drop the streams before removing the microphone indicator.
     devices: Option<Devices>,
     desktop: Desktop,
     capsule: &'a State,
+    activity: Option<rightkit_power::Activity>,
+    busy: bool,
     thinking: bool,
-    opening: JoinSet<std::result::Result<Devices, &'static str>>,
-    started: Instant,
+    opening: JoinSet<Setup<Devices>>,
     last_poll: Instant,
     last_wall: SystemTime,
     release_due: bool,
+}
+
+// Reconnect waits for the built-in mic and original output. A driver failure has
+// a deadline and an explicit retry. Dropping the voice session stops the wait.
+async fn wait_for_devices<T, F>(mut open: impl FnMut() -> F) -> Setup<T>
+where
+    F: Future<Output = Setup<Option<T>>>,
+{
+    loop {
+        let result = tokio::time::timeout(Duration::from_secs(4), open())
+            .await
+            .map_err(|_| "audio devices did not become ready")?;
+        if let Some(devices) = result? {
+            return Ok(devices);
+        }
+        tokio::time::sleep(RECONNECT_INTERVAL).await;
+    }
+}
+
+async fn prepare(previous: Option<Route>) -> Setup<Devices> {
+    static OPEN: Semaphore = Semaphore::const_new(1);
+    if previous.is_some() {
+        // The disconnect callback can precede the system default change.
+        tokio::time::sleep(RECONNECT_INTERVAL).await;
+    }
+    wait_for_devices(|| {
+        let expected = previous.clone();
+        async move {
+            let permit = OPEN.try_acquire().map_err(|_| "audio setup still busy")?;
+            // The worker never calls play. A driver that outlives cancellation
+            // keeps the permit and cannot open a live microphone.
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                Devices::open(expected.as_ref())
+            })
+            .await
+            .map_err(|_| "audio setup failed")?
+        }
+    })
+    .await
 }
 
 fn gap_exceeded(monotonic: Duration, wall: std::result::Result<Duration, SystemTimeError>) -> bool {
@@ -35,24 +77,27 @@ fn gap_exceeded(monotonic: Duration, wall: std::result::Result<Duration, SystemT
     monotonic > MAX_GAP || wall.is_ok_and(|elapsed| elapsed > MAX_GAP)
 }
 
+fn sleep_detected(
+    monotonic: Duration,
+    wall: std::result::Result<Duration, SystemTimeError>,
+) -> bool {
+    // macOS Instant (CLOCK_UPTIME_RAW) pauses during sleep while SystemTime advances.
+    // App Nap throttles timers with both clocks advancing together.
+    wall.is_ok_and(|elapsed| elapsed.saturating_sub(monotonic) > MAX_GAP)
+}
+
 impl<'a> Mac<'a> {
     pub(super) fn open(capsule: &'a State, shortcut: &str) -> Result<Self> {
-        static OPEN: Semaphore = Semaphore::const_new(1);
-        let permit = OPEN.try_acquire().map_err(|_| "audio setup still busy")?;
         let desktop = objc2::rc::autoreleasepool(|_| Desktop::open(shortcut))?;
         let mut opening = JoinSet::new();
-        // An opening task never calls play. Cancelling during discovery cannot
-        // open a live microphone, even if a driver returns after voice closes.
-        opening.spawn_blocking(move || {
-            let _permit = permit;
-            Devices::open()
-        });
+        opening.spawn(prepare(None));
         Ok(Self {
             desktop,
             capsule,
+            activity: None,
+            busy: false,
             thinking: false,
             opening,
-            started: Instant::now(),
             devices: None,
             last_poll: Instant::now(),
             last_wall: SystemTime::now(),
@@ -64,9 +109,41 @@ impl<'a> Mac<'a> {
         self.last_poll = Instant::now();
         self.last_wall = SystemTime::now();
     }
+
+    fn sync_activity(&mut self) {
+        let active = self.busy
+            || self.thinking
+            || self.devices.as_ref().is_some_and(|devices| !devices.idle());
+        if active {
+            self.activity
+                .get_or_insert_with(|| rightkit_power::Activity::begin("Orbe voice"));
+        } else {
+            self.activity = None;
+        }
+    }
 }
 
 impl Audio for Mac<'_> {
+    fn idle(&self) -> bool {
+        let Some(devices) = &self.devices else {
+            return true;
+        };
+        !self.busy
+            && !self.thinking
+            && !self.release_due
+            && !self.desktop.is_held()
+            && devices.idle()
+    }
+
+    fn set_busy(&mut self, busy: bool) {
+        self.busy = busy;
+        self.sync_activity();
+    }
+
+    async fn wait_wake(&self) {
+        self.desktop.wait_event().await;
+    }
+
     fn poll(&mut self) -> Result<Option<Input>> {
         let monotonic = self.last_poll.elapsed();
         let wall = self.last_wall.elapsed();
@@ -77,23 +154,46 @@ impl Audio for Mac<'_> {
                 self.devices = Some(result??);
                 self.capsule.set_voice(Voice::Ready);
                 self.reset_clock();
-            } else if self.started.elapsed() > Duration::from_secs(4) {
-                return Err("audio devices did not become ready".into());
             }
             // A press that began before the devices were ready is never replayed.
             return Ok(None);
         };
+        if let Some(route) = devices.lost_route() {
+            // Drop both rings and cancel the current exchange, including a
+            // partially captured press. Reopening only prepares paused streams.
+            self.devices = None;
+            self.capsule.reconnecting();
+            self.opening.spawn(prepare(Some(route)));
+            return Ok(Some(Input::Cancel));
+        }
         if devices.check()? {
             self.last_poll = Instant::now();
             self.last_wall = SystemTime::now();
         }
-        if gap_exceeded(monotonic, wall) {
+        let idle = !self.busy
+            && !self.thinking
+            && !self.release_due
+            && !self.desktop.is_held()
+            && devices.idle();
+        if idle {
+            if sleep_detected(monotonic, wall) {
+                return Err("voice paused after a gap in keyboard events".into());
+            }
+            if monotonic > MAX_GAP {
+                // App Nap or WindowServer stalls while idle must not kill voice,
+                // but discard any buffered press that arrived during the stall.
+                self.desktop.discard_stale();
+                self.sync_activity();
+                return Ok(None);
+            }
+        } else if gap_exceeded(monotonic, wall) {
             return Err("voice paused after a gap in keyboard events".into());
         }
         if std::mem::take(&mut self.release_due) {
+            self.sync_activity();
             return Ok(Some(Input::Release));
         }
-        match self.desktop.take_edge()? {
+        let outcome = match self.desktop.take_edge()? {
             Some(Input::Press) => {
                 devices.start()?;
                 // Switching Bluetooth headsets to HFP can exceed MAX_GAP synchronously.
@@ -140,12 +240,15 @@ impl Audio for Mac<'_> {
                 });
                 Ok(None)
             }
-        }
+        };
+        self.sync_activity();
+        outcome
     }
 
     fn play(&mut self, pcm: &[i16]) -> Result<()> {
         let result = self.devices.as_mut().ok_or("audio unavailable")?.play(pcm);
         self.reset_clock();
+        self.sync_activity();
         result
     }
 
@@ -172,24 +275,73 @@ impl Audio for Mac<'_> {
         if let Some(devices) = &mut self.devices {
             devices.flush();
         }
+        self.sync_activity();
     }
 
     fn finished(&mut self) {
         self.thinking = false;
         self.release_due = false;
-        if let Some(devices) = &mut self.devices
-            && devices.recording()
-        {
-            let _ = devices.stop();
-            let _ = devices.samples(true);
-            self.reset_clock();
+        let voice = if let Some(devices) = &mut self.devices {
+            if devices.recording() {
+                let _ = devices.stop();
+                let _ = devices.samples(true);
+                self.last_poll = Instant::now();
+                self.last_wall = SystemTime::now();
+            }
+            Some(if devices.speaking() {
+                Voice::Speaking
+            } else {
+                Voice::Ready
+            })
+        } else {
+            None
+        };
+        if let Some(voice) = voice {
+            self.capsule.set_voice(voice);
         }
+        self.sync_activity();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_waits_for_the_pair_without_spinning_or_retrying_driver_errors() {
+        let mut calls = 0;
+        let started = tokio::time::Instant::now();
+        let resumed = wait_for_devices(|| {
+            calls += 1;
+            std::future::ready(Ok((calls == 18).then_some("headset")))
+        })
+        .await;
+        assert_eq!(resumed, Ok("headset"));
+        assert_eq!(started.elapsed(), Duration::from_secs(34));
+        assert_eq!(calls, 18);
+
+        let denied =
+            wait_for_devices::<(), _>(|| std::future::ready(Err("permission denied"))).await;
+        assert_eq!(denied, Err("permission denied"));
+        let stalled = wait_for_devices::<(), _>(std::future::pending).await;
+        assert_eq!(stalled, Err("audio devices did not become ready"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopping_voice_cancels_the_reconnect_wait() {
+        let mut calls = 0;
+        let waiting = wait_for_devices::<(), _>(|| {
+            calls += 1;
+            std::future::ready(Ok(None))
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), waiting)
+                .await
+                .is_err()
+        );
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert_eq!(calls, 2);
+    }
 
     #[test]
     fn watchdog_catches_stalls_and_sleep_but_ignores_backward_ntp_steps() {
@@ -201,7 +353,7 @@ mod tests {
             Duration::from_millis(10),
             Ok(Duration::from_millis(10))
         ));
-        assert!(!gap_exceeded(Duration::from_millis(10), backward));
+        assert!(!gap_exceeded(Duration::from_millis(10), backward.clone()));
         assert!(gap_exceeded(
             Duration::from_millis(800),
             Ok(Duration::from_millis(10))
@@ -210,5 +362,21 @@ mod tests {
             Duration::from_millis(10),
             Ok(Duration::from_secs(2))
         ));
+
+        // While idle, App Nap advances monotonic and wall clocks equally,
+        // whereas macOS sleep advances wall clock ahead of monotonic.
+        assert!(!sleep_detected(
+            Duration::from_secs(5),
+            Ok(Duration::from_secs(5))
+        ));
+        assert!(!sleep_detected(
+            Duration::from_secs(5),
+            Ok(Duration::from_millis(5_200))
+        ));
+        assert!(sleep_detected(
+            Duration::from_millis(50),
+            Ok(Duration::from_secs(2))
+        ));
+        assert!(!sleep_detected(Duration::from_millis(50), backward));
     }
 }

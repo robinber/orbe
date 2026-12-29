@@ -62,6 +62,11 @@ fn hardware_format_limits_bound_buffers() {
     assert!(check(44_100, 2).is_ok());
     assert!(check(192_000, 1).is_ok());
     assert!(check(192_001, 1).is_err());
+    for sample_rate in [8_000, 16_000, 44_100, 48_000, 96_000, 192_000] {
+        let chunk = capture_chunk(sample_rate);
+        assert_eq!(chunk * 25, sample_rate);
+        assert!(chunk < sample_rate / 2);
+    }
 }
 
 #[test]
@@ -86,5 +91,83 @@ fn conversion_preserves_duration_and_flushes_the_final_syllable() -> Result<()> 
         assert_ne!(next, [] as [f32; 0]);
         assert!(next.iter().all(|sample| sample.abs() < 0.0001));
     }
+    Ok(())
+}
+
+#[test]
+fn stream_error_classification_allows_bluetooth_rate_switches_and_xruns_but_faults_disconnects() {
+    let faults = Faults::default();
+    let rate_changed = AtomicBool::new(false);
+
+    record_stream_error(cpal::ErrorKind::StreamInvalidated, &faults, &rate_changed);
+    assert!(!faults.failed.load(Ordering::Relaxed));
+    assert!(!faults.disconnected.load(Ordering::Relaxed));
+    assert!(rate_changed.swap(false, Ordering::AcqRel));
+
+    record_stream_error(cpal::ErrorKind::Xrun, &faults, &rate_changed);
+    assert!(!faults.failed.load(Ordering::Relaxed));
+    assert!(!faults.disconnected.load(Ordering::Relaxed));
+    assert!(!rate_changed.load(Ordering::Acquire));
+
+    record_stream_error(cpal::ErrorKind::DeviceNotAvailable, &faults, &rate_changed);
+    assert!(faults.disconnected.load(Ordering::Relaxed));
+    assert!(!faults.failed.load(Ordering::Relaxed));
+    assert!(!rate_changed.load(Ordering::Acquire));
+
+    for kind in [
+        cpal::ErrorKind::PermissionDenied,
+        cpal::ErrorKind::BackendError,
+        cpal::ErrorKind::DeviceChanged,
+    ] {
+        let faults = Faults::default();
+        record_stream_error(kind, &faults, &rate_changed);
+        assert!(faults.failed.load(Ordering::Relaxed), "{kind:?} must fault");
+        assert!(!faults.disconnected.load(Ordering::Relaxed));
+        assert!(!rate_changed.load(Ordering::Acquire));
+    }
+}
+
+fn device(uid: &str) -> DeviceId {
+    DeviceId::new(cpal::HostId::CoreAudio, uid)
+}
+
+#[test]
+fn only_the_builtin_microphone_is_eligible_even_with_a_headset() -> Result<()> {
+    let builtin = "BuiltInMicrophoneDevice";
+    for ids in [["headset-mic", builtin], [builtin, "headset-mic"]] {
+        assert_eq!(
+            built_in_microphone(ids.into_iter().map(device))?,
+            device(builtin)
+        );
+    }
+    let other = [
+        "headset-mic",
+        "usb-mic",
+        "BuiltInSpeakerDevice",
+        "BuiltInMicrophoneDevice-copy",
+    ];
+    assert!(built_in_microphone(other.into_iter().map(device)).is_err());
+    assert!(built_in_microphone(std::iter::empty()).is_err());
+    Ok(())
+}
+
+#[test]
+fn reconnect_pins_output_and_retry_still_requires_the_builtin_mic() -> Result<()> {
+    let route = |inputs: &[&str], output: &str| -> Setup<Route> {
+        Ok(Route {
+            mic: built_in_microphone(inputs.iter().copied().map(device))?,
+            speaker: device(output),
+        })
+    };
+    let inputs = &["headset-mic", "BuiltInMicrophoneDevice"];
+    let original = route(inputs, "headset-output")?;
+    let previous = Some(&original);
+    let missing = route(&["headset-mic"], "headset-output");
+    assert!(Route::select(previous, missing.clone())?.is_none());
+    assert!(Route::select(None, missing).is_err());
+    let changed = route(inputs, "speakers")?;
+    assert!(Route::select(previous, Ok(changed.clone()))?.is_none());
+    assert!(Route::select(None, Ok(changed.clone()))? == Some(changed));
+    assert!(Route::select(previous, Ok(original.clone()))?.as_ref() == previous);
     Ok(())
 }

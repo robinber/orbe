@@ -6,12 +6,12 @@ use std::{rc::Rc, sync::Once};
 
 use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSBezelStyle, NSBox,
-    NSBoxType, NSButton, NSButtonType, NSColor, NSControlStateValueOff, NSControlStateValueOn,
-    NSEvent, NSEventMask, NSEventType, NSFont, NSPanel, NSStatusBar, NSStatusBarButton,
-    NSStatusItem, NSStatusWindowLevel, NSTextField, NSTextView, NSTitlePosition,
-    NSVariableStatusItemLength, NSView, NSWindowAnimationBehavior, NSWindowCollectionBehavior,
-    NSWindowStyleMask,
+    NSAppearance, NSAppearanceCustomization, NSApplication, NSApplicationActivationPolicy,
+    NSBackingStoreType, NSBezelStyle, NSBox, NSBoxType, NSButton, NSButtonType, NSColor,
+    NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventMask, NSEventType, NSFont,
+    NSPanel, NSStatusBar, NSStatusBarButton, NSStatusItem, NSStatusWindowLevel, NSTextField,
+    NSTextView, NSTitlePosition, NSVariableStatusItemLength, NSView, NSWindowAnimationBehavior,
+    NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{NSDate, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, ns_string};
 use placement::Placement;
@@ -106,6 +106,7 @@ pub(super) struct Panel {
     welcome: Option<String>,
     content: Option<Content>,
     sources: Option<(Rc<Display>, tempfile::TempDir)>,
+    last_input: std::time::Instant,
 }
 
 struct Content {
@@ -184,13 +185,16 @@ impl Panel {
     pub(super) fn open(project: Option<&str>) -> Result<Self> {
         let mtm = MainThreadMarker::new().ok_or("the capsule needs the macOS main thread")?;
         let app = application(mtm)?;
-        let placement = Placement::restore(mtm).ok_or("no display available")?;
+        let placement = Placement::restore(mtm);
         let window = NSPanel::initWithContentRect_styleMask_backing_defer(
             NSPanel::alloc(mtm),
             rect(0.0, 0.0, 228.0, 56.0),
             NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
             NSBackingStoreType::Buffered,
             false,
+        );
+        window.setAppearance(
+            NSAppearance::appearanceNamed(ns_string!("NSAppearanceNameDarkAqua")).as_deref(),
         );
         window.setOpaque(false);
         window.setBackgroundColor(Some(&NSColor::clearColor()));
@@ -232,12 +236,28 @@ impl Panel {
             welcome,
             content: None,
             sources: None,
+            last_input: std::time::Instant::now(),
         })
     }
 
     pub(super) fn reset_for_retry(&mut self) {
         // A retry can fail with the very same message before the next tick.
         self.content = None;
+    }
+
+    pub(super) fn tick_interval(&self, state: &State, has_pending: bool) -> std::time::Duration {
+        if has_pending
+            || self.placement.dragging()
+            || matches!(state.voice.get(), Voice::Listening | Voice::Speaking)
+            || self.last_input.elapsed() < std::time::Duration::from_millis(250)
+        {
+            std::time::Duration::from_millis(16)
+        } else if !self.placement.attached || state.voice.get() == Voice::Off {
+            std::time::Duration::from_millis(100)
+        } else {
+            // Keep Carbon global-hotkey delivery snappy while trimming idle wakeups.
+            std::time::Duration::from_millis(25)
+        }
     }
 
     pub(super) fn pump(&mut self, state: &State, allow_action: bool) -> Result<Option<String>> {
@@ -248,7 +268,17 @@ impl Panel {
             self.content = None;
         }
         let web = state.displayed_web();
-        self.placement.check_screen(&self.window);
+        if self.placement.check_screen(&self.window) {
+            if self.content.as_ref().is_some_and(|c| c.review.is_some()) {
+                // Keep an active approval card intact across display reattach so
+                // already-clicked buttons stay disabled and scroll position holds.
+                self.window
+                    .setFrameOrigin(self.placement.frame(self.window.frame().size).origin);
+                self.window.orderFrontRegardless();
+            } else {
+                self.content = None;
+            }
+        }
         if !self
             .sources
             .as_ref()
@@ -293,6 +323,7 @@ impl Panel {
                 }
                 break;
             };
+            self.last_input = std::time::Instant::now();
             if event.windowNumber() != self.window.windowNumber()
                 || !content.mouse(&event, &self.window, &mut self.placement)
             {
@@ -410,7 +441,11 @@ impl Content {
         content.populate(&view, welcome)?;
         window.setFrame_display(placement.resize(window.frame(), frame.size), false);
         window.setContentView(Some(&view));
-        window.orderFrontRegardless();
+        if placement.attached {
+            window.orderFrontRegardless();
+        } else {
+            window.orderOut(None);
+        }
         content.shown = NSProcessInfo::processInfo().systemUptime();
         Ok(content)
     }

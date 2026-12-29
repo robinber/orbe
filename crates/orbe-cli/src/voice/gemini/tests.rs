@@ -557,30 +557,43 @@ async fn empty_or_null_optional_tool_arguments_are_ignored() -> Result<()> {
 }
 
 #[tokio::test]
-async fn credentials_cache_coalesces_concurrent_lookups_and_does_not_cache_failures() -> Result<()>
-{
+async fn keychain_failure_is_retryable_and_concurrent_consumers_share_one_key() -> Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let credentials = Credentials::default();
     let attempts = AtomicUsize::new(0);
-    let failed = credentials
-        .get_with(|| async {
-            attempts.fetch_add(1, Ordering::Relaxed);
-            Err(Fatal("Keychain is still busy").into())
-        })
-        .await;
+    let failed = Credentials::load_with(async {
+        attempts.fetch_add(1, Ordering::Relaxed);
+        Err(Fatal("Keychain is still busy").into())
+    })
+    .await;
     assert!(failed.is_err_and(|error| error.is::<Fatal>()));
     assert_eq!(attempts.load(Ordering::Relaxed), 1);
 
-    let load = || async {
+    let credentials = Credentials::load_with(async {
         attempts.fetch_add(1, Ordering::Relaxed);
-        tokio::task::yield_now().await;
         api_key(b"coalesced-key")
-    };
-    let (first, second) = tokio::join!(credentials.get_with(load), credentials.get_with(load));
-    assert_eq!(first?, "coalesced-key");
-    assert_eq!(second?, "coalesced-key");
+    })
+    .await?;
+    let (first, second) = tokio::join!(async { credentials.header() }, async {
+        credentials.header()
+    });
+    assert_eq!(first, "coalesced-key");
+    assert_eq!(second, "coalesced-key");
+    assert!(first.is_sensitive() && second.is_sensitive());
     assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn keychain_authorization_precedes_the_network_deadline() -> Result<()> {
+    let credentials = Credentials::load_with(async {
+        tokio::time::sleep(Duration::from_secs(335)).await;
+        api_key(b"approved")
+    })
+    .await?;
+    assert_eq!(credentials.header(), "approved");
+    let missing = Credentials::load_with(std::future::pending()).await;
+    assert!(missing.is_err_and(|error| error.is::<Fatal>()));
     Ok(())
 }
 

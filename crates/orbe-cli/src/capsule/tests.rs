@@ -5,6 +5,7 @@ use orbe_core::storage::Storage;
 use orbe_core::{Conversation, ThreadId, TurnId};
 use orbe_storage::SqliteStore;
 use serde_json::json;
+use std::time::Duration;
 use tokio::net::UnixListener;
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
@@ -691,12 +692,14 @@ fn web_sources_follow_the_announced_turn_and_failed_speech_preserves_a_newer_rep
     assert_eq!(state.displayed_web().unwrap().label(), "example.org");
     state.defer(deferred);
     state.show_web(Some(Display::Pending));
+    assert!(!state.has_announcement());
     assert!(state.take_announcement().is_none());
     assert!(matches!(
         state.displayed_web().as_deref(),
         Some(Display::Pending)
     ));
     state.show_web(Some(Display::Failed("Search unavailable")));
+    assert!(state.has_announcement());
     assert_eq!(state.take_announcement().unwrap().turn(), &turn);
     assert_eq!(state.displayed_web().unwrap().label(), "example.org");
     state.read_failed();
@@ -994,5 +997,55 @@ async fn finder_abandon_restores_late_completed_or_failed_receipt() -> Result<()
         assert_eq!(saved.pending, None);
         assert_eq!(saved.last_displayed, Some(TurnId::new("late")?));
     }
+    Ok(())
+}
+
+#[test]
+fn retry_clears_the_previous_voice_failure() {
+    let state = State::default();
+    state.set_voice(Voice::Ready);
+    state.set_voice(Voice::Listening);
+    state.set_voice(Voice::Thinking);
+    state.voice_failed();
+    state.set_voice(Voice::Ready);
+    assert_eq!(state.label_for_test(), "Voice failed");
+    state.failed("audio device disconnected or buffer overrun".into());
+    assert_eq!(state.label_for_test(), "Voice off");
+    state.set_voice(Voice::Starting);
+    state.set_voice(Voice::Ready);
+    assert!(state.ready_for_notice());
+    assert_eq!(state.label_for_test(), "Ready");
+}
+
+#[test]
+fn retry_preserves_an_unread_reply() {
+    let state = State::default();
+    state.failed("speaker unavailable".into());
+    state.reply_ready(None);
+    state.set_voice(Voice::Starting);
+    state.set_voice(Voice::Ready);
+    assert_eq!(state.label_for_test(), "Reply ready");
+}
+
+#[test]
+fn reconnect_holds_private_replies_until_the_original_devices_return() -> Result<()> {
+    let state = State::default();
+    state.set_voice(Voice::Ready);
+    state.voice_failed();
+    state.reconnecting();
+    assert_eq!(state.label_for_test(), "Reconnecting audio");
+    assert!(state.error.borrow().is_some());
+    let turn = TurnId::new("waiting")?;
+    state.reply_ready(Some((turn.clone(), "Done".into())));
+    assert!(!state.can_announce());
+    assert!(state.take_announcement().is_none());
+    state.set_voice(Voice::Ready);
+    assert!(state.error.borrow().is_none());
+    assert_eq!(state.label_for_test(), "Reply ready");
+    assert_eq!(
+        state.take_announcement(),
+        Some(Announcement::Reply(turn, "Done".into()))
+    );
+    assert!(state.take_announcement().is_none());
     Ok(())
 }

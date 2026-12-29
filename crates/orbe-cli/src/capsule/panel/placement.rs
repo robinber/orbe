@@ -12,6 +12,7 @@ const KEY_X: &str = "OrbeCapsuleX";
 const KEY_Y: &str = "OrbeCapsuleY";
 
 pub(super) struct Placement {
+    pub(super) attached: bool,
     pub(super) visible: NSRect,
     pub(super) pending: Option<NSPoint>,
     anchor: NSPoint,
@@ -55,29 +56,72 @@ fn locate(mtm: MainThreadMarker, saved: Option<NSPoint>) -> Option<(NSPoint, NSR
 }
 
 impl Placement {
-    pub(super) fn restore(mtm: MainThreadMarker) -> Option<Self> {
-        let (anchor, visible) = locate(mtm, saved_anchor())?;
-        Some(Self {
-            anchor,
-            visible,
-            pending: None,
-            checked: Instant::now(),
-            drag: None,
-        })
+    pub(super) fn restore(mtm: MainThreadMarker) -> Self {
+        Self::from_located(locate(mtm, saved_anchor()))
     }
 
-    pub(super) fn check_screen(&mut self, window: &NSPanel) {
+    fn from_located(located: Option<(NSPoint, NSRect)>) -> Self {
+        match located {
+            Some((anchor, visible)) => Self {
+                attached: true,
+                anchor,
+                visible,
+                pending: None,
+                checked: Instant::now(),
+                drag: None,
+            },
+            None => Self {
+                attached: false,
+                anchor: NSPoint::new(720.0, 16.0),
+                visible: super::rect(0.0, 0.0, 1440.0, 900.0),
+                pending: None,
+                checked: Instant::now(),
+                drag: None,
+            },
+        }
+    }
+
+    pub(super) fn dragging(&self) -> bool {
+        self.drag.is_some() || self.pending.is_some()
+    }
+
+    pub(super) fn check_screen(&mut self, window: &NSPanel) -> bool {
         if self.pending.is_some() || self.checked.elapsed() < Duration::from_secs(1) {
-            return;
+            return false;
         }
         self.checked = Instant::now();
-        if let Some((anchor, visible)) = locate(window.mtm(), Some(self.anchor))
-            && self.visible != visible
-        {
-            self.visible = visible;
-            self.anchor = anchor;
-            window.setFrameOrigin(self.frame(window.frame().size).origin);
+        let target = if self.attached {
+            Some(self.anchor)
+        } else {
+            saved_anchor()
+        };
+        match locate(window.mtm(), target) {
+            Some((anchor, visible)) => {
+                if !self.attached {
+                    self.attached = true;
+                    self.visible = visible;
+                    self.anchor = anchor;
+                    return true;
+                }
+                if !self.dragging() && self.visible != visible {
+                    self.visible = visible;
+                    self.anchor = anchor;
+                    window.setFrameOrigin(self.frame(window.frame().size).origin);
+                }
+            }
+            None if self.attached => {
+                self.detach();
+                window.orderOut(None);
+            }
+            None => {}
         }
+        false
+    }
+
+    fn detach(&mut self) {
+        self.attached = false;
+        self.drag = None;
+        self.pending = None;
     }
 
     pub(super) fn resize(&mut self, current: NSRect, size: NSSize) -> NSRect {
@@ -91,7 +135,7 @@ impl Placement {
         frame
     }
 
-    fn frame(&self, size: NSSize) -> NSRect {
+    pub(super) fn frame(&self, size: NSSize) -> NSRect {
         let min = self.visible.min();
         let max = self.visible.max();
         // During a drag keep the title and bars under the pointer, even on resize.
@@ -167,12 +211,28 @@ mod tests {
 
     fn placement() -> Placement {
         Placement {
+            attached: true,
             anchor: NSPoint::new(1028.0, 16.0),
             visible: rect(0.0, 0.0, 2056.0, 1290.0),
             pending: None,
             checked: Instant::now(),
             drag: None,
         }
+    }
+
+    #[test]
+    fn missing_display_starts_detached_and_tracks_drag_state() {
+        let detached = Placement::from_located(None);
+        assert!(!detached.attached);
+        assert!(!detached.dragging());
+        let mut active = placement();
+        assert!(active.attached);
+        assert!(!active.dragging());
+        active.grab(NSPoint::new(35.0, 28.0), NSSize::new(228.0, 56.0));
+        assert!(active.dragging());
+        active.detach();
+        assert!(!active.attached);
+        assert!(!active.dragging());
     }
 
     #[test]

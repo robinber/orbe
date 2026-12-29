@@ -8,24 +8,28 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::rc::Rc;
-use std::time::Duration;
 
 use objc2::rc::autoreleasepool;
 use orbe_codex::{Approval, Client};
 use orbe_core::storage::RequestId;
 use orbe_core::{Runtime, TurnId};
+use tokio::sync::Notify;
 use tokio::sync::mpsc::Sender;
-use tokio::time::{self, MissedTickBehavior};
+use tokio::time;
 
 use crate::{
     Local, Result,
     voice::search::{Citation, Display},
 };
 
+const VOICE_FAILURE: &str = "Voice failed";
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Voice {
     #[default]
     Starting,
+    Keychain,
+    Reconnecting,
     Ready,
     Listening,
     Thinking,
@@ -63,9 +67,14 @@ pub(crate) struct State {
     web: RefCell<Option<Rc<Display>>>,
     web_dismissed: Cell<bool>,
     codex_sources: RefCell<HashMap<TurnId, Rc<Display>>>,
+    pub(crate) reading_ready: Notify,
 }
 
 impl State {
+    pub(crate) fn wake_reading(&self) {
+        self.reading_ready.notify_one();
+    }
+
     pub(crate) fn show_codex_source(&self, turn: &TurnId, source: Citation) {
         // A public answer may still be waiting to speak. Switch publishers only
         // when this exact Codex turn takes the audio channel.
@@ -75,10 +84,14 @@ impl State {
     }
 
     pub(crate) fn show_web(&self, display: Option<Display>) {
+        let pending = matches!(display, Some(Display::Pending));
         if display.is_some() {
             self.web_dismissed.set(false);
         }
         self.web.replace(display.map(Rc::new));
+        if !pending {
+            self.reading_ready.notify_one();
+        }
     }
 
     pub(crate) fn displayed_web(&self) -> Option<Rc<Display>> {
@@ -112,14 +125,19 @@ impl State {
     pub(crate) fn show_work(&self, work: &orbe_storage::Work) {
         self.has_results
             .set(!work.replies.is_empty() || work.assignments.iter().any(|a| a.report.is_some()));
+        let mut queued = false;
         for turn in &work.replies {
             if self.watching.borrow_mut().remove(turn) && self.voice.get() != Voice::Off {
                 self.announcements
                     .borrow_mut()
                     .push_back(Announcement::Report(turn.clone()));
+                queued = true;
             }
         }
         self.summary.replace(Self::summarize(work).into());
+        if queued {
+            self.reading_ready.notify_one();
+        }
     }
 
     fn summarize(work: &orbe_storage::Work) -> String {
@@ -260,12 +278,19 @@ impl State {
             self.announcements.borrow_mut().clear();
             self.codex_sources.borrow_mut().clear();
         }
-        if voice == Voice::Listening {
+        if voice == Voice::Listening
+            || (matches!(voice, Voice::Starting | Voice::Reconnecting)
+                && self.notice.get() == Some(VOICE_FAILURE))
+        {
             self.notice.set(None);
         }
-        if self.voice.replace(voice) != voice || voice == Voice::Off {
+        let changed = self.voice.replace(voice) != voice;
+        if changed || voice == Voice::Off {
             self.level.set(0.0);
             self.error.replace(None);
+            if voice == Voice::Ready {
+                self.reading_ready.notify_one();
+            }
         }
     }
 
@@ -274,15 +299,23 @@ impl State {
         self.error.replace(Some(message));
     }
 
+    pub(crate) fn reconnecting(&self) {
+        self.set_voice(Voice::Reconnecting);
+        self.error.replace(Some(
+            "Waiting for the Mac's built-in microphone and previous output. Retry voice uses the current output.".into(),
+        ));
+    }
+
     pub(crate) fn meter(&self, pcm: &[i16]) {
-        // Use the already converted mono block. Never touch the audio callback.
+        // Use the already converted 40 ms mono block. Never touch the audio callback.
         let peak = pcm
             .iter()
             .map(|sample| sample.unsigned_abs())
             .max()
             .unwrap_or(0);
         let level = (f64::from(peak) / 8192.0).min(1.0).sqrt();
-        self.level.set(level.max(self.level.get() * 0.83));
+        // Match the ~100 ms envelope of the former 10 ms * 0.83 per-tick decay (0.83^4 ≈ 0.47).
+        self.level.set(level.max(self.level.get() * 0.47));
     }
 
     pub(crate) fn turn_failed(&self) {
@@ -290,7 +323,7 @@ impl State {
     }
 
     pub(crate) fn voice_failed(&self) {
-        self.notice.set(Some("Voice failed"));
+        self.notice.set(Some(VOICE_FAILURE));
     }
 
     #[cfg(test)]
@@ -316,6 +349,7 @@ impl State {
             let mut queue = self.announcements.borrow_mut();
             if !queue.iter().any(|pending| pending.turn() == &turn) {
                 queue.push_back(Announcement::Reply(turn, text));
+                self.reading_ready.notify_one();
             }
         }
     }
@@ -350,17 +384,27 @@ impl State {
 
     pub(crate) fn defer(&self, announcement: Announcement) {
         self.announcements.borrow_mut().push_front(announcement);
+        self.reading_ready.notify_one();
+    }
+
+    pub(crate) fn has_announcement(&self) -> bool {
+        if !self.can_announce() || self.working.get() {
+            return false;
+        }
+        let queue = self.announcements.borrow();
+        let Some(front) = queue.front() else {
+            return false;
+        };
+        !(self.codex_sources.borrow().contains_key(front.turn())
+            && matches!(self.web.borrow().as_deref(), Some(Display::Pending)))
     }
 
     pub(crate) fn take_announcement(&self) -> Option<Announcement> {
-        if !self.can_announce() || self.working.get() {
+        if !self.has_announcement() {
             return None;
         }
         let mut queue = self.announcements.borrow_mut();
         if let Some(page) = self.codex_sources.borrow().get(queue.front()?.turn()) {
-            if matches!(self.web.borrow().as_deref(), Some(Display::Pending)) {
-                return None;
-            }
             self.web.replace(Some(page.clone()));
         }
         self.notice.set(None);
@@ -370,7 +414,7 @@ impl State {
     pub(crate) fn sync(&self, client: &Client, local: &Local, finder: bool) {
         let conversation = client.conversation();
         let working = conversation.active_turn().is_some();
-        self.working.set(working);
+        let prev_working = self.working.replace(working);
         self.incomplete.set(local.incomplete);
         if working {
             self.notice.set(None);
@@ -382,11 +426,18 @@ impl State {
             .filter(|_| finder && !working)
             .map(RequestId::as_str);
         let mut current = self.review.borrow_mut();
-        if current.as_ref().map(|r| r.id.as_str()) != next.map(|r| r.id.as_str()).or(unconfirmed) {
+        let review_changed =
+            current.as_ref().map(|r| r.id.as_str()) != next.map(|r| r.id.as_str()).or(unconfirmed);
+        if review_changed {
             *current = next
                 .and_then(|r| Review::new(r, conversation.workspace(), local))
                 .or_else(|| unconfirmed.map(Review::unconfirmed))
                 .map(Rc::new);
+        }
+        let review_cleared = review_changed && current.is_none();
+        drop(current);
+        if review_cleared || (prev_working && !working) {
+            self.reading_ready.notify_one();
         }
     }
 
@@ -414,6 +465,8 @@ impl State {
             _ if self.working.get() => "Working",
             _ if self.incomplete.get() => "Check history",
             Voice::Starting => "Starting",
+            Voice::Keychain => "Checking Keychain",
+            Voice::Reconnecting => "Reconnecting audio",
             Voice::Ready => self.notice.get().unwrap_or("Ready"),
             Voice::Thinking => "Thinking",
             Voice::Off => "Voice off",
@@ -586,11 +639,9 @@ pub(super) async fn run(
             .to_string_lossy()
     });
     let mut panel = autoreleasepool(|_| panel::Panel::open(name.as_deref()))?;
-    let mut timer = time::interval(Duration::from_millis(16));
-    timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut pending = None;
     loop {
-        timer.tick().await;
+        time::sleep(panel.tick_interval(state, pending.is_some())).await;
         let incoming = autoreleasepool(|_| panel.pump(state, pending.is_none()))?;
         match dispatch_action(&actions, &mut pending, incoming) {
             Dispatch::Continue => {}
