@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{Sample, Stream, StreamConfig};
+use cpal::{DeviceId, Sample, Stream, StreamConfig};
 use fixed_resample::audioadapter_buffers::direct::InterleavedSlice;
 use fixed_resample::{Interleaved, LastPacketInfo, PacketResampler, ResamplerConfig};
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -28,6 +28,7 @@ enum OutputState {
 }
 
 pub(super) struct Devices {
+    route: Route,
     input: Stream,
     recording_since: Option<Instant>,
     capture: Consumer<f32>,
@@ -39,14 +40,55 @@ pub(super) struct Devices {
     speaker: Converter,
     generation: u32,
     active: Arc<AtomicU32>,
-    failed: Arc<AtomicBool>,
+    faults: Arc<Faults>,
     input_rate_changed: Arc<AtomicBool>,
     output_rate_changed: Arc<AtomicBool>,
 }
 
-type Setup<T> = std::result::Result<T, &'static str>;
+pub(super) type Setup<T> = std::result::Result<T, &'static str>;
 
-fn record_stream_error(kind: cpal::ErrorKind, failed: &AtomicBool, rate_changed: &AtomicBool) {
+// CoreAudio object numbers can change across a reconnect. CPAL's DeviceId
+// contains the persistent UID. Never automatically substitute another device.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Route {
+    mic: DeviceId,
+    speaker: DeviceId,
+}
+
+impl Route {
+    fn current(host: &cpal::Host) -> Setup<Self> {
+        let devices = host.devices().map_err(|_| "could not list audio devices")?;
+        let mic = built_in_microphone(devices.filter_map(|device| device.id().ok()))?;
+        let speaker = host.default_output_device().ok_or("speaker unavailable")?;
+        Ok(Self {
+            mic,
+            speaker: speaker.id().map_err(|_| "unknown playback device")?,
+        })
+    }
+
+    fn select(previous: Option<&Self>, current: Setup<Self>) -> Setup<Option<Self>> {
+        if previous.is_some() && current.as_ref().ok() != previous {
+            return Ok(None);
+        }
+        current.map(Some)
+    }
+}
+
+fn built_in_microphone(mut devices: impl Iterator<Item = DeviceId>) -> Setup<DeviceId> {
+    // Match the CoreAudio UID, independent of the display name and system input.
+    // An unrecognized Mac must never fall back to a headset or another microphone.
+    devices
+        .find(|id| id.host() == cpal::HostId::CoreAudio && id.id() == "BuiltInMicrophoneDevice")
+        .ok_or("Mac built-in microphone unavailable")
+}
+
+#[derive(Default)]
+struct Faults {
+    disconnected: AtomicBool,
+    failed: AtomicBool,
+}
+
+fn record_stream_error(kind: cpal::ErrorKind, faults: &Faults, rate_changed: &AtomicBool) {
     match kind {
         // CoreAudio AUHAL adapts to Bluetooth A2DP <-> HFP sample-rate switches
         // via an internal AudioConverter, while cpal's DisconnectManager pauses
@@ -56,41 +98,43 @@ fn record_stream_error(kind: cpal::ErrorKind, failed: &AtomicBool, rate_changed:
         // or heavy CPU load does not invalidate the stream; capture ring overruns
         // are tracked directly by mix().
         cpal::ErrorKind::Xrun => {}
-        // Device disconnection (DeviceNotAvailable) and all other errors stay fatal
-        // so unplugged headphones never silently reroute audio to built-in speakers.
-        _ => failed.store(true, Ordering::Relaxed),
+        cpal::ErrorKind::DeviceNotAvailable => faults.disconnected.store(true, Ordering::Relaxed),
+        _ => faults.failed.store(true, Ordering::Relaxed),
     }
 }
 
 impl Devices {
-    pub(super) fn open() -> Setup<Self> {
+    pub(super) fn open(previous: Option<&Route>) -> Setup<Option<Self>> {
         let host = cpal::default_host();
+        let Some(route) = Route::select(previous, Route::current(&host))? else {
+            return Ok(None);
+        };
         let mic = host
-            .default_input_device()
-            .ok_or("microphone unavailable")?;
+            .device_by_id(&route.mic)
+            .ok_or("microphone disconnected")?;
         let source = mic
             .default_input_config()
             .map_err(|_| "microphone format unavailable")?
             .config();
         let source_rate = rate(&source)?;
-        let failed = Arc::new(AtomicBool::new(false));
+        let faults = Arc::new(Faults::default());
         let input_rate_changed = Arc::new(AtomicBool::new(false));
         let output_rate_changed = Arc::new(AtomicBool::new(false));
         // Flags only report stream state. The rings publish their own samples.
         let error = |rate_changed: &Arc<AtomicBool>| {
-            let failed = Arc::clone(&failed);
+            let faults = Arc::clone(&faults);
             let rate_changed = Arc::clone(rate_changed);
-            move |err: cpal::Error| record_stream_error(err.kind(), &failed, &rate_changed)
+            move |err: cpal::Error| record_stream_error(err.kind(), &faults, &rate_changed)
         };
         let (mut writer, capture) = RingBuffer::new(source_rate / 2);
         let channels = source.channels;
-        let overrun = Arc::clone(&failed);
+        let overrun = Arc::clone(&faults);
         let input = mic
             .build_input_stream(
                 source,
                 move |frames: &[f32], _| {
                     if !mix(frames, channels, &mut writer) {
-                        overrun.store(true, Ordering::Relaxed);
+                        overrun.failed.store(true, Ordering::Relaxed);
                     }
                 },
                 error(&input_rate_changed),
@@ -100,12 +144,9 @@ impl Devices {
 
         // Bind to this device by ID so unplugging headphones cannot reroute
         // a private answer to the Mac's speakers.
-        let id = host
-            .default_output_device()
-            .ok_or("speaker unavailable")?
-            .id()
-            .map_err(|_| "unknown playback device")?;
-        let speaker = host.device_by_id(&id).ok_or("speaker disconnected")?;
+        let speaker = host
+            .device_by_id(&route.speaker)
+            .ok_or("speaker disconnected")?;
         let target = speaker
             .default_output_config()
             .map_err(|_| "speaker format unavailable")?
@@ -125,7 +166,8 @@ impl Devices {
                 Some(OPEN_TIMEOUT),
             )
             .map_err(|_| "could not prepare speaker")?;
-        Ok(Self {
+        Ok(Some(Self {
+            route,
             input,
             output,
             recording_since: None,
@@ -133,14 +175,21 @@ impl Devices {
             capture,
             capture_chunk: capture_chunk(source_rate),
             playback,
-            failed,
+            faults,
             input_rate_changed,
             output_rate_changed,
             generation: 0,
             active,
             microphone: Converter::new(source.sample_rate, MIC_RATE),
             speaker: Converter::new(SPEECH_RATE, target.sample_rate),
-        })
+        }))
+    }
+
+    pub(super) fn lost_route(&self) -> Option<Route> {
+        self.faults
+            .disconnected
+            .load(Ordering::Relaxed)
+            .then(|| self.route.clone())
     }
 
     pub(super) fn check(&mut self) -> Result<bool> {
@@ -206,8 +255,8 @@ impl Devices {
     }
 
     fn check_fault(&self) -> Result<()> {
-        if self.failed.load(Ordering::Relaxed) {
-            return Err("audio device disconnected or buffer overrun".into());
+        if self.faults.failed.load(Ordering::Relaxed) {
+            return Err("audio stream error or buffer overrun".into());
         }
         Ok(())
     }
@@ -241,7 +290,8 @@ impl Devices {
     pub(super) fn can_buffer_speech(&self) -> bool {
         // Keep about three seconds ahead in the 15-second ring, including while
         // a flushed prefix is still draining out of the output callback.
-        self.queued() < self.playback.buffer().capacity() / 5
+        !self.faults.disconnected.load(Ordering::Relaxed)
+            && self.queued() < self.playback.buffer().capacity() / 5
     }
 
     pub(super) fn finish_speech(&mut self) -> Result<()> {
@@ -261,7 +311,7 @@ impl Devices {
         if self.recording_since.take().is_some()
             && let Err(error) = self.input.pause()
         {
-            self.failed.store(true, Ordering::Relaxed);
+            self.faults.failed.store(true, Ordering::Relaxed);
             return Err(error.into());
         }
         self.check_fault()

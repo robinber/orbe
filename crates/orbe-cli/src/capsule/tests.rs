@@ -999,3 +999,53 @@ async fn finder_abandon_restores_late_completed_or_failed_receipt() -> Result<()
     }
     Ok(())
 }
+
+#[test]
+fn retry_clears_the_previous_voice_failure() {
+    let state = State::default();
+    state.set_voice(Voice::Ready);
+    state.set_voice(Voice::Listening);
+    state.set_voice(Voice::Thinking);
+    state.voice_failed();
+    state.set_voice(Voice::Ready);
+    assert_eq!(state.label_for_test(), "Voice failed");
+    state.failed("audio device disconnected or buffer overrun".into());
+    assert_eq!(state.label_for_test(), "Voice off");
+    state.set_voice(Voice::Starting);
+    state.set_voice(Voice::Ready);
+    assert!(state.ready_for_notice());
+    assert_eq!(state.label_for_test(), "Ready");
+}
+
+#[test]
+fn retry_preserves_an_unread_reply() {
+    let state = State::default();
+    state.failed("speaker unavailable".into());
+    state.reply_ready(None);
+    state.set_voice(Voice::Starting);
+    state.set_voice(Voice::Ready);
+    assert_eq!(state.label_for_test(), "Reply ready");
+}
+
+#[test]
+fn reconnect_holds_private_replies_until_the_original_devices_return() -> Result<()> {
+    let state = State::default();
+    state.set_voice(Voice::Ready);
+    state.voice_failed();
+    state.reconnecting();
+    assert_eq!(state.label_for_test(), "Reconnecting audio");
+    assert!(state.error.borrow().is_some());
+    let turn = TurnId::new("waiting")?;
+    state.reply_ready(Some((turn.clone(), "Done".into())));
+    assert!(!state.can_announce());
+    assert!(state.take_announcement().is_none());
+    state.set_voice(Voice::Ready);
+    assert!(state.error.borrow().is_none());
+    assert_eq!(state.label_for_test(), "Reply ready");
+    assert_eq!(
+        state.take_announcement(),
+        Some(Announcement::Reply(turn, "Done".into()))
+    );
+    assert!(state.take_announcement().is_none());
+    Ok(())
+}

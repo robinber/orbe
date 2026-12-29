@@ -12,9 +12,10 @@ use crate::Result;
 use crate::capsule::{State, Voice};
 use desktop::Desktop;
 pub(super) use desktop::PowerWatch;
-use sound::Devices;
+use sound::{Devices, Route, Setup};
 
 const MAX_GAP: Duration = Duration::from_millis(750);
+const RECONNECT_INTERVAL: Duration = Duration::from_secs(2);
 
 pub(super) struct Mac<'a> {
     // Drop the streams before removing the microphone indicator.
@@ -24,11 +25,50 @@ pub(super) struct Mac<'a> {
     activity: Option<rightkit_power::Activity>,
     busy: bool,
     thinking: bool,
-    opening: JoinSet<std::result::Result<Devices, &'static str>>,
-    started: Instant,
+    opening: JoinSet<Setup<Devices>>,
     last_poll: Instant,
     last_wall: SystemTime,
     release_due: bool,
+}
+
+// Reconnect waits for the built-in mic and original output. A driver failure has
+// a deadline and an explicit retry. Dropping the voice session stops the wait.
+async fn wait_for_devices<T, F>(mut open: impl FnMut() -> F) -> Setup<T>
+where
+    F: Future<Output = Setup<Option<T>>>,
+{
+    loop {
+        let result = tokio::time::timeout(Duration::from_secs(4), open())
+            .await
+            .map_err(|_| "audio devices did not become ready")?;
+        if let Some(devices) = result? {
+            return Ok(devices);
+        }
+        tokio::time::sleep(RECONNECT_INTERVAL).await;
+    }
+}
+
+async fn prepare(previous: Option<Route>) -> Setup<Devices> {
+    static OPEN: Semaphore = Semaphore::const_new(1);
+    if previous.is_some() {
+        // The disconnect callback can precede the system default change.
+        tokio::time::sleep(RECONNECT_INTERVAL).await;
+    }
+    wait_for_devices(|| {
+        let expected = previous.clone();
+        async move {
+            let permit = OPEN.try_acquire().map_err(|_| "audio setup still busy")?;
+            // The worker never calls play. A driver that outlives cancellation
+            // keeps the permit and cannot open a live microphone.
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                Devices::open(expected.as_ref())
+            })
+            .await
+            .map_err(|_| "audio setup failed")?
+        }
+    })
+    .await
 }
 
 fn gap_exceeded(monotonic: Duration, wall: std::result::Result<Duration, SystemTimeError>) -> bool {
@@ -48,16 +88,9 @@ fn sleep_detected(
 
 impl<'a> Mac<'a> {
     pub(super) fn open(capsule: &'a State, shortcut: &str) -> Result<Self> {
-        static OPEN: Semaphore = Semaphore::const_new(1);
-        let permit = OPEN.try_acquire().map_err(|_| "audio setup still busy")?;
         let desktop = objc2::rc::autoreleasepool(|_| Desktop::open(shortcut))?;
         let mut opening = JoinSet::new();
-        // An opening task never calls play. Cancelling during discovery cannot
-        // open a live microphone, even if a driver returns after voice closes.
-        opening.spawn_blocking(move || {
-            let _permit = permit;
-            Devices::open()
-        });
+        opening.spawn(prepare(None));
         Ok(Self {
             desktop,
             capsule,
@@ -65,7 +98,6 @@ impl<'a> Mac<'a> {
             busy: false,
             thinking: false,
             opening,
-            started: Instant::now(),
             devices: None,
             last_poll: Instant::now(),
             last_wall: SystemTime::now(),
@@ -93,11 +125,14 @@ impl<'a> Mac<'a> {
 
 impl Audio for Mac<'_> {
     fn idle(&self) -> bool {
+        let Some(devices) = &self.devices else {
+            return true;
+        };
         !self.busy
             && !self.thinking
             && !self.release_due
             && !self.desktop.is_held()
-            && self.devices.as_ref().is_some_and(Devices::idle)
+            && devices.idle()
     }
 
     fn set_busy(&mut self, busy: bool) {
@@ -119,12 +154,18 @@ impl Audio for Mac<'_> {
                 self.devices = Some(result??);
                 self.capsule.set_voice(Voice::Ready);
                 self.reset_clock();
-            } else if self.started.elapsed() > Duration::from_secs(4) {
-                return Err("audio devices did not become ready".into());
             }
             // A press that began before the devices were ready is never replayed.
             return Ok(None);
         };
+        if let Some(route) = devices.lost_route() {
+            // Drop both rings and cancel the current exchange, including a
+            // partially captured press. Reopening only prepares paused streams.
+            self.devices = None;
+            self.capsule.reconnecting();
+            self.opening.spawn(prepare(Some(route)));
+            return Ok(Some(Input::Cancel));
+        }
         if devices.check()? {
             self.last_poll = Instant::now();
             self.last_wall = SystemTime::now();
@@ -265,6 +306,42 @@ impl Audio for Mac<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_waits_for_the_pair_without_spinning_or_retrying_driver_errors() {
+        let mut calls = 0;
+        let started = tokio::time::Instant::now();
+        let resumed = wait_for_devices(|| {
+            calls += 1;
+            std::future::ready(Ok((calls == 18).then_some("headset")))
+        })
+        .await;
+        assert_eq!(resumed, Ok("headset"));
+        assert_eq!(started.elapsed(), Duration::from_secs(34));
+        assert_eq!(calls, 18);
+
+        let denied =
+            wait_for_devices::<(), _>(|| std::future::ready(Err("permission denied"))).await;
+        assert_eq!(denied, Err("permission denied"));
+        let stalled = wait_for_devices::<(), _>(std::future::pending).await;
+        assert_eq!(stalled, Err("audio devices did not become ready"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopping_voice_cancels_the_reconnect_wait() {
+        let mut calls = 0;
+        let waiting = wait_for_devices::<(), _>(|| {
+            calls += 1;
+            std::future::ready(Ok(None))
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), waiting)
+                .await
+                .is_err()
+        );
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert_eq!(calls, 2);
+    }
 
     #[test]
     fn watchdog_catches_stalls_and_sleep_but_ignores_backward_ntp_steps() {

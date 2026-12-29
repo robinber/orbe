@@ -511,16 +511,19 @@ pub(super) fn shortcut() -> Result<String> {
 
 #[cfg(target_os = "macos")]
 async fn listen(port: &Port) -> Result<()> {
-    port.capsule.set_voice(crate::capsule::Voice::Starting);
+    use crate::capsule::Voice;
+
     let shortcut = shortcut()?;
     writeln!(io::stderr(), "{NOTICE}")?;
+    port.capsule.set_voice(Voice::Keychain);
+    let credentials = gemini::Credentials::load().await?;
+    port.capsule.set_voice(Voice::Starting);
     let audio = mac::Mac::open(&port.capsule, &shortcut)?;
     writeln!(
         io::stderr(),
         "Hold {shortcut:?} to speak. Use /voice off to stop."
     )?;
     let client = gemini::client()?;
-    let credentials = gemini::Credentials::default();
     tokio::select! {
         result = search::run(port, gemini::Flash(&client, &credentials)) => result,
         result = Box::pin(session::listen(

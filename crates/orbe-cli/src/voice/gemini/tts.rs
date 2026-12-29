@@ -41,7 +41,7 @@ pub(in crate::voice) async fn read_aloud(
     credentials: &super::Credentials,
     text: &str,
 ) -> Result<Tts> {
-    let response = request(client, credentials.get().await?, text)
+    let response = request(client, credentials.header(), text)
         .send()
         .await
         .map_err(|_| "could not connect to Gemini speech")?;

@@ -940,6 +940,45 @@ async fn a_new_press_or_cancel_discards_in_flight_playback() -> Result<()> {
 }
 
 #[tokio::test(start_paused = true)]
+async fn cancelled_capture_drops_partial_audio_and_requires_a_new_press() {
+    let port = Port::default();
+    let mut interrupted = Script::default();
+    let mut fresh = Script {
+        events: [call(), transcript()].into(),
+        reply: vec![Incoming::Samples(vec![54]), Incoming::Idle],
+        ..Script::default()
+    };
+    let scripts = RefCell::new([&mut interrupted, &mut fresh].into_iter());
+    let device = Device {
+        events: [
+            Input::Press,
+            Input::Samples(vec![1]),
+            Input::Cancel,
+            Input::Release,
+            Input::Press,
+            Input::Samples(vec![2]),
+            Input::Release,
+        ]
+        .into(),
+        ..Device::default()
+    };
+    let running = listen(
+        device,
+        &port,
+        |_: &[Exchange]| ready(Ok((scripts.borrow_mut().next().unwrap(), Route::Live))),
+        |_: &str| pending::<Result<&mut Script>>(),
+    );
+    assert!(timeout(Duration::from_millis(200), running).await.is_err());
+    assert_eq!(scripts.into_inner().len(), 0);
+    assert!(
+        matches!(interrupted.sent.as_slice(), [Outgoing::Start, Outgoing::Samples(chunk)] if chunk == &[1])
+    );
+    assert!(
+        matches!(fresh.sent.as_slice(), [Outgoing::Start, Outgoing::Samples(chunk), Outgoing::End, Outgoing::Reply { .. }, Outgoing::Finish] if chunk == &[2])
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_empty_tap_stays_local_and_keeps_voice_available() -> Result<()> {
     let mut audio = Device {
         events: [Input::Samples(Vec::new()), Input::Release].into(),

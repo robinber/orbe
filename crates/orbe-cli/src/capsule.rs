@@ -22,10 +22,14 @@ use crate::{
     voice::search::{Citation, Display},
 };
 
+const VOICE_FAILURE: &str = "Voice failed";
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Voice {
     #[default]
     Starting,
+    Keychain,
+    Reconnecting,
     Ready,
     Listening,
     Thinking,
@@ -274,7 +278,10 @@ impl State {
             self.announcements.borrow_mut().clear();
             self.codex_sources.borrow_mut().clear();
         }
-        if voice == Voice::Listening {
+        if voice == Voice::Listening
+            || (matches!(voice, Voice::Starting | Voice::Reconnecting)
+                && self.notice.get() == Some(VOICE_FAILURE))
+        {
             self.notice.set(None);
         }
         let changed = self.voice.replace(voice) != voice;
@@ -290,6 +297,13 @@ impl State {
     pub(crate) fn failed(&self, message: String) {
         self.set_voice(Voice::Off);
         self.error.replace(Some(message));
+    }
+
+    pub(crate) fn reconnecting(&self) {
+        self.set_voice(Voice::Reconnecting);
+        self.error.replace(Some(
+            "Waiting for the Mac's built-in microphone and previous output. Retry voice uses the current output.".into(),
+        ));
     }
 
     pub(crate) fn meter(&self, pcm: &[i16]) {
@@ -309,7 +323,7 @@ impl State {
     }
 
     pub(crate) fn voice_failed(&self) {
-        self.notice.set(Some("Voice failed"));
+        self.notice.set(Some(VOICE_FAILURE));
     }
 
     #[cfg(test)]
@@ -451,6 +465,8 @@ impl State {
             _ if self.working.get() => "Working",
             _ if self.incomplete.get() => "Check history",
             Voice::Starting => "Starting",
+            Voice::Keychain => "Checking Keychain",
+            Voice::Reconnecting => "Reconnecting audio",
             Voice::Ready => self.notice.get().unwrap_or("Ready"),
             Voice::Thinking => "Thinking",
             Voice::Off => "Voice off",

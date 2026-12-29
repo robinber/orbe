@@ -42,7 +42,7 @@ fn request(client: &Client, key: HeaderValue, question: &Question) -> RequestBui
 
 impl Search for Flash<'_> {
     async fn lookup(&self, question: &Question) -> Result<Page, Failure> {
-        let key = self.1.get().await.map_err(|_| Failure::Unavailable)?;
+        let key = self.1.header();
         let response = request(self.0, key, question)
             .send()
             .await
