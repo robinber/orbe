@@ -229,8 +229,7 @@ pub(super) async fn run(port: &Port, provider: impl Search) -> Result<()> {
             "Web lookup finished. Cited answer: {}",
             matches!(display, Display::Found(_))
         )?;
-        port.capsule.show_web(Some(display));
         port.search.announcement.set(Some(speech));
-        port.capsule.wake_reading();
+        port.capsule.show_web(Some(display));
     }
 }

@@ -29,7 +29,7 @@ const ANSWER_LIMIT: Duration = Duration::from_secs(120);
 const DRAIN_LIMIT: Duration = Duration::from_secs(20);
 // A 280-character excerpt with numbers can take more than 30 seconds to read.
 pub(super) const ANNOUNCEMENT_LIMIT: Duration = Duration::from_secs(90);
-// One mono 16 kHz block per tick. Bound startup buffering to five seconds.
+// One mono 16 kHz 40 ms block per capture chunk. Bound startup buffering to 20 seconds.
 const INPUT_BLOCKS: usize = 500;
 
 pub(super) trait Audio: Sized {
@@ -37,6 +37,7 @@ pub(super) trait Audio: Sized {
     fn idle(&self) -> bool {
         false
     }
+    fn set_busy(&mut self, _busy: bool) {}
     fn wait_wake(&self) -> impl Future<Output = ()> {
         std::future::pending()
     }
@@ -366,6 +367,7 @@ async fn announce<S: Speech>(
     turn: Option<&TurnId>,
 ) -> Result<End> {
     let (speaker, playback) = mpsc::channel(2);
+    audio.set_busy(true);
     let speech = async {
         let provider = timeout(CONNECT_LIMIT, connect).await??;
         let mut played = false;
@@ -397,7 +399,9 @@ async fn announce<S: Speech>(
         }
         Ok(())
     };
-    drive(audio, timer, None, playback, None, exchange, port).await
+    let result = drive(audio, timer, None, playback, None, exchange, port).await;
+    audio.set_busy(false);
+    result
 }
 
 async fn next_deadline(

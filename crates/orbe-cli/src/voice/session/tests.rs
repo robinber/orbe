@@ -1525,57 +1525,62 @@ async fn new_press_discards_stale_notice_and_dismiss_clears_search_announcement(
     Ok(())
 }
 
+struct IdleDevice<'a> {
+    inner: Device,
+    queued: &'a RefCell<VecDeque<Input>>,
+    polls: &'a Cell<usize>,
+    wake: &'a tokio::sync::Notify,
+}
+
+impl Audio for IdleDevice<'_> {
+    fn poll(&mut self) -> Result<Option<Input>> {
+        self.polls.set(self.polls.get() + 1);
+        if let Some(event) = self.queued.borrow_mut().pop_front() {
+            return Ok(Some(event));
+        }
+        self.inner.poll()
+    }
+
+    fn idle(&self) -> bool {
+        !self.inner.speaking() && self.inner.events.is_empty() && self.queued.borrow().is_empty()
+    }
+
+    async fn wait_wake(&self) {
+        self.wake.notified().await;
+    }
+
+    fn can_buffer_speech(&self) -> bool {
+        self.inner.can_buffer_speech()
+    }
+
+    fn speaking(&self) -> bool {
+        self.inner.speaking()
+    }
+
+    fn play(&mut self, pcm: &[i16]) -> Result<()> {
+        self.inner.play(pcm)
+    }
+
+    fn flush(&mut self) {
+        self.inner.flush();
+    }
+
+    fn finished(&mut self) {
+        self.inner.finished();
+    }
+}
+
 #[tokio::test(start_paused = true)]
-async fn idle_listener_sleeps_at_idle_cadence_and_wakes_immediately_on_hotkey_or_reading()
--> Result<()> {
-    struct IdleDevice<'a> {
-        inner: Device,
-        polls: &'a Cell<usize>,
-        wake: &'a tokio::sync::Notify,
-    }
-
-    impl Audio for IdleDevice<'_> {
-        fn poll(&mut self) -> Result<Option<Input>> {
-            self.polls.set(self.polls.get() + 1);
-            self.inner.poll()
-        }
-
-        fn idle(&self) -> bool {
-            !self.inner.speaking() && self.inner.events.is_empty()
-        }
-
-        async fn wait_wake(&self) {
-            self.wake.notified().await;
-        }
-
-        fn can_buffer_speech(&self) -> bool {
-            self.inner.can_buffer_speech()
-        }
-
-        fn speaking(&self) -> bool {
-            self.inner.speaking()
-        }
-
-        fn play(&mut self, pcm: &[i16]) -> Result<()> {
-            self.inner.play(pcm)
-        }
-
-        fn flush(&mut self) {
-            self.inner.flush();
-        }
-
-        fn finished(&mut self) {
-            self.inner.finished();
-        }
-    }
-
+async fn idle_listener_sleeps_at_idle_cadence_and_wakes_immediately_on_reading() -> Result<()> {
     // Idle polling stays at IDLE_POLL (4 Hz) instead of 100 Hz.
     let port = Port::default();
     port.capsule.set_voice(crate::capsule::Voice::Ready);
     let polls = Cell::new(0usize);
     let wake = tokio::sync::Notify::new();
+    let queued = RefCell::new(VecDeque::new());
     let device = IdleDevice {
         inner: Device::default(),
+        queued: &queued,
         polls: &polls,
         wake: &wake,
     };
@@ -1597,8 +1602,10 @@ async fn idle_listener_sleeps_at_idle_cadence_and_wakes_immediately_on_hotkey_or
     port.capsule.set_voice(crate::capsule::Voice::Ready);
     let polls = Cell::new(0usize);
     let wake = tokio::sync::Notify::new();
+    let queued = RefCell::new(VecDeque::new());
     let device = IdleDevice {
         inner: Device::default(),
+        queued: &queued,
         polls: &polls,
         wake: &wake,
     };
@@ -1623,5 +1630,45 @@ async fn idle_listener_sleeps_at_idle_cadence_and_wakes_immediately_on_hotkey_or
         () = trigger => {}
     }
     assert!(script.spoken);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_listener_wakes_immediately_on_hotkey_notification() -> Result<()> {
+    let port = Port::default();
+    port.capsule.set_voice(crate::capsule::Voice::Ready);
+    let polls = Cell::new(0usize);
+    let wake = tokio::sync::Notify::new();
+    let queued = RefCell::new(VecDeque::new());
+    let mut reply_script = Script {
+        events: [call(), transcript()].into(),
+        reply: vec![Incoming::Samples(vec![9]), Incoming::Idle],
+        ..Script::default()
+    };
+    let next = Cell::new(Some(&mut reply_script));
+    let device = IdleDevice {
+        inner: Device::default(),
+        queued: &queued,
+        polls: &polls,
+        wake: &wake,
+    };
+    let trigger = async {
+        time::sleep(Duration::from_millis(20)).await;
+        queued.borrow_mut().push_back(Input::Press);
+        queued.borrow_mut().extend(microphone().events);
+        wake.notify_one();
+        time::sleep(Duration::from_millis(80)).await;
+    };
+    let loop_task = listen(
+        device,
+        &port,
+        |_: &[Exchange]| ready(Ok((next.take().unwrap(), Route::Live))),
+        |_: &str| pending::<Result<&mut Script>>(),
+    );
+    tokio::select! {
+        _ = loop_task => {}
+        () = trigger => {}
+    }
+    assert!(matches!(reply_script.sent.last(), Some(Outgoing::Finish)));
     Ok(())
 }

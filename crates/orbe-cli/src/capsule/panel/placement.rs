@@ -103,20 +103,25 @@ impl Placement {
                     self.anchor = anchor;
                     return true;
                 }
-                if self.visible != visible {
+                if !self.dragging() && self.visible != visible {
                     self.visible = visible;
                     self.anchor = anchor;
                     window.setFrameOrigin(self.frame(window.frame().size).origin);
                 }
             }
             None if self.attached => {
-                self.attached = false;
+                self.detach();
                 window.orderOut(None);
-                return true;
             }
             None => {}
         }
         false
+    }
+
+    fn detach(&mut self) {
+        self.attached = false;
+        self.drag = None;
+        self.pending = None;
     }
 
     pub(super) fn resize(&mut self, current: NSRect, size: NSSize) -> NSRect {
@@ -130,7 +135,7 @@ impl Placement {
         frame
     }
 
-    fn frame(&self, size: NSSize) -> NSRect {
+    pub(super) fn frame(&self, size: NSSize) -> NSRect {
         let min = self.visible.min();
         let max = self.visible.max();
         // During a drag keep the title and bars under the pointer, even on resize.
@@ -225,6 +230,9 @@ mod tests {
         assert!(!active.dragging());
         active.grab(NSPoint::new(35.0, 28.0), NSSize::new(228.0, 56.0));
         assert!(active.dragging());
+        active.detach();
+        assert!(!active.attached);
+        assert!(!active.dragging());
     }
 
     #[test]

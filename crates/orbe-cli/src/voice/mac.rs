@@ -22,6 +22,7 @@ pub(super) struct Mac<'a> {
     desktop: Desktop,
     capsule: &'a State,
     activity: Option<rightkit_power::Activity>,
+    busy: bool,
     thinking: bool,
     opening: JoinSet<std::result::Result<Devices, &'static str>>,
     started: Instant,
@@ -34,6 +35,15 @@ fn gap_exceeded(monotonic: Duration, wall: std::result::Result<Duration, SystemT
     // Monotonic elapsed detects an event-pump stall; forward wall-clock elapsed
     // also advances through macOS sleep. A backward NTP step alone is harmless.
     monotonic > MAX_GAP || wall.is_ok_and(|elapsed| elapsed > MAX_GAP)
+}
+
+fn sleep_detected(
+    monotonic: Duration,
+    wall: std::result::Result<Duration, SystemTimeError>,
+) -> bool {
+    // macOS Instant (CLOCK_UPTIME_RAW) pauses during sleep while SystemTime advances.
+    // App Nap throttles timers with both clocks advancing together.
+    wall.is_ok_and(|elapsed| elapsed.saturating_sub(monotonic) > MAX_GAP)
 }
 
 impl<'a> Mac<'a> {
@@ -52,6 +62,7 @@ impl<'a> Mac<'a> {
             desktop,
             capsule,
             activity: None,
+            busy: false,
             thinking: false,
             opening,
             started: Instant::now(),
@@ -68,11 +79,9 @@ impl<'a> Mac<'a> {
     }
 
     fn sync_activity(&mut self) {
-        let active = self.thinking
-            || self
-                .devices
-                .as_ref()
-                .is_some_and(|devices| devices.recording() || devices.speaking());
+        let active = self.busy
+            || self.thinking
+            || self.devices.as_ref().is_some_and(|devices| !devices.idle());
         if active {
             self.activity
                 .get_or_insert_with(|| rightkit_power::Activity::begin("Orbe voice"));
@@ -84,12 +93,16 @@ impl<'a> Mac<'a> {
 
 impl Audio for Mac<'_> {
     fn idle(&self) -> bool {
-        !self.thinking
+        !self.busy
+            && !self.thinking
             && !self.release_due
-            && self
-                .devices
-                .as_ref()
-                .is_some_and(|devices| !devices.recording() && !devices.speaking())
+            && !self.desktop.is_held()
+            && self.devices.as_ref().is_some_and(Devices::idle)
+    }
+
+    fn set_busy(&mut self, busy: bool) {
+        self.busy = busy;
+        self.sync_activity();
     }
 
     async fn wait_wake(&self) {
@@ -116,7 +129,23 @@ impl Audio for Mac<'_> {
             self.last_poll = Instant::now();
             self.last_wall = SystemTime::now();
         }
-        if gap_exceeded(monotonic, wall) {
+        let idle = !self.busy
+            && !self.thinking
+            && !self.release_due
+            && !self.desktop.is_held()
+            && devices.idle();
+        if idle {
+            if sleep_detected(monotonic, wall) {
+                return Err("voice paused after a gap in keyboard events".into());
+            }
+            if monotonic > MAX_GAP {
+                // App Nap or WindowServer stalls while idle must not kill voice,
+                // but discard any buffered press that arrived during the stall.
+                self.desktop.discard_stale();
+                self.sync_activity();
+                return Ok(None);
+            }
+        } else if gap_exceeded(monotonic, wall) {
             return Err("voice paused after a gap in keyboard events".into());
         }
         if std::mem::take(&mut self.release_due) {
@@ -211,12 +240,23 @@ impl Audio for Mac<'_> {
     fn finished(&mut self) {
         self.thinking = false;
         self.release_due = false;
-        if let Some(devices) = &mut self.devices
-            && devices.recording()
-        {
-            let _ = devices.stop();
-            let _ = devices.samples(true);
-            self.reset_clock();
+        let voice = if let Some(devices) = &mut self.devices {
+            if devices.recording() {
+                let _ = devices.stop();
+                let _ = devices.samples(true);
+                self.last_poll = Instant::now();
+                self.last_wall = SystemTime::now();
+            }
+            Some(if devices.speaking() {
+                Voice::Speaking
+            } else {
+                Voice::Ready
+            })
+        } else {
+            None
+        };
+        if let Some(voice) = voice {
+            self.capsule.set_voice(voice);
         }
         self.sync_activity();
     }
@@ -236,7 +276,7 @@ mod tests {
             Duration::from_millis(10),
             Ok(Duration::from_millis(10))
         ));
-        assert!(!gap_exceeded(Duration::from_millis(10), backward));
+        assert!(!gap_exceeded(Duration::from_millis(10), backward.clone()));
         assert!(gap_exceeded(
             Duration::from_millis(800),
             Ok(Duration::from_millis(10))
@@ -245,5 +285,21 @@ mod tests {
             Duration::from_millis(10),
             Ok(Duration::from_secs(2))
         ));
+
+        // While idle, App Nap advances monotonic and wall clocks equally,
+        // whereas macOS sleep advances wall clock ahead of monotonic.
+        assert!(!sleep_detected(
+            Duration::from_secs(5),
+            Ok(Duration::from_secs(5))
+        ));
+        assert!(!sleep_detected(
+            Duration::from_secs(5),
+            Ok(Duration::from_millis(5_200))
+        ));
+        assert!(sleep_detected(
+            Duration::from_millis(50),
+            Ok(Duration::from_secs(2))
+        ));
+        assert!(!sleep_detected(Duration::from_millis(50), backward));
     }
 }

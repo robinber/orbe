@@ -7,7 +7,7 @@ use global_hotkey::{
 use macos_privacy::{AuthorizationStatus, Permission};
 use rightkit_power::{Event, Power};
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, Once, PoisonError};
 use tokio::sync::Notify;
 
 use super::Input;
@@ -53,27 +53,49 @@ struct HotkeyBus {
     notify: Notify,
 }
 
+impl HotkeyBus {
+    const fn new() -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::new()),
+            notify: Notify::const_new(),
+        }
+    }
+
+    fn push(&self, event: GlobalHotKeyEvent) {
+        let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        // Retaining 33 events triggers take_edge's >32 overflow check while
+        // letting the next Desktop::open drain the single remainder on retry.
+        if queue.len() < 33 {
+            queue.push_back(event);
+        }
+        drop(queue);
+        self.notify.notify_one();
+    }
+
+    fn drain_batch(&self) -> (Vec<GlobalHotKeyEvent>, bool) {
+        let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = queue.len().min(32);
+        let batch = queue.drain(..count).collect();
+        let overflow = !queue.is_empty();
+        (batch, overflow)
+    }
+
+    fn clear(&self) {
+        self.queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+}
+
+static BUS: HotkeyBus = HotkeyBus::new();
+
 fn hotkey_bus() -> &'static HotkeyBus {
-    static BUS: OnceLock<HotkeyBus> = OnceLock::new();
     static HANDLER: Once = Once::new();
-    let bus = BUS.get_or_init(|| HotkeyBus {
-        queue: Mutex::new(VecDeque::new()),
-        notify: Notify::new(),
-    });
     HANDLER.call_once(|| {
-        GlobalHotKeyEvent::set_event_handler(Some(|event| {
-            let bus = hotkey_bus();
-            let mut queue = bus.queue.lock().unwrap_or_else(PoisonError::into_inner);
-            // Retaining 33 events triggers take_edge's >32 overflow check while
-            // letting the next Desktop::open drain the remainder on retry.
-            if queue.len() < 34 {
-                queue.push_back(event);
-            }
-            drop(queue);
-            bus.notify.notify_one();
-        }));
+        GlobalHotKeyEvent::set_event_handler(Some(|event| BUS.push(event)));
     });
-    bus
+    &BUS
 }
 
 #[must_use = "dropping Desktop removes the shortcut"]
@@ -96,18 +118,10 @@ impl Desktop {
             _ => return Err("allow microphone access in System Settings".into()),
         }
 
-        let manager = GlobalHotKeyManager::new()?;
         let bus = hotkey_bus();
+        let manager = GlobalHotKeyManager::new()?;
         // The global queue outlives each individual voice session.
-        let overflow = {
-            let mut queue = bus.queue.lock().unwrap_or_else(PoisonError::into_inner);
-            for _ in 0..32 {
-                if queue.pop_front().is_none() {
-                    break;
-                }
-            }
-            !queue.is_empty()
-        };
+        let (_, overflow) = bus.drain_batch();
         if overflow {
             return Err("keyboard event backlog".into());
         }
@@ -118,6 +132,15 @@ impl Desktop {
             shortcut,
             held: false,
         })
+    }
+
+    pub(super) fn is_held(&self) -> bool {
+        self.held
+    }
+
+    pub(super) fn discard_stale(&mut self) {
+        self.held = false;
+        hotkey_bus().clear();
     }
 
     pub(super) async fn wait_event(&self) {
@@ -136,18 +159,7 @@ impl Desktop {
     }
 
     pub(super) fn take_edge(&mut self) -> Result<Option<Input>> {
-        let bus = hotkey_bus();
-        let mut batch = Vec::new();
-        let overflow = {
-            let mut queue = bus.queue.lock().unwrap_or_else(PoisonError::into_inner);
-            for _ in 0..32 {
-                let Some(event) = queue.pop_front() else {
-                    break;
-                };
-                batch.push(event);
-            }
-            !queue.is_empty()
-        };
+        let (batch, overflow) = hotkey_bus().drain_batch();
         let input = edge(
             &mut self.held,
             batch
@@ -234,5 +246,22 @@ mod tests {
         assert!(stop_for_power(&Event::Locked));
         assert!(stop_for_power(&Event::SessionInactive));
         assert!(!stop_for_power(&Event::SessionActive));
+    }
+
+    #[test]
+    fn hotkey_bus_flags_overflow_at_33_and_clears_on_retry_drain() {
+        let bus = HotkeyBus::new();
+        for _ in 0..40 {
+            bus.push(GlobalHotKeyEvent {
+                id: 1,
+                state: Pressed,
+            });
+        }
+        let (first, overflow) = bus.drain_batch();
+        assert_eq!(first.len(), 32);
+        assert!(overflow);
+        let (retry, overflow) = bus.drain_batch();
+        assert_eq!(retry.len(), 1);
+        assert!(!overflow);
     }
 }

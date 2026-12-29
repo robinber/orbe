@@ -198,6 +198,10 @@ impl Devices {
         )
     }
 
+    pub(super) fn idle(&self) -> bool {
+        !self.recording() && matches!(self.output_state, OutputState::Idle)
+    }
+
     pub(super) fn can_buffer_speech(&self) -> bool {
         // Keep about three seconds ahead in the 15-second ring, including while
         // a flushed prefix is still draining out of the output callback.

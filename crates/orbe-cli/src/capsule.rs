@@ -8,7 +8,6 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::rc::Rc;
-use std::time::Duration;
 
 use objc2::rc::autoreleasepool;
 use orbe_codex::{Approval, Client};
@@ -64,7 +63,6 @@ pub(crate) struct State {
     web: RefCell<Option<Rc<Display>>>,
     web_dismissed: Cell<bool>,
     codex_sources: RefCell<HashMap<TurnId, Rc<Display>>>,
-    ui_wake: Notify,
     pub(crate) reading_ready: Notify,
 }
 
@@ -87,7 +85,6 @@ impl State {
             self.web_dismissed.set(false);
         }
         self.web.replace(display.map(Rc::new));
-        self.ui_wake.notify_one();
         if !pending {
             self.reading_ready.notify_one();
         }
@@ -111,7 +108,6 @@ impl State {
         self.codex_sources
             .borrow_mut()
             .retain(|_, page| !Rc::ptr_eq(displayed, page));
-        self.ui_wake.notify_one();
     }
 
     pub(crate) fn watch_report(&self, turn: TurnId) {
@@ -134,11 +130,7 @@ impl State {
                 queued = true;
             }
         }
-        let next: Rc<str> = Self::summarize(work).into();
-        if *self.summary.borrow() != next {
-            self.summary.replace(next);
-            self.ui_wake.notify_one();
-        }
+        self.summary.replace(Self::summarize(work).into());
         if queued {
             self.reading_ready.notify_one();
         }
@@ -289,7 +281,6 @@ impl State {
         if changed || voice == Voice::Off {
             self.level.set(0.0);
             self.error.replace(None);
-            self.ui_wake.notify_one();
             if voice == Voice::Ready {
                 self.reading_ready.notify_one();
             }
@@ -299,28 +290,26 @@ impl State {
     pub(crate) fn failed(&self, message: String) {
         self.set_voice(Voice::Off);
         self.error.replace(Some(message));
-        self.ui_wake.notify_one();
     }
 
     pub(crate) fn meter(&self, pcm: &[i16]) {
-        // Use the already converted mono block. Never touch the audio callback.
+        // Use the already converted 40 ms mono block. Never touch the audio callback.
         let peak = pcm
             .iter()
             .map(|sample| sample.unsigned_abs())
             .max()
             .unwrap_or(0);
         let level = (f64::from(peak) / 8192.0).min(1.0).sqrt();
-        self.level.set(level.max(self.level.get() * 0.83));
+        // Match the ~100 ms envelope of the former 10 ms * 0.83 per-tick decay (0.83^4 ≈ 0.47).
+        self.level.set(level.max(self.level.get() * 0.47));
     }
 
     pub(crate) fn turn_failed(&self) {
         self.notice.set(Some("Turn failed"));
-        self.ui_wake.notify_one();
     }
 
     pub(crate) fn voice_failed(&self) {
         self.notice.set(Some("Voice failed"));
-        self.ui_wake.notify_one();
     }
 
     #[cfg(test)]
@@ -330,19 +319,16 @@ impl State {
 
     pub(crate) fn reply_unavailable(&self) {
         self.notice.set(Some("Reply unavailable"));
-        self.ui_wake.notify_one();
     }
 
     pub(crate) fn read_failed(&self) {
         if !self.working.get() && self.notice.get().is_none() {
             self.notice.set(Some("Reply ready"));
-            self.ui_wake.notify_one();
         }
     }
 
     pub(crate) fn reply_ready(&self, announcement: Option<(TurnId, String)>) {
         self.notice.set(Some("Reply ready"));
-        self.ui_wake.notify_one();
         if self.voice.get() != Voice::Off
             && let Some((turn, text)) = announcement
         {
@@ -400,14 +386,11 @@ impl State {
     }
 
     pub(crate) fn take_announcement(&self) -> Option<Announcement> {
-        if !self.can_announce() || self.working.get() {
+        if !self.has_announcement() {
             return None;
         }
         let mut queue = self.announcements.borrow_mut();
         if let Some(page) = self.codex_sources.borrow().get(queue.front()?.turn()) {
-            if matches!(self.web.borrow().as_deref(), Some(Display::Pending)) {
-                return None;
-            }
             self.web.replace(Some(page.clone()));
         }
         self.notice.set(None);
@@ -418,7 +401,7 @@ impl State {
         let conversation = client.conversation();
         let working = conversation.active_turn().is_some();
         let prev_working = self.working.replace(working);
-        let prev_incomplete = self.incomplete.replace(local.incomplete);
+        self.incomplete.set(local.incomplete);
         if working {
             self.notice.set(None);
         }
@@ -439,9 +422,6 @@ impl State {
         }
         let review_cleared = review_changed && current.is_none();
         drop(current);
-        if review_changed || prev_working != working || prev_incomplete != local.incomplete {
-            self.ui_wake.notify_one();
-        }
         if review_cleared || (prev_working && !working) {
             self.reading_ready.notify_one();
         }
@@ -452,7 +432,6 @@ impl State {
         if let Some(review) = current.as_mut().filter(|r| r.id == id) {
             // Replace the panel's snapshot only on an explicit rejection.
             Rc::make_mut(review).title = "Stop rejected. Review this command again.";
-            self.ui_wake.notify_one();
         }
     }
 
@@ -633,9 +612,6 @@ fn dispatch_action(
     }
 }
 
-const ACTIVE_TICK: Duration = Duration::from_millis(16);
-const IDLE_TICK: Duration = Duration::from_millis(50);
-
 pub(super) async fn run(
     project: Option<&Path>,
     state: &State,
@@ -649,15 +625,7 @@ pub(super) async fn run(
     let mut panel = autoreleasepool(|_| panel::Panel::open(name.as_deref()))?;
     let mut pending = None;
     loop {
-        if panel.active(state) || pending.is_some() {
-            time::sleep(ACTIVE_TICK).await;
-        } else {
-            tokio::select! {
-                biased;
-                () = state.ui_wake.notified() => {}
-                () = time::sleep(IDLE_TICK) => {}
-            }
-        }
+        time::sleep(panel.tick_interval(state, pending.is_some())).await;
         let incoming = autoreleasepool(|_| panel.pump(state, pending.is_none()))?;
         match dispatch_action(&actions, &mut pending, incoming) {
             Dispatch::Continue => {}

@@ -107,22 +107,24 @@ fn record(frame: &mut Vec<u8>, part: &[u8]) -> Result<Option<Value>> {
         return Err(INVALID.into());
     }
     frame.extend_from_slice(part);
-    if !frame.ends_with(b"\n\n") && !frame.ends_with(b"\r\n\r\n") {
+    if !frame.ends_with(b"\n\n") && !frame.ends_with(b"\n\r\n") {
         return Ok(None);
     }
     let text = std::str::from_utf8(frame).map_err(|_| INVALID)?;
     let mut kind: Option<&str> = None;
     let mut data = String::new();
     let mut has_data = false;
-    for raw in text.lines() {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
+    for line in text.lines() {
         if line.is_empty() || line.starts_with(':') {
             continue;
         }
         let (field, value) = line.split_once(':').ok_or(INVALID)?;
         let value = value.strip_prefix(' ').unwrap_or(value);
         match field {
-            "event" => kind = Some(value.trim()),
+            "event" => {
+                let name = value.trim();
+                kind = (!name.is_empty()).then_some(name);
+            }
             "data" => {
                 if has_data {
                     data.push('\n');
@@ -230,8 +232,9 @@ mod tests {
         );
         let rich = format!(
             concat!(
-                ": keep-alive\n\n",
-                "id: 1\nretry: 3000\ndata: {{\"event_type\":\"step.delta\",\"delta\":{{\"type\":\"audio\",\"mime_type\":\"audio/l16\",\"sample_rate\":24000,\"channels\":1,\"data\":\"{}\"}}}}\nevent: step.delta\n\n",
+                ": keep-alive: ping\n\n",
+                "id: 1\nretry: 3000\ndata:{{\"event_type\":\"step.delta\",\"delta\":{{\"type\":\"audio\",\"mime_type\":\"audio/l16\",\"sample_rate\":24000,\"channels\":1,\"data\":\"{}\"}}}}\nevent: step.delta\n\r\n",
+                "event:\n",
                 "data: {{\"event_type\":\"interaction.completed\",\n",
                 "data: \"interaction\":{{\"status\":\"completed\"}}}}\n\n"
             ),

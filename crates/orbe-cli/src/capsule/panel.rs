@@ -82,7 +82,7 @@ fn details(view: &NSView, frame: NSRect, value: &str) -> Result<Details> {
         .and_then(|v| v.downcast::<NSTextView>().ok())
         .ok_or("approval text view unavailable")?;
     text.setEditable(false);
-    text.setSelectable(true);
+    text.setSelectable(false);
     text.setDrawsBackground(false);
     text.setTextContainerInset(NSSize::new(4.0, 7.0));
     text.setString(&NSString::from_str(value));
@@ -106,6 +106,7 @@ pub(super) struct Panel {
     welcome: Option<String>,
     content: Option<Content>,
     sources: Option<(Rc<Display>, tempfile::TempDir)>,
+    last_input: std::time::Instant,
 }
 
 struct Content {
@@ -235,6 +236,7 @@ impl Panel {
             welcome,
             content: None,
             sources: None,
+            last_input: std::time::Instant::now(),
         })
     }
 
@@ -243,8 +245,19 @@ impl Panel {
         self.content = None;
     }
 
-    pub(super) fn active(&self, state: &State) -> bool {
-        state.voice.get() == Voice::Listening || self.placement.dragging()
+    pub(super) fn tick_interval(&self, state: &State, has_pending: bool) -> std::time::Duration {
+        if has_pending
+            || self.placement.dragging()
+            || matches!(state.voice.get(), Voice::Listening | Voice::Speaking)
+            || self.last_input.elapsed() < std::time::Duration::from_millis(250)
+        {
+            std::time::Duration::from_millis(16)
+        } else if !self.placement.attached || state.voice.get() == Voice::Off {
+            std::time::Duration::from_millis(100)
+        } else {
+            // Keep Carbon global-hotkey delivery snappy while trimming idle wakeups.
+            std::time::Duration::from_millis(25)
+        }
     }
 
     pub(super) fn pump(&mut self, state: &State, allow_action: bool) -> Result<Option<String>> {
@@ -255,8 +268,16 @@ impl Panel {
             self.content = None;
         }
         let web = state.displayed_web();
-        if self.placement.check_screen(&self.window) && self.placement.attached {
-            self.content = None;
+        if self.placement.check_screen(&self.window) {
+            if self.content.as_ref().is_some_and(|c| c.review.is_some()) {
+                // Keep an active approval card intact across display reattach so
+                // already-clicked buttons stay disabled and scroll position holds.
+                self.window
+                    .setFrameOrigin(self.placement.frame(self.window.frame().size).origin);
+                self.window.orderFrontRegardless();
+            } else {
+                self.content = None;
+            }
         }
         if !self
             .sources
@@ -302,6 +323,7 @@ impl Panel {
                 }
                 break;
             };
+            self.last_input = std::time::Instant::now();
             if event.windowNumber() != self.window.windowNumber()
                 || !content.mouse(&event, &self.window, &mut self.placement)
             {
