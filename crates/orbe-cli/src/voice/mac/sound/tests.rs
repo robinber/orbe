@@ -93,3 +93,29 @@ fn conversion_preserves_duration_and_flushes_the_final_syllable() -> Result<()> 
     }
     Ok(())
 }
+
+#[test]
+fn stream_error_classification_allows_bluetooth_rate_switches_and_xruns_but_faults_disconnects() {
+    let failed = AtomicBool::new(false);
+    let rate_changed = AtomicBool::new(false);
+
+    record_stream_error(cpal::ErrorKind::StreamInvalidated, &failed, &rate_changed);
+    assert!(!failed.load(Ordering::Relaxed));
+    assert!(rate_changed.swap(false, Ordering::AcqRel));
+
+    record_stream_error(cpal::ErrorKind::Xrun, &failed, &rate_changed);
+    assert!(!failed.load(Ordering::Relaxed));
+    assert!(!rate_changed.load(Ordering::Acquire));
+
+    for kind in [
+        cpal::ErrorKind::DeviceNotAvailable,
+        cpal::ErrorKind::PermissionDenied,
+        cpal::ErrorKind::BackendError,
+        cpal::ErrorKind::DeviceChanged,
+    ] {
+        failed.store(false, Ordering::Relaxed);
+        record_stream_error(kind, &failed, &rate_changed);
+        assert!(failed.load(Ordering::Relaxed), "{kind:?} must fault");
+        assert!(!rate_changed.load(Ordering::Acquire));
+    }
+}

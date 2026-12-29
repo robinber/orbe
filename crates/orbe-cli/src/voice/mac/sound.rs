@@ -40,9 +40,27 @@ pub(super) struct Devices {
     generation: u32,
     active: Arc<AtomicU32>,
     failed: Arc<AtomicBool>,
+    input_rate_changed: Arc<AtomicBool>,
+    output_rate_changed: Arc<AtomicBool>,
 }
 
 type Setup<T> = std::result::Result<T, &'static str>;
+
+fn record_stream_error(kind: cpal::ErrorKind, failed: &AtomicBool, rate_changed: &AtomicBool) {
+    match kind {
+        // CoreAudio AUHAL adapts to Bluetooth A2DP <-> HFP sample-rate switches
+        // via an internal AudioConverter, while cpal's DisconnectManager pauses
+        // the stream and emits StreamInvalidated. check() resumes it if active.
+        cpal::ErrorKind::StreamInvalidated => rate_changed.store(true, Ordering::Release),
+        // Transient CoreAudio kAudioDeviceProcessorOverload during profile switches
+        // or heavy CPU load does not invalidate the stream; capture ring overruns
+        // are tracked directly by mix().
+        cpal::ErrorKind::Xrun => {}
+        // Device disconnection (DeviceNotAvailable) and all other errors stay fatal
+        // so unplugged headphones never silently reroute audio to built-in speakers.
+        _ => failed.store(true, Ordering::Relaxed),
+    }
+}
 
 impl Devices {
     pub(super) fn open() -> Setup<Self> {
@@ -56,10 +74,13 @@ impl Devices {
             .config();
         let source_rate = rate(&source)?;
         let failed = Arc::new(AtomicBool::new(false));
-        // A flag only reports failure. The ring publishes its own samples.
-        let error = || {
+        let input_rate_changed = Arc::new(AtomicBool::new(false));
+        let output_rate_changed = Arc::new(AtomicBool::new(false));
+        // Flags only report stream state. The rings publish their own samples.
+        let error = |rate_changed: &Arc<AtomicBool>| {
             let failed = Arc::clone(&failed);
-            move |_: cpal::Error| failed.store(true, Ordering::Relaxed)
+            let rate_changed = Arc::clone(rate_changed);
+            move |err: cpal::Error| record_stream_error(err.kind(), &failed, &rate_changed)
         };
         let (mut writer, capture) = RingBuffer::new(source_rate / 2);
         let channels = source.channels;
@@ -72,7 +93,7 @@ impl Devices {
                         overrun.store(true, Ordering::Relaxed);
                     }
                 },
-                error(),
+                error(&input_rate_changed),
                 Some(OPEN_TIMEOUT),
             )
             .map_err(|_| "could not prepare microphone")?;
@@ -100,7 +121,7 @@ impl Devices {
                 move |frames: &mut [f32], _| {
                     render(frames, channels, &mut reader, &output_generation);
                 },
-                error(),
+                error(&output_rate_changed),
                 Some(OPEN_TIMEOUT),
             )
             .map_err(|_| "could not prepare speaker")?;
@@ -113,6 +134,8 @@ impl Devices {
             capture_chunk: capture_chunk(source_rate),
             playback,
             failed,
+            input_rate_changed,
+            output_rate_changed,
             generation: 0,
             active,
             microphone: Converter::new(source.sample_rate, MIC_RATE),
@@ -129,7 +152,7 @@ impl Devices {
             return Err("microphone stopped delivering samples".into());
         }
         let empty = self.queued() == 0;
-        let mut paused = false;
+        let mut stream_changed = false;
         match &mut self.output_state {
             OutputState::Idle => {}
             OutputState::Playing { empty_since } => {
@@ -143,7 +166,7 @@ impl Devices {
                     } else {
                         self.output.pause()?;
                         self.output_state = OutputState::Idle;
-                        paused = true;
+                        stream_changed = true;
                     }
                 }
             }
@@ -153,7 +176,7 @@ impl Devices {
                     if since.elapsed() >= OUTPUT_TAIL {
                         self.output.pause()?;
                         self.output_state = OutputState::Idle;
-                        paused = true;
+                        stream_changed = true;
                     }
                 } else {
                     *empty_since = None;
@@ -163,11 +186,23 @@ impl Devices {
                 if empty {
                     self.output.pause()?;
                     self.output_state = OutputState::Idle;
-                    paused = true;
+                    stream_changed = true;
                 }
             }
         }
-        Ok(paused)
+        // Resume active streams paused by cpal's DisconnectManager during a
+        // Bluetooth A2DP <-> HFP sample-rate change.
+        if self.input_rate_changed.swap(false, Ordering::AcqRel) && self.recording() {
+            self.input.play()?;
+            stream_changed = true;
+        }
+        if self.output_rate_changed.swap(false, Ordering::AcqRel)
+            && !matches!(self.output_state, OutputState::Idle)
+        {
+            self.output.play()?;
+            stream_changed = true;
+        }
+        Ok(stream_changed)
     }
 
     fn check_fault(&self) -> Result<()> {
@@ -182,6 +217,7 @@ impl Devices {
         while self.capture.pop().is_ok() {}
         self.microphone.clear();
         self.check_fault()?;
+        self.input_rate_changed.store(false, Ordering::Release);
         self.input.play()?;
         self.recording_since = Some(Instant::now());
         Ok(())
@@ -221,6 +257,7 @@ impl Devices {
     }
 
     pub(super) fn stop(&mut self) -> Result<()> {
+        self.input_rate_changed.store(false, Ordering::Release);
         if self.recording_since.take().is_some()
             && let Err(error) = self.input.pause()
         {
@@ -286,7 +323,8 @@ impl Devices {
         let samples: Vec<_> = pcm.iter().copied().map(f32::from_sample).collect();
         let frames = self.speaker.convert(&samples, false)?;
         self.enqueue(&frames)?;
-        if matches!(self.output_state, OutputState::Idle) {
+        let resume = self.output_rate_changed.swap(false, Ordering::AcqRel);
+        if matches!(self.output_state, OutputState::Idle) || resume {
             self.output.play()?;
         }
         self.output_state = OutputState::Playing { empty_since: None };
