@@ -158,15 +158,15 @@ async fn spoken_project_checks_never_fall_back_to_the_latest_other_chat() -> Res
         ("Results for Atlas?", Some("atlas"), false),
         ("And ATLAS?", None, false),
     ] {
-        let state = local
-            .spoken_status(utterance, selector, progress, &registry)
-            .await?;
+        let replied = DelegationStatus::Current {
+            status: ChatStatus::Replied,
+            report_available: true,
+        };
         assert_eq!(
-            state,
-            Some(DelegationStatus::Current {
-                status: ChatStatus::Replied,
-                report_available: true
-            })
+            local
+                .spoken_status(utterance, selector, progress, &registry)
+                .await?,
+            Some((Some("Atlas".into()), replied))
         );
     }
     for (utterance, selector) in [
@@ -186,7 +186,56 @@ async fn spoken_project_checks_never_fall_back_to_the_latest_other_chat() -> Res
     registry.0[0] = Project::new(registry.0[0].path(), "replacement")?;
     assert_eq!(
         local.spoken_status("Atlas", None, true, &registry).await?,
-        Some(DelegationStatus::Unavailable)
+        Some((Some("Atlas".into()), DelegationStatus::Unavailable))
     );
     Ok(())
+}
+
+#[test]
+fn a_longer_spoken_name_never_selects_the_shorter_one_inside_it() {
+    let projects: Vec<String> = [
+        "/work/lexis",
+        "/work/lexis-training",
+        "/work/lexis_research",
+        "/work/a/Atlas",
+        "/work/b/Atlas",
+    ]
+    .map(String::from)
+    .into();
+    for (transcript, selector, expected) in [
+        ("Où en est lexis ?", None, "lexis"),
+        ("Où en est Lexis training ?", None, "lexis-training"),
+        ("Où en est lexis-training ?", None, "lexis-training"),
+        ("Et LEXIS RESEARCH.", None, "lexis_research"),
+        ("Lexis training ?", Some("lexis training"), "lexis-training"),
+        ("Lexis training ?", Some("Lexis-Training"), "lexis-training"),
+        ("Lexis, oui, lexis ?", Some("lexis"), "lexis"),
+        ("Le projet Lexis ?", Some("projet lexis"), "lexis"),
+        (
+            "Le projet lexis training ?",
+            Some("projet Lexis-training"),
+            "lexis-training",
+        ),
+        ("Et /work/b/Atlas ?", None, "/work/b/Atlas"),
+    ] {
+        assert_eq!(
+            spoken(&projects, transcript, selector),
+            Ok(Some(expected)),
+            "{transcript}"
+        );
+    }
+    for (transcript, selector) in [
+        ("Lexis training ?", Some("lexis")),
+        ("Le projet lexis training ?", Some("projet lexis")),
+        ("Lexis ?", Some("projet lexis")),
+        ("Lexis ?", Some("lexis-training")),
+        ("Lexis et lexis training ?", None),
+        ("Et Atlas ?", None),
+        ("Et la formation ?", Some("lexis-training")),
+    ] {
+        assert_eq!(spoken(&projects, transcript, selector), Err(CLARIFY));
+    }
+    for transcript in ["Lexistraining ?", "lexis.training ?", "lexis-training-v2 ?"] {
+        assert_eq!(spoken(&projects, transcript, None), Ok(None));
+    }
 }

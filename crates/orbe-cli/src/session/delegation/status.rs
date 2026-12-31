@@ -99,6 +99,16 @@ impl Snapshot {
         }
     }
 
+    // The project this state describes. An ambiguous one already names its own.
+    fn spoken(&self, asked: Option<&Project>) -> (Option<String>, DelegationStatus) {
+        let project = match self {
+            Self::Ambiguous(_) => None,
+            Self::Unavailable => asked,
+            Self::Found { saved, .. } => saved.project.as_ref().or(asked),
+        };
+        (project.map(|p| p.name().to_owned()), self.status())
+    }
+
     fn report(self) -> Report {
         if let Self::Ambiguous(message) = self {
             return Report::failed(message);
@@ -402,7 +412,7 @@ impl Inspection {
         selector: Option<&str>,
         replay: bool,
         source: &(impl Worktrees + ReceiptObserver),
-    ) -> std::result::Result<Option<DelegationStatus>, &'static str> {
+    ) -> std::result::Result<Option<(Option<String>, DelegationStatus)>, &'static str> {
         let paths = match (&self.assistant_home, &self.session) {
             (Some(_), Some(session)) => self
                 .store
@@ -428,7 +438,7 @@ impl Inspection {
             None
         };
         if let Some(snapshot) = self.audits(project.as_ref(), source).await {
-            return Ok(Some(snapshot.status()));
+            return Ok(Some(snapshot.spoken(project.as_ref())));
         }
         let Some(project) = project else {
             if let Some(session) = &self.session
@@ -441,7 +451,7 @@ impl Inspection {
                 return Ok(self
                     .inspect(Some(&only.turn), None, source)
                     .await
-                    .map(|s| s.status()));
+                    .map(|s| s.spoken(None)));
             }
             if !paths.is_empty() {
                 return Err(projects::CLARIFY);
@@ -452,7 +462,7 @@ impl Inspection {
             .inspect(None, Some(&project), source)
             .await
             .ok_or(projects::CLARIFY)?;
-        Ok(Some(state.status()))
+        Ok(Some(state.spoken(Some(&project))))
     }
 
     // A replay always checks the evidence again. Never read an arbitrary message

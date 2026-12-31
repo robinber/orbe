@@ -205,7 +205,7 @@ async fn a_spoken_finding_requires_the_right_registered_project_and_current_evid
     assert_eq!(read.pending_count().await, 1);
     let counts = read.spoken_status("Atlas", None, false, &source).await?;
     assert!(
-        matches!(counts, Some(crate::session::DelegationStatus::Counts(s))
+        matches!(counts, Some((_, crate::session::DelegationStatus::Counts(s)))
         if s.contains("5 tâches terminées sur 5") && !s.contains("Private"))
     );
     source.online.set(false);

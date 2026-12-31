@@ -3,7 +3,7 @@ use orbe_core::delegation::ChatStatus;
 use orbe_core::{Runtime, TurnId};
 
 use super::busy;
-use crate::session::{DelegationStatus, Inspection};
+use crate::session::{DelegationStatus, Inspection, same_name};
 use crate::{Local, Result};
 
 const MISSING: &str = "No matching recent answer is available.";
@@ -18,7 +18,7 @@ pub(super) fn project_matches(client: &Client, local: &Local, selector: Option<&
             || cwd
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.to_lowercase() == name.to_lowercase());
+                .is_some_and(|n| same_name(n, name));
     }
     true
 }
@@ -36,8 +36,12 @@ pub(super) async fn status(
         Err(reason) => Answer::notice(
             turn.map_or_else(|| reason.into(), |status| format!("{status} {reason}")),
         ),
-        Ok(Some(DelegationStatus::Counts(text))) => Answer::speech(text, None),
-        Ok(Some(state)) => Answer::notice(delegation(state)),
+        Ok(Some((_, DelegationStatus::Counts(text)))) => Answer::speech(text, None),
+        // The user can hear which project was understood.
+        Ok(Some((Some(name), state))) => {
+            Answer::notice(format!("Project {name:?}. {}", delegation(state)))
+        }
+        Ok(Some((None, state))) => Answer::notice(delegation(state)),
         Ok(None) => {
             let turn = turn.unwrap_or("Codex is idle.");
             Answer::notice(match inspection.delegation_status(None).await {

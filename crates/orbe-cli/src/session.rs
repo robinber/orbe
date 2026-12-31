@@ -12,7 +12,7 @@ use orbe_storage::{Completion, SqliteStore};
 
 use crate::{Options, Result};
 pub(crate) use delegation::status::{DelegationStatus, Inspection, Observation, ReceiptObserver};
-pub(crate) use projects::Worktrees;
+pub(crate) use projects::{Worktrees, same_name};
 
 pub(super) const ASSISTANT: &str = "Library/Application Support/Orbe/Assistant";
 
@@ -124,13 +124,15 @@ impl Local {
         let Some(Session {
             id: session,
             pending: Some(request),
+            last_displayed,
             ..
         }) = &mut self.session
         else {
             return Ok(None);
         };
+        // Only one send can be pending, so an answer already displayed ended before it.
         self.incomplete = false;
-        let found = match client.recover(request).await {
+        let found = match client.recover(request, last_displayed.as_ref()).await {
             Err(
                 orbe_codex::Error::AmbiguousHistory
                 | orbe_codex::Error::IncompleteHistory
@@ -273,6 +275,7 @@ impl Local {
         let Some(Session {
             id: session,
             pending: Some(request),
+            last_displayed,
             ..
         }) = &self.session
         else {
@@ -281,7 +284,7 @@ impl Local {
         if request.turn.is_some() || id != request.id.as_str() {
             return Err("expected the current unconfirmed request ID".into());
         }
-        let found = match client.recover(request).await {
+        let found = match client.recover(request, last_displayed.as_ref()).await {
             Err(
                 orbe_codex::Error::AmbiguousHistory
                 | orbe_codex::Error::IncompleteHistory

@@ -137,15 +137,29 @@ impl Fixture {
             .await
     }
 
+    // Answers and exact receipts never need command output.
     async fn lookup(&mut self, turns: &Value) -> Result<()> {
-        let lookup = self.receive("thread/turns/list").await?;
-        assert_eq!(
-            lookup["params"],
-            json!({
-                "threadId":"thread-1", "itemsView":"full", "sortDirection":"desc", "limit":8
-            })
-        );
-        self.reply(&lookup, json!({"data":turns, "nextCursor":null}))
+        self.list("summary", 8, turns, None).await
+    }
+
+    // An uncertain send can match any user message of a turn.
+    async fn search(&mut self, turns: &Value) -> Result<()> {
+        self.list("full", 8, turns, None).await
+    }
+
+    async fn list(
+        &mut self,
+        view: &str,
+        limit: u32,
+        turns: &Value,
+        next: Option<&str>,
+    ) -> Result<()> {
+        let list = self.receive("thread/turns/list").await?;
+        assert_eq!(list["params"]["threadId"], "thread-1");
+        assert_eq!(list["params"]["sortDirection"], "desc");
+        assert_eq!(list["params"]["itemsView"], view);
+        assert_eq!(list["params"]["limit"], limit);
+        self.reply(&list, json!({"data":turns, "nextCursor":next}))
             .await
     }
 
@@ -164,7 +178,7 @@ impl Fixture {
         assert_eq!(
             request["params"],
             json!({
-                "threadId":"thread-1","itemsView":"full","sortDirection":"desc","limit":1
+                "threadId":"thread-1","itemsView":"summary","sortDirection":"desc","limit":1
             })
         );
         Ok(request)
@@ -402,14 +416,14 @@ async fn lost_receipt_can_first_appear_at_completion() -> Result<()> {
     let done = receipt(&id);
     let mut f = Fixture::in_home(Some(home.path()), &[]).await?;
     f.history(&active).await?;
-    f.lookup(&active).await?;
+    f.search(&active).await?;
     f.send(json!({"method":"item/completed", "params":{
         "threadId":"thread-1","turnId":"t",
         "item":{"id":"a","type":"agentMessage","text":"Recovered"}
     }}))
     .await?;
     f.send(completed()).await?;
-    f.lookup(&done).await?;
+    f.search(&done).await?;
     drop(f.child.stdin.take());
     let output = f.finish().await?;
     assert!(output.status.success());
@@ -437,7 +451,7 @@ async fn unknown_send_blocks_input_until_explicit_release_of_the_current_id() ->
     let empty = json!([]);
     let mut f = Fixture::in_home(Some(home.path()), &[]).await?;
     f.history(&empty).await?;
-    f.lookup(&empty).await?;
+    f.search(&empty).await?;
     f.input(b"do not send\n/abandon stale\n").await?;
     let output = f.finish().await?;
     assert!(!output.status.success());
@@ -448,10 +462,10 @@ async fn unknown_send_blocks_input_until_explicit_release_of_the_current_id() ->
 
     let mut f = Fixture::in_home(Some(home.path()), &[]).await?;
     f.history(&empty).await?;
-    f.lookup(&empty).await?;
+    f.search(&empty).await?;
     f.input(format!("/abandon {id}\nno automatic replacement\n").as_bytes())
         .await?;
-    f.lookup(&empty).await?;
+    f.search(&empty).await?;
     let output = f.finish().await?;
     assert!(output.status.success());
     assert!(String::from_utf8(output.stderr)?.contains("Request released"));
@@ -470,16 +484,16 @@ async fn release_rechecks_history_and_recovers_a_late_receipt() -> Result<()> {
     let done = receipt(&id);
     let mut f = Fixture::in_home(Some(home.path()), &[]).await?;
     f.history(&json!([])).await?;
-    f.lookup(&json!([])).await?;
+    f.search(&json!([])).await?;
     f.input(format!("/abandon {id}\n").as_bytes()).await?;
-    f.lookup(&done).await?;
+    f.search(&done).await?;
     let output = f.finish().await?;
     assert!(!output.status.success());
     assert!(String::from_utf8(output.stderr)?.contains("now appears in history"));
 
     let mut f = Fixture::in_home(Some(home.path()), &[]).await?;
     f.history(&done).await?;
-    f.lookup(&done).await?;
+    f.search(&done).await?;
     f.input(b"/detach\n").await?;
     let output = f.finish().await?;
     assert!(output.status.success());
@@ -495,7 +509,7 @@ async fn competing_turn_between_snapshots_blocks_a_new_send() -> Result<()> {
     let mut f = Fixture::in_home(Some(home.path()), &[]).await?;
     f.history(&done).await?;
     f.input(b"do not send\n").await?;
-    f.lookup(&json!([
+    f.search(&json!([
         {"id":"other","status":"inProgress","itemsView":"full","items":[]},
         done[0]
     ]))
@@ -597,7 +611,7 @@ async fn a_failure_while_detached_is_reported_once_and_exits_with_failure() -> R
     failed[0]["status"] = json!("failed");
     let mut f = Fixture::in_home(Some(home.path()), &[]).await?;
     f.history(&failed).await?;
-    f.lookup(&failed).await?;
+    f.search(&failed).await?;
     drop(f.child.stdin.take());
     let output = f.finish().await?;
     assert_eq!(output.status.code(), Some(1));
@@ -644,7 +658,7 @@ async fn a_refused_request_never_blocks_the_next_launch_but_an_unclear_one_does(
             f.reply(&next, json!({"turn":{"id":"t","status":"inProgress"}}))
                 .await?;
         } else {
-            f.lookup(&empty).await?;
+            f.search(&empty).await?;
             f.input(b"do not send\n/detach\n").await?;
         }
         let output = f.finish().await?;
@@ -654,5 +668,85 @@ async fn a_refused_request_never_blocks_the_next_launch_but_an_unclear_one_does(
             !refused
         );
     }
+    Ok(())
+}
+
+// Reach a saved last answer followed by a request whose delivery is unknown.
+async fn lost_after_an_answer(home: &Path) -> Result<String> {
+    let mut f = Fixture::in_home(Some(home), &[]).await?;
+    f.start().await?;
+    f.input(b"first request\n").await?;
+    let request = f.receive("turn/start").await?;
+    f.reply(&request, json!({"turn":{"id":"t","status":"inProgress"}}))
+        .await?;
+    f.send(delta("thread-1", "t", "Answer")).await?;
+    f.send(completed()).await?;
+    f.input(b"lost request\n").await?;
+    let request = f.receive("turn/start").await?;
+    f.socket.close(None).await?;
+    assert!(!f.finish().await?.status.success());
+    Ok(request["params"]["clientUserMessageId"]
+        .as_str()
+        .ok_or("missing client ID")?
+        .to_owned())
+}
+
+fn bare(ids: &[&str]) -> Value {
+    ids.iter()
+        .map(|id| json!({"id":id,"status":"completed","itemsView":"notLoaded","items":[]}))
+        .collect()
+}
+
+#[tokio::test]
+async fn an_uncertain_send_in_a_long_conversation_can_be_released() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let id = lost_after_an_answer(home.path()).await?;
+    let latest = json!([{"id":"t","status":"completed","itemsView":"summary","items":[]}]);
+    let mut f = Fixture::in_home(Some(home.path()), &[]).await?;
+    f.history(&latest).await?;
+    // Older pages remain, but nothing follows the last displayed answer.
+    f.list("notLoaded", 8, &bare(&["t", "older"]), Some("more"))
+        .await?;
+    f.input(format!("/abandon {id}\n").as_bytes()).await?;
+    f.list("notLoaded", 8, &bare(&["t", "older"]), Some("more"))
+        .await?;
+    let output = f.finish().await?;
+    assert!(output.status.success());
+    let diagnostics = String::from_utf8(output.stderr)?;
+    assert!(diagnostics.contains(&format!("/abandon {id}")));
+    assert!(diagnostics.contains("Request released"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovery_reads_every_newer_turn_even_if_it_is_large_or_the_list_moves() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let id = lost_after_an_answer(home.path()).await?;
+    let turn = |id: &str, items: Value| json!([{"id":id,"status":"completed","itemsView":"full","items":items}]);
+    let mut f = Fixture::in_home(Some(home.path()), &[]).await?;
+    let latest = json!([{"id":"new","status":"completed","itemsView":"summary","items":[]}]);
+    f.history(&latest).await?;
+    f.list("notLoaded", 8, &bare(&["new", "t", "older"]), Some("more"))
+        .await?;
+    // A turn added after the first pass shifts the page. The unread one still counts.
+    let other = turn("newest", json!([{"type":"userMessage","clientId":"other"}]));
+    f.list("full", 1, &other, Some("next")).await?;
+    // The request joined a running turn, so its message is not the first one. One
+    // frame exceeds the default limit of the WebSocket library.
+    let joined = turn(
+        "new",
+        json!([
+            {"type":"userMessage","clientId":"other"},
+            {"type":"commandExecution","aggregatedOutput":"x".repeat(17 * 1024 * 1024)},
+            {"type":"userMessage","clientId":id},
+            {"type":"agentMessage","text":"Recovered"}
+        ]),
+    );
+    f.list("full", 1, &joined, Some("more")).await?;
+    f.input(b"/detach\n").await?;
+    let output = f.finish().await?;
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"Recovered\n");
+    assert!(!String::from_utf8(output.stderr)?.contains("/abandon"));
     Ok(())
 }
