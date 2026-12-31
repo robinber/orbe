@@ -31,6 +31,7 @@ pub(super) struct Devices {
     route: Route,
     input: Stream,
     recording_since: Option<Instant>,
+    delivered: bool,
     capture: Consumer<f32>,
     capture_chunk: usize,
     microphone: Converter,
@@ -171,6 +172,7 @@ impl Devices {
             input,
             output,
             recording_since: None,
+            delivered: false,
             output_state: OutputState::Idle,
             capture,
             capture_chunk: capture_chunk(source_rate),
@@ -269,11 +271,17 @@ impl Devices {
         self.input_rate_changed.store(false, Ordering::Release);
         self.input.play()?;
         self.recording_since = Some(Instant::now());
+        self.delivered = false;
         Ok(())
     }
 
     pub(super) fn recording(&self) -> bool {
         self.recording_since.is_some()
+    }
+
+    /// The microphone has started and its first sound was read.
+    pub(super) fn listening(&self) -> bool {
+        self.recording() && self.delivered
     }
 
     pub(super) fn speaking(&self) -> bool {
@@ -329,6 +337,7 @@ impl Devices {
         let mono = self.microphone.convert(&frames, finish)?;
         if !finish {
             self.recording_since = Some(Instant::now());
+            self.delivered = true;
         }
         Ok((!mono.is_empty()).then(|| {
             mono.into_iter()

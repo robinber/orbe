@@ -1,6 +1,7 @@
 //! Push-to-talk with background agents. Live chooses the tools, the desk runs them.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::io::{self, Write};
 
 use serde_json::Value;
@@ -128,6 +129,7 @@ async fn press<L: Live>(
         &speaker,
         &extend,
         desk,
+        port,
         &mut heard,
     );
     let exchange = async {
@@ -159,10 +161,39 @@ async fn press<L: Live>(
 }
 
 const CLOSE_LIMIT: time::Duration = time::Duration::from_secs(2);
+const FIRST_LIMIT: time::Duration = time::Duration::from_secs(10);
 const CALLS: usize = 16;
 const CONFIRM: &str = "not sent, ask the user to say this again as a new request";
 // Stands in for the reply in later presses, which could otherwise obey it.
 const QUOTED: &str = "J'ai lu à voix haute ce qu'un agent a écrit.";
+
+/// How much sound a press carried, to tell a silent microphone from a silent service.
+#[derive(Default)]
+struct Sound {
+    samples: usize,
+    peak: u16,
+}
+
+impl Sound {
+    fn add(&mut self, pcm: &[i16]) {
+        self.samples += pcm.len();
+        let peak = pcm.iter().map(|sample| sample.unsigned_abs()).max();
+        self.peak = self.peak.max(peak.unwrap_or_default());
+    }
+}
+
+impl fmt::Display for Sound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let tenths = self.samples / 1_600;
+        let peak = u32::from(self.peak) * 100 / 32_768;
+        write!(
+            f,
+            "{}.{} s of sound, peak {peak} %",
+            tenths / 10,
+            tenths % 10
+        )
+    }
+}
 
 /// What one press may still do.
 #[derive(Default)]
@@ -199,6 +230,7 @@ async fn exchange<L: Live>(
     speaker: &Sender<Playback>,
     extend: &watch::Sender<Option<time::Duration>>,
     desk: &Desk,
+    port: &Port,
     heard: &mut Option<Exchange>,
 ) -> Result<Option<L>> {
     // A key tap without samples must not open a session or prompt for a key.
@@ -209,15 +241,28 @@ async fn exchange<L: Live>(
         .await
         .map_err(|_| "voice connection timed out")??;
     live.send(Outgoing::Start).await?;
+    let mut sound = Sound::default();
+    sound.add(&first);
     live.send(Outgoing::Samples(first)).await?;
     while let Some(pcm) = mic.recv().await {
+        sound.add(&pcm);
         live.send(Outgoing::Samples(pcm)).await?;
     }
     live.send(Outgoing::End).await?;
     let mut reply = String::new();
     let mut gate = Gate::default();
+    // A press without words can get no event at all.
+    let Ok(first) = timeout(FIRST_LIMIT, live.next()).await else {
+        port.capsule.nothing_heard();
+        writeln!(
+            io::stderr(),
+            "Nothing heard in {sound}. Hold the key and speak again."
+        )?;
+        return Ok(Some(live));
+    };
+    let mut event = first?;
     loop {
-        match live.next().await? {
+        match event {
             Heard::Samples(pcm) => speaker.send(Playback::Samples(pcm, None)).await?,
             Heard::User(text) => {
                 writeln!(io::stderr(), "Voice heard {text:?}")?;
@@ -230,10 +275,7 @@ async fn exchange<L: Live>(
                     entry.spoken(if gate.quoted { QUOTED } else { &reply });
                 }
             }
-            Heard::Call { id, name, tool } => {
-                if !gate.is_new(&id)? {
-                    continue;
-                }
+            Heard::Call { id, name, tool } if gate.is_new(&id)? => {
                 let tool = tool.and_then(|tool| gate.admit(tool));
                 let read = match &tool {
                     Ok(Tool::Read(task)) => Some(*task),
@@ -252,8 +294,10 @@ async fn exchange<L: Live>(
                 }
                 extend.send_replace(Some(RESPONSE_LIMIT));
             }
+            Heard::Call { .. } => {}
             Heard::Idle => return Ok(Some(live)),
         }
+        event = live.next().await?;
     }
 }
 

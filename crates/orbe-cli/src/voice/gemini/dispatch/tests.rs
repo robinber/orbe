@@ -197,7 +197,7 @@ enum Want {
     OrcaMessage(usize),
 }
 
-const PHRASES: [Phrase; 39] = [
+const PHRASES: [Phrase; 40] = [
     Phrase("Salut, ça va ?", &[]),
     Phrase("Combien font six fois neuf ?", &[]),
     Phrase("Comment on dit bonne nuit en espagnol ?", &[]),
@@ -296,6 +296,7 @@ const PHRASES: [Phrase; 39] = [
         &[Want::On("lexis")],
     ),
     Phrase("Passe sur le projet Bloop.", &[Want::Choose("bloop")]),
+    Phrase("Sur Lexis.", &[Want::Choose("lexis")]),
     Phrase(
         "Maintenant on travaille sur Cépalis. Demande à Codex de vérifier les tests.",
         &[Want::Choose("cepalis"), Want::On("cepalis")],
