@@ -20,7 +20,7 @@ const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 pub(super) struct Rpc {
     socket: WebSocketStream<UnixStream>,
     next_id: u64,
-    pending: VecDeque<Value>,
+    pending: VecDeque<(Value, usize)>,
     buffered_bytes: usize,
 }
 
@@ -103,15 +103,12 @@ impl Rpc {
     }
 
     fn buffer(&mut self, message: Value, bytes: usize) -> Result<(), Error> {
-        // Bound each backlog across successive RPCs until delivery catches up.
-        if self.pending.is_empty() {
-            self.buffered_bytes = 0;
-        }
+        // Bound the live unread backlog across successive RPCs.
         if bytes > MAX_BACKLOG - self.buffered_bytes || self.pending.len() >= 1024 {
             return Err(Error::Overflow);
         }
         self.buffered_bytes += bytes;
-        self.pending.push_back(message);
+        self.pending.push_back((message, bytes));
         Ok(())
     }
 
@@ -129,7 +126,7 @@ impl Rpc {
     }
 
     pub(super) fn queued(&self) -> impl Iterator<Item = &Value> {
-        self.pending.iter()
+        self.pending.iter().map(|(message, _)| message)
     }
 
     pub(super) async fn reply(&mut self, id: Value, result: Value) -> Result<(), Error> {
@@ -137,11 +134,26 @@ impl Rpc {
     }
 
     pub(super) async fn next(&mut self) -> Result<Value, Error> {
-        if let Some(message) = self.pending.pop_front() {
+        if let Some((message, bytes)) = self.pending.pop_front() {
+            self.buffered_bytes -= bytes;
             return Ok(message);
         }
         let (message, _) = self.read().await?;
         Ok(message)
+    }
+
+    #[cfg(test)]
+    fn push(&mut self, message: Value) {
+        let bytes = message.to_string().len();
+        self.buffered_bytes += bytes;
+        self.pending.push_back((message, bytes));
+    }
+
+    #[cfg(test)]
+    fn extend(&mut self, messages: impl IntoIterator<Item = Value>) {
+        for message in messages {
+            self.push(message);
+        }
     }
 }
 
@@ -178,12 +190,13 @@ mod tests {
                 buffered_bytes: 0,
             },
             conversation,
-            resumed_assistant: None,
+            resumed_context: None,
             approvals: Approvals::default(),
             terminal_seen: false,
             rejoined: false,
             streamed_items: HashSet::new(),
             line_item: None,
+            checked: None,
         };
         Ok((client, peer))
     }
@@ -197,8 +210,9 @@ mod tests {
         let thread = ThreadId::new("thread")?;
         client.conversation = Conversation::new(thread.clone(), workspace.clone());
         client.conversation.begin(&thread, TurnId::new("turn")?)?;
-        client.approvals = Approvals::finder(home, &workspace, &home.join("orbe-cli/socket"))?;
-        client.rpc.pending.push_back(json!({
+        let socket = home.join("orbe-cli/socket");
+        client.approvals = Approvals::reviewed(home, &workspace, &socket, workspace.parent())?;
+        client.rpc.push(json!({
             "id":7, "method":"item/permissions/requestApproval",
             "params":{"threadId":"thread","turnId":"turn","itemId":"permission","environmentId":"local",
                 "cwd":workspace,"reason":"Fix a second project","permissions":{"fileSystem":{"write":[project]}}}
@@ -217,7 +231,7 @@ mod tests {
 
         let (mut client, peer) = fixture().await?;
         let mut server = WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
-        client.rpc.pending.push_back(request(7));
+        client.rpc.push(request(7));
         assert!(matches!(client.next_event().await?, Event::ApprovalPending));
         let id = client.approvals().first().unwrap().id.clone();
         assert!(client.next_event().now_or_never().is_none());
@@ -245,7 +259,7 @@ mod tests {
     async fn stale_controls_and_queued_resolutions_cannot_send() -> Result<(), Error> {
         let (mut client, peer) = fixture().await?;
         let turn = TurnId::new("turn")?;
-        client.rpc.pending.extend([
+        client.rpc.extend([
             request(1),
             json!({"method":"serverRequest/resolved","params":{"threadId":"thread","requestId":1}}),
             request(2),
@@ -272,12 +286,9 @@ mod tests {
         ));
         assert!(client.approvals().is_empty());
         assert!(matches!(client.next_event().await?, Event::ApprovalPending));
-        client
-            .rpc
-            .pending
-            .push_back(json!({"method":"turn/completed","params":{
-                "threadId":"thread","turn":{"id":"turn","status":"interrupted"}
-            }}));
+        client.rpc.push(json!({"method":"turn/completed","params":{
+            "threadId":"thread","turn":{"id":"turn","status":"interrupted"}
+        }}));
         assert!(matches!(
             client.interrupt(&turn).await,
             Err(Error::Conversation(ConversationError::StaleTurn))
@@ -297,10 +308,7 @@ mod tests {
             foreign["params"][field] = json!("unrelated");
             foreign["params"]["command"] = json!("other command");
             let (mut client, _peer) = fixture().await?;
-            client
-                .rpc
-                .pending
-                .extend([request(7), foreign.clone(), request(8)]);
+            client.rpc.extend([request(7), foreign.clone(), request(8)]);
             assert!(matches!(client.next_event().await?, Event::ApprovalPending));
             let token = client
                 .approvals()
@@ -315,7 +323,7 @@ mod tests {
             ));
 
             let (mut client, _peer) = fixture().await?;
-            client.rpc.pending.extend([
+            client.rpc.extend([
                 foreign,
                 request(7),
                 json!({"method":"turn/completed","params":{"threadId":"thread",
@@ -334,7 +342,7 @@ mod tests {
         let (mut client, peer) = fixture().await?;
         let mut server = WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
         let turn = TurnId::new("turn")?;
-        client.rpc.pending.push_back(request(7));
+        client.rpc.push(request(7));
         assert!(matches!(client.next_event().await?, Event::ApprovalPending));
         let token = client
             .approvals()
@@ -362,7 +370,7 @@ mod tests {
             client.interrupt(&turn).await,
             Err(Error::Conversation(ConversationError::StaleTurn))
         ));
-        client.rpc.pending.extend([
+        client.rpc.extend([
             request(8),
             json!({"method":"turn/completed","params":{"threadId":"thread","turn":finished}}),
         ]);
@@ -384,7 +392,7 @@ mod tests {
 
         let (mut client, peer) = fixture().await?;
         let mut server = WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
-        client.rpc.pending.extend([tool(1), tool(1)]);
+        client.rpc.extend([tool(1), tool(1)]);
         assert!(matches!(client.next_event().await?, Event::ApprovalPending));
         let id = client.approvals().first().unwrap().id.clone();
         let proposal = client.orca_call(&id)?.clone();
@@ -415,7 +423,7 @@ mod tests {
         );
 
         let (mut resumed, _peer) = fixture().await?;
-        resumed.rpc.pending.push_back(tool(2));
+        resumed.rpc.push(tool(2));
         assert!(matches!(
             resumed.next_event().await?,
             Event::ApprovalPending
@@ -435,7 +443,7 @@ mod tests {
         foreign["params"]["threadId"] = json!("foreign");
         let mut malformed = tool(2);
         malformed["params"]["namespace"] = json!("not-local");
-        client.rpc.pending.extend([foreign, malformed]);
+        client.rpc.extend([foreign, malformed]);
         let Event::UnsupportedTool(id) = client.next_event().await? else {
             return Err(Error::Protocol);
         };
@@ -454,7 +462,7 @@ mod tests {
     #[tokio::test]
     async fn competing_callbacks_for_one_call_block_execution() -> Result<(), Error> {
         let (mut client, _peer) = fixture().await?;
-        client.rpc.pending.extend([tool(1), tool(2)]);
+        client.rpc.extend([tool(1), tool(2)]);
         assert!(matches!(client.next_event().await?, Event::ApprovalPending));
         let id = &client.approvals().first().unwrap().id;
         assert!(matches!(client.orca_call(id), Err(Error::StaleApproval)));
@@ -478,7 +486,7 @@ mod tests {
         ] {
             let (mut client, peer) = fixture().await?;
             let mut server = WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
-            client.rpc.pending.push_back(tool(7));
+            client.rpc.push(tool(7));
             assert!(matches!(client.next_event().await?, Event::ApprovalPending));
             let id = client.approvals().first().unwrap().id.clone();
             let call = client.orca_call(&id)?.call.clone();
@@ -510,7 +518,7 @@ mod tests {
 
         let (mut client, peer) = fixture().await?;
         let mut server = WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
-        client.rpc.pending.push_back(tool(7));
+        client.rpc.push(tool(7));
         assert!(matches!(client.next_event().await?, Event::ApprovalPending));
         let id = client.approvals().first().unwrap().id.clone();
         let call = client.orca_call(&id)?.call.clone();
@@ -567,6 +575,89 @@ mod tests {
         ] {
             assert!(!Client::refused(&error));
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn buffered_bytes_tracks_live_backlog_across_partial_drains() -> Result<(), Error> {
+        let (mut client, _peer) = fixture().await?;
+        client
+            .rpc
+            .buffer(json!({"method": "m0"}), 3 * 1024 * 1024)?;
+        for index in 1..10 {
+            client
+                .rpc
+                .buffer(json!({"method": format!("m{index}")}), 3 * 1024 * 1024)?;
+            let _ = client.rpc.next().await?;
+            assert_eq!(client.rpc.buffered_bytes, 3 * 1024 * 1024);
+        }
+        assert!(matches!(
+            client.rpc.buffer(json!({"method": "big"}), 6 * 1024 * 1024),
+            Err(Error::Overflow)
+        ));
+        let _ = client.rpc.next().await?;
+        assert_eq!(client.rpc.buffered_bytes, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resolved_approval_ids_evict_fifo_while_open_floods_still_overflow() -> Result<(), Error>
+    {
+        let (mut client, _peer) = fixture().await?;
+        for id in 0..1100 {
+            assert!(!client.approvals.resolve(&json!(id))?);
+        }
+        assert!(client.approvals.resolve(&json!(1100)).is_ok());
+
+        let (mut flooded, _peer) = fixture().await?;
+        let turn = TurnId::new("turn")?;
+        for id in 0..1024_u32 {
+            assert!(
+                flooded
+                    .approvals
+                    .register(&request(id), &turn, std::path::Path::new("/project"))?
+                    .is_some()
+            );
+        }
+        assert!(matches!(
+            flooded
+                .approvals
+                .register(&request(1024), &turn, std::path::Path::new("/project")),
+            Err(Error::Overflow)
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recover_with_observing_active_turn_does_not_fail_on_older_match() -> Result<(), Error>
+    {
+        use futures_util::SinkExt;
+        use orbe_core::storage::{PendingRequest, RequestId};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let (mut client, peer) = fixture().await?;
+        let mut server = WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
+        let reply = json!({"id": 1, "result": {
+            "data": [
+                {"id": "turn", "status": "inProgress", "itemsView": "full", "items": []},
+                {"id": "older", "status": "completed", "itemsView": "full", "items": [
+                    {"type": "userMessage", "clientId": "intent"},
+                    {"type": "agentMessage", "text": "Done."}
+                ]}
+            ],
+            "nextCursor": null
+        }});
+        server.send(Message::text(reply.to_string())).await?;
+        let pending = PendingRequest {
+            id: RequestId::new("intent")?,
+            turn: None,
+        };
+        let found = client.recover(&pending, None).await?.unwrap();
+        assert_eq!(found.id.as_str(), "older");
+        assert_eq!(
+            client.conversation.active_turn().map(TurnId::as_str),
+            Some("turn")
+        );
         Ok(())
     }
 }

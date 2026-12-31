@@ -49,8 +49,14 @@ pub(super) fn spoken<'a>(
         if nested(span) {
             continue;
         }
+        // A selector can carry more words than the name, such as "projet Atlas".
         if heard.is_some_and(|(other, _)| other != index)
-            || selector.is_some_and(|s| s != *target && !same_name(s, name))
+            || selector.is_some_and(|s| {
+                s != *target
+                    && !same_name(s, name)
+                    && (mentions(transcript, s, same_letter).is_empty()
+                        || mentions(s, name, same_letter).is_empty())
+            })
         {
             return Err(CLARIFY);
         }
@@ -147,6 +153,21 @@ pub(super) fn candidates(projects: &[Project]) -> String {
     )
 }
 
+// Explicit orchestrations in a project CLI use the same local registry as Finder.
+// The CLI can only ask for its own working directory.
+pub(super) async fn cli_project(
+    source: &impl Worktrees,
+    workspace: &Path,
+) -> Result<Project, &'static str> {
+    let home = super::home().map_err(|_| "Cannot verify the home directory.")?;
+    let path = workspace
+        .to_str()
+        .ok_or("Cannot verify the project path.")?;
+    resolve(source, &home, path)
+        .await
+        .map_err(|_| "Cannot verify this project in Orca. No assignment sent.")
+}
+
 pub(super) async fn resolve(
     source: &impl Worktrees,
     home: &Path,
@@ -160,6 +181,25 @@ pub(super) async fn resolve(
     let projects = registered(source, home).await.map_err(|error| {
         format!("Cannot verify the complete Orca project list ({error}). Ask the user to check Orca. No assignment sent. Do not retry.")
     })?;
+    unique(&projects, selector)
+}
+
+// Include registered projects without an assignment. A different project's
+// report cannot answer a request just because it is the only one on file.
+pub(super) async fn spoken_project(
+    source: &impl Worktrees,
+    home: &Path,
+    transcript: &str,
+    selector: Option<&str>,
+) -> Result<Option<Project>, &'static str> {
+    let projects = registered(source, home).await.map_err(|_| CLARIFY)?;
+    let paths: Vec<_> = projects.iter().map(|p| p.path().to_owned()).collect();
+    spoken(&paths, transcript, selector)?
+        .map(|name| unique(&projects, name).map_err(|_| CLARIFY))
+        .transpose()
+}
+
+fn unique(projects: &[Project], selector: &str) -> Result<Project, String> {
     let name = selector.to_lowercase();
     let matches: Vec<_> = projects
         .iter()
@@ -168,7 +208,7 @@ pub(super) async fn resolve(
         .collect();
     let [project] = matches.as_slice() else {
         let choices = if matches.is_empty() {
-            &projects
+            projects
         } else {
             &matches
         };

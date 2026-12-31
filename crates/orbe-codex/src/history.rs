@@ -132,6 +132,36 @@ impl Client {
         Ok(history)
     }
 
+    /// Read a specific reply from this thread without rejoining or finishing a turn.
+    ///
+    /// # Errors
+    ///
+    /// Rejects duplicate matches, invalid responses and incomplete searches
+    /// after 32 pages. A missing reply is never replaced with a newer one.
+    pub async fn result(&mut self, expected: &TurnId) -> Result<Option<History>, Error> {
+        let mut cursor = None;
+        for _ in 0..MAX_PAGES {
+            let page = self.page(SUMMARY, PAGE_SIZE, cursor.as_deref()).await?;
+            let mut found = None;
+            for turn in page["data"].as_array().ok_or(Error::Protocol)? {
+                if string(&turn["id"])? == expected.as_str() {
+                    if found.is_some() {
+                        return Err(Error::AmbiguousHistory);
+                    }
+                    found = Some(History::parse(turn)?);
+                }
+            }
+            if found.is_some() {
+                return Ok(found);
+            }
+            cursor = next_cursor(&page)?;
+            if cursor.is_none() {
+                return Ok(None);
+            }
+        }
+        Err(Error::IncompleteHistory)
+    }
+
     pub(super) async fn restore(&mut self) -> Result<Option<History>, Error> {
         let page = self.page(SUMMARY, 1, None).await?;
         let Some(turn) = page["data"].as_array().ok_or(Error::Protocol)?.first() else {
@@ -219,7 +249,7 @@ impl Client {
                 if history.status == Status::InProgress {
                     self.conversation.begin(&thread, history.id.clone())?;
                     self.rejoined = true;
-                } else if self.conversation.active_turn().is_some() {
+                } else if self.conversation.active_turn() == Some(&history.id) {
                     self.finish(&thread, &history.id)?;
                 }
             }

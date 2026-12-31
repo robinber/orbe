@@ -1,4 +1,4 @@
-//! Finder accepts a single folder grant. Never echo a server-supplied profile.
+//! Accept a single folder grant. Never echo a server-supplied profile.
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -9,21 +9,34 @@ use serde_json::{Value, json};
 use super::{Approval, Decision, Error, unsafe_character};
 use crate::{OrcaAction, orca};
 
-pub(super) struct Finder {
+// Code placed here runs outside any project, at login or from PATH.
+const SYSTEM: [&str; 3] = ["/Applications", "/opt/homebrew", "/usr/local"];
+const LIBRARY: [&str; 4] = [
+    "Library/Application Support",
+    "Library/Keychains",
+    "Library/LaunchAgents",
+    "Library/Preferences",
+];
+
+pub(super) struct Grants {
+    home: PathBuf,
     protected: Vec<PathBuf>,
     local_turn: Option<TurnId>,
     requested: bool,
 }
 
-impl Finder {
-    pub(super) fn new(home: &Path, workspace: &Path, socket: &Path) -> Result<Self, Error> {
-        let mut protected = vec![
-            workspace.parent().ok_or(Error::Mismatch)?.to_owned(),
-            socket.parent().ok_or(Error::Mismatch)?.canonicalize()?,
-            home.join(".orbe"),
-            home.join(".codex"),
-            home.join("Library/Application Support/Codex"),
-        ];
+impl Grants {
+    pub(super) fn new(
+        home: &Path,
+        workspace: &Path,
+        socket: &Path,
+        private: Option<&Path>,
+    ) -> Result<Self, Error> {
+        let mut protected = vec![socket.parent().ok_or(Error::Mismatch)?.canonicalize()?];
+        protected.extend(private.map(Path::to_owned));
+        protected.extend(SYSTEM.map(PathBuf::from));
+        protected.extend(LIBRARY.map(|path| home.join(path)));
+        protected.extend([".codex", ".orbe"].map(|path| home.join(path)));
         if let Some(path) = std::env::var_os("CODEX_HOME") {
             protected.push(workspace.join(path));
         }
@@ -33,10 +46,26 @@ impl Finder {
             }
         }
         Ok(Self {
+            home: home.to_owned(),
             protected,
             local_turn: None,
             requested: false,
         })
+    }
+
+    // Hidden folders in the home directory hold keys, shell setup and tools on PATH.
+    fn is_protected(&self, path: &Path) -> bool {
+        let hidden = path.strip_prefix(&self.home).is_ok_and(|inside| {
+            inside
+                .iter()
+                .next()
+                .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
+        });
+        hidden
+            || self
+                .protected
+                .iter()
+                .any(|root| root.starts_with(path) || path.starts_with(root))
     }
 
     pub(super) fn started(&mut self, turn: &TurnId) {
@@ -48,7 +77,9 @@ impl Finder {
         approval.can_accept = false;
         match message["method"].as_str() {
             Some("item/permissions/requestApproval") => {
-                if !self.requested && self.local_turn.as_ref() == Some(&approval.turn) {
+                if (!self.requested || approval.revised())
+                    && self.local_turn.as_ref() == Some(&approval.turn)
+                {
                     approval.write = self.write(&message["params"], workspace);
                 }
                 self.requested = true;
@@ -67,7 +98,7 @@ impl Finder {
                 .as_ref()
                 .is_some_and(|p| p.action != OrcaAction::Status) =>
             {
-                if self.requested {
+                if self.requested && !approval.revised() {
                     approval.refusal = Some(orca::result(
                         false,
                         "A decision was already requested. Do not retry.",
@@ -110,12 +141,7 @@ impl Finder {
             return None;
         }
         let path = Path::new(path);
-        if !path.is_absolute()
-            || self
-                .protected
-                .iter()
-                .any(|root| root.starts_with(path) || path.starts_with(root))
-        {
+        if !path.is_absolute() || self.is_protected(path) {
             return None;
         }
         Some(Write {
@@ -182,6 +208,7 @@ fn denied() -> Value {
     json!({"permissions":{}, "scope":"turn"})
 }
 
+#[derive(Clone)]
 pub(super) struct Write {
     path: PathBuf,
     identity: (u64, u64),
@@ -191,6 +218,16 @@ pub(super) struct Write {
 impl Write {
     pub(super) fn preview(&self) -> (&Path, &str) {
         (&self.path, &self.reason)
+    }
+
+    pub(super) fn refresh(&mut self) -> bool {
+        if let Some(current) = identity(&self.path)
+            && self.identity != current
+        {
+            self.identity = current;
+            return true;
+        }
+        false
     }
 
     pub(super) fn reply(&self, decision: Decision) -> Value {
@@ -243,11 +280,12 @@ mod tests {
     }
 
     #[test]
-    fn finder_rejects_protected_paths_and_ambiguous_requests() -> Result<(), Error> {
+    fn grants_reject_protected_paths_and_ambiguous_requests() -> Result<(), Error> {
         let project = std::env::current_dir()?.canonicalize()?;
         let home = project.parent().unwrap();
         let workspace = home.join("Library/Application Support/Orbe/Assistant");
-        let finder = Finder::new(home, &workspace, &home.join("orbe-cli/socket"))?;
+        let socket = home.join("orbe-cli/socket");
+        let finder = Grants::new(home, &workspace, &socket, workspace.parent())?;
         let params = json!({"itemId":"id","environmentId":"local","cwd":workspace,
             "reason":"Fix a test","permissions":{"fileSystem":{"write":[project]}}});
         assert!(finder.write(&params, &workspace).is_some());
@@ -257,6 +295,11 @@ mod tests {
             &workspace,
             &home.join(".codex"),
             &home.join(".orbe"),
+            &home.join(".ssh"),
+            &home.join(".config/nvim"),
+            &home.join(".local/bin"),
+            &home.join("Library/LaunchAgents"),
+            Path::new("/opt/homebrew/bin"),
             &home.join("orbe-cli"),
             &project.join(".."),
             &project.join("Cargo.toml"),
@@ -275,6 +318,33 @@ mod tests {
             let mut request = params.clone();
             request[key] = value;
             assert!(finder.write(&request, &workspace).is_none(), "{key}");
+        }
+        Ok(())
+    }
+    #[test]
+    fn protected_folders_are_refused_even_when_they_exist() -> Result<(), Error> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().canonicalize()?;
+        let project = home.join("project");
+        let refused = [".ssh", ".config/nvim", ".local/bin", "Library/LaunchAgents"]
+            .map(|path| home.join(path));
+        std::fs::create_dir(&project)?;
+        for path in &refused {
+            std::fs::create_dir_all(path)?;
+        }
+        std::fs::create_dir(home.join(".orbe"))?;
+        let grants = Grants::new(&home, &project, &home.join(".orbe/socket"), None)?;
+        let ask = |path: &Path| {
+            grants.write(
+                &json!({"itemId":"id","environmentId":"local","cwd":project,
+                    "reason":"Fix a test","permissions":{"fileSystem":{"write":[path]}}}),
+                &project,
+            )
+        };
+        assert!(ask(&project).is_some());
+        assert!(ask(&home).is_none());
+        for path in &refused {
+            assert!(ask(path).is_none(), "{}", path.display());
         }
         Ok(())
     }

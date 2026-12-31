@@ -25,7 +25,7 @@ async fn upgrades_v1_without_losing_an_open_request_and_recovers_the_chat() -> R
     sqlx::raw_sql(include_str!("../../migrations/0001.sql"))
         .execute(&pool)
         .await?;
-    let old = SqliteStore { pool };
+    let old = SqliteStore { pool, voice: None };
     let (session, parent) = old.record_intent(&project).await?;
     let turn = TurnId::new("turn")?;
     old.acknowledge(&session, &parent, &turn).await?;
@@ -79,7 +79,15 @@ async fn upgrades_v1_without_losing_an_open_request_and_recovers_the_chat() -> R
             "status",
             "observed_at",
             "project",
-            "instance_id"
+            "instance_id",
+            "tracked",
+            "report",
+            "run_id",
+            "total",
+            "completed",
+            "failed",
+            "blocked",
+            "progress_at"
         ]
     );
     Ok(())
@@ -99,7 +107,7 @@ async fn upgrades_v2_without_reassigning_an_uncertain_chat() -> Result<(), Error
     ] {
         sqlx::raw_sql(migration).execute(&pool).await?;
     }
-    let old = SqliteStore { pool };
+    let old = SqliteStore { pool, voice: None };
     let (session, request) = old.record_intent(&cwd).await?;
     old.acknowledge(&session, &request, &TurnId::new("turn")?)
         .await?;
@@ -442,5 +450,181 @@ async fn an_unsent_call_stays_claimed_and_cannot_acquire_a_late_chat() -> Result
             .begin_delegation(&session, &parent, &turn, &call, Target::New)
             .await,
     );
+    Ok(())
+}
+
+async fn record_two_assignments(
+    store: &SqliteStore,
+    conversation: &Conversation,
+) -> Result<ChatId, Error> {
+    let workspace = Project::new("/Atlas", "instance")?;
+    let chat = ChatId::new("same")?;
+    for name in ["first", "second"] {
+        let (id, parent) = store.record_intent(conversation).await?;
+        let turn = TurnId::new(name)?;
+        let call = CallId::new(name)?;
+        let receipt = ReceiptId::new(name)?;
+        store.acknowledge(&id, &parent, &turn).await?;
+        let target = if name == "first" {
+            Target::New
+        } else {
+            Target::FollowUp(&chat)
+        };
+        store
+            .begin_for_project(&id, &parent, &turn, &call, target, Some(&workspace))
+            .await?;
+        store.expect_report(&id, &call).await?;
+        if name == "first" {
+            store.record_chat(&id, &call, &chat).await?;
+        }
+        store.record_receipt(&id, &call, &chat, &receipt).await?;
+        store
+            .observe_chat(&id, &chat, &receipt, ChatStatus::Shared)
+            .await?;
+        store.finish_displayed(&id, &parent, &turn).await?;
+    }
+    Ok(chat)
+}
+
+#[tokio::test]
+async fn each_run_stays_with_one_receipt_across_restarts_and_stale_observations()
+-> Result<(), Error> {
+    let root = tempdir()?;
+    let data = root.path().join("data");
+    let store = SqliteStore::open(&data).await?;
+    let conversation = project(&root, "main").await?;
+    let chat = record_two_assignments(&store, &conversation).await?;
+    let id = store.load(conversation.workspace()).await?.unwrap().id;
+    let work = store.work(&id).await?;
+    let [first, second] = work.assignments.as_slice() else {
+        panic!("expected two receipts")
+    };
+    let mut tasks = Progress {
+        run: RunId::new("run_000000000001")?,
+        total: 4,
+        completed: 3,
+        failed: 1,
+        blocked: 0,
+    };
+    denied(
+        store
+            .record_progress(&id, first, &tasks, ReportState::Ready)
+            .await,
+    );
+    store
+        .record_progress(&id, first, &tasks, ReportState::Waiting)
+        .await?;
+    assert!(
+        store
+            .record_progress(&id, second, &tasks, ReportState::Waiting)
+            .await
+            .is_err()
+    );
+    // A coordinator reply or an incomplete run cannot acknowledge a result.
+    store.played(&id, &first.turn).await?;
+    assert_eq!(store.work(&id).await?.replies, [] as [TurnId; 0]);
+    tasks.total = 5;
+    tasks.completed = 5;
+    tasks.failed = 0;
+    store
+        .record_progress(&id, first, &tasks, ReportState::Ready)
+        .await?;
+    denied(
+        store
+            .record_progress(&id, first, &tasks, ReportState::Waiting)
+            .await,
+    );
+    tasks.run = RunId::new("run_000000000002")?;
+    denied(
+        store
+            .record_progress(&id, first, &tasks, ReportState::Ready)
+            .await,
+    );
+    store
+        .record_progress(&id, second, &tasks, ReportState::Ready)
+        .await?;
+    store.pool.close().await;
+
+    let store = SqliteStore::open(&data).await?;
+    let work = store.work(&id).await?;
+    assert_eq!(work.replies, [first.turn.clone(), second.turn.clone()]);
+    store.played(&id, &first.turn).await?;
+    store.played(&id, &first.turn).await?;
+    assert_eq!(
+        store.work(&id).await?.replies,
+        std::slice::from_ref(&second.turn)
+    );
+    assert_eq!(work.assignments[0].report, Some(ReportState::Ready));
+    assert_ne!(work.assignments[0].progress, work.assignments[1].progress);
+    assert_eq!(work.assignments[1].progress.as_ref(), Some(&tasks));
+    assert!(work.assignments[0].progress_at.is_some());
+    store
+        .observe_chat(&id, &chat, &ReceiptId::new("second")?, ChatStatus::Fenced)
+        .await?;
+    denied(
+        store
+            .record_progress(&id, second, &tasks, ReportState::Ready)
+            .await,
+    );
+    assert_ne!(
+        store.work(&id).await?.assignments[1].report,
+        Some(ReportState::Ready)
+    );
+    assert_eq!(store.work(&id).await?.replies, [] as [TurnId; 0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn record_not_sent_and_record_receipt_survive_parent_turn_completion() -> Result<(), Error> {
+    let root = tempdir()?;
+    let store = SqliteStore::open(&root.path().join("data")).await?;
+    let conversation = project(&root, "project").await?;
+
+    // Unsent rollback still succeeds and clears tracked/report after parent finishes.
+    let (session, first_req) = store.record_intent(&conversation).await?;
+    let first_turn = TurnId::new("first")?;
+    let first_call = CallId::new("first-call")?;
+    store.acknowledge(&session, &first_req, &first_turn).await?;
+    store
+        .begin_delegation(&session, &first_req, &first_turn, &first_call, Target::New)
+        .await?;
+    store.expect_report(&session, &first_call).await?;
+    store
+        .finish_displayed(&session, &first_req, &first_turn)
+        .await?;
+    store.record_not_sent(&session, &first_call).await?;
+    assert_eq!(
+        store.work(&session).await?.assignments,
+        [] as [Delegation; 0]
+    );
+
+    // An accepted Orca receipt is still recorded if the parent turn finished concurrently.
+    let (_, second_req) = store.record_intent(&conversation).await?;
+    let second_turn = TurnId::new("second")?;
+    let second_call = CallId::new("second-call")?;
+    let chat = ChatId::new("chat-late")?;
+    let receipt = ReceiptId::new("receipt-late")?;
+    store
+        .acknowledge(&session, &second_req, &second_turn)
+        .await?;
+    store
+        .begin_delegation(
+            &session,
+            &second_req,
+            &second_turn,
+            &second_call,
+            Target::New,
+        )
+        .await?;
+    store
+        .finish_displayed(&session, &second_req, &second_turn)
+        .await?;
+    store.record_chat(&session, &second_call, &chat).await?;
+    store
+        .record_receipt(&session, &second_call, &chat, &receipt)
+        .await?;
+    let saved = store.latest_delegation(&session).await?.unwrap();
+    assert_eq!(saved.status, ChatStatus::Accepted);
+    assert_eq!(saved.receipt, Some(receipt));
     Ok(())
 }

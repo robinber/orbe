@@ -1,8 +1,8 @@
 mod permissions;
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
-use std::hash::{BuildHasher, RandomState};
+use std::hash::{BuildHasher, Hash, RandomState};
 use std::path::{Path, PathBuf};
 
 use orbe_core::TurnId;
@@ -21,6 +21,7 @@ pub enum Decision {
 }
 
 /// A server callback bound to one turn. Display commands and paths escaped.
+#[derive(Clone)]
 pub struct Approval {
     /// Opaque display token specific to this connection and callback.
     pub id: String,
@@ -39,6 +40,8 @@ pub struct Approval {
     write: Option<permissions::Write>,
     refusal: Option<Value>,
     server_id: Value,
+    callback: String,
+    committed: bool,
 }
 
 impl fmt::Debug for Approval {
@@ -86,6 +89,8 @@ impl Approval {
             && params["networkApprovalContext"].is_null()
             && params["proposedNetworkPolicyAmendments"].is_null();
         Self {
+            callback: id.clone(),
+            committed: false,
             id,
             turn: turn.clone(),
             command: command.map(str::to_owned),
@@ -104,6 +109,12 @@ impl Approval {
         }
     }
 
+    /// True if the pending callback or its verified local target has changed.
+    #[must_use]
+    pub fn revised(&self) -> bool {
+        self.callback != self.id
+    }
+
     fn result(&self, decision: Decision) -> Result<Value, Error> {
         if let Some(write) = &self.write {
             return Ok(write.reply(decision));
@@ -116,19 +127,69 @@ impl Approval {
     }
 }
 
+const MAX_SEEN: usize = 1024;
+
+struct BoundedSet<T> {
+    set: HashSet<T>,
+    order: VecDeque<T>,
+}
+
+impl<T> Default for BoundedSet<T> {
+    fn default() -> Self {
+        Self {
+            set: HashSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+}
+
+impl<T: Eq + Hash + Clone> BoundedSet<T> {
+    fn insert(&mut self, value: &T, is_active: impl Fn(&T) -> bool) -> Result<bool, Error> {
+        if self.set.contains(value) {
+            return Ok(false);
+        }
+        if self.set.len() >= MAX_SEEN {
+            // Evict the oldest inactive entry so long-lived connections never
+            // overflow; still reject a flood of open approvals.
+            let Some(pos) = self.order.iter().position(|old| !is_active(old)) else {
+                return Err(Error::Overflow);
+            };
+            if let Some(evicted) = self.order.remove(pos) {
+                self.set.remove(&evicted);
+            }
+        }
+        self.set.insert(value.clone());
+        self.order.push_back(value.clone());
+        Ok(true)
+    }
+
+    fn remove(&mut self, value: &T) {
+        if self.set.remove(value) {
+            self.order.retain(|item| item != value);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Approvals {
-    finder: Option<permissions::Finder>,
+    grants: Option<permissions::Grants>,
     tokens: RandomState,
-    seen: HashSet<Value>,
-    calls: HashSet<CallId>,
+    seen: BoundedSet<Value>,
+    calls: BoundedSet<CallId>,
     pending: Vec<Approval>,
 }
 
 impl Approvals {
-    pub(super) fn finder(home: &Path, workspace: &Path, socket: &Path) -> Result<Self, Error> {
+    /// Accept one folder grant per turn and refuse everything else.
+    /// `private` is a directory of Orbe's own that must stay out of reach.
+    pub(super) fn reviewed(
+        home: &Path,
+        workspace: &Path,
+        socket: &Path,
+        private: Option<&Path>,
+    ) -> Result<Self, Error> {
         Ok(Self {
-            finder: Some(permissions::Finder::new(home, workspace, socket)?),
+            grants: Some(permissions::Grants::new(home, workspace, socket, private)?),
             ..Self::default()
         })
     }
@@ -141,10 +202,16 @@ impl Approvals {
         {
             return Err(Error::Protocol);
         }
-        if self.seen.len() >= 1024 && !self.seen.contains(id) {
-            return Err(Error::Overflow);
-        }
-        Ok(self.seen.insert(id.clone()))
+        self.seen
+            .insert(id, |old| self.pending.iter().any(|a| a.server_id == *old))
+    }
+
+    fn remember_call(&mut self, call: &CallId) -> Result<bool, Error> {
+        self.calls.insert(call, |old| {
+            self.pending
+                .iter()
+                .any(|a| a.orca.as_ref().is_some_and(|p| p.call == *old))
+        })
     }
 
     fn token(&self, message: &Value) -> String {
@@ -169,26 +236,47 @@ impl Approvals {
         }
         let token = self.token(message);
         let server_id = &message["id"];
+        let mut approval = Approval::parse(message, token, turn, workspace);
         if !self.remember(server_id)? {
-            if self
-                .pending
-                .iter()
-                .any(|a| a.server_id == *server_id && a.id != token)
-            {
-                self.resolve(server_id)?;
+            let Some(index) = self.pending.iter().position(|a| a.server_id == *server_id) else {
+                return Ok(None);
+            };
+            if self.pending[index].callback == approval.callback {
+                return Ok(None);
+            }
+            // Only a still-open proposal can be amended. Never reopen a decision.
+            let prior = self.pending.remove(index);
+            if prior.committed || prior.refusal.is_some() {
                 return Err(Error::Protocol);
             }
-            return Ok(None);
+            match (&prior.orca, &approval.orca) {
+                (Some(old), Some(new))
+                    if old.call == new.call
+                        && old.action != crate::OrcaAction::Status
+                        && new.action != crate::OrcaAction::Status =>
+                {
+                    self.calls.remove(&old.call);
+                }
+                (None, None)
+                    if prior.write.is_some()
+                        && message["method"] == "item/permissions/requestApproval" => {}
+                (None, None) if prior.command.is_some() && approval.command.is_some() => {}
+                _ => return Err(Error::Protocol),
+            }
+            // A -> B -> A still requires a third decision.
+            approval.id = format!(
+                "{:016x}",
+                self.tokens.hash_one((&prior.id, &approval.callback))
+            );
         }
-        if self.pending.iter().any(|a| a.id == token) {
+        if self.pending.iter().any(|a| a.id == approval.id) {
             return Err(Error::Protocol);
         }
-        let mut approval = Approval::parse(message, token, turn, workspace);
-        if let Some(finder) = &mut self.finder {
-            finder.review(message, workspace, &mut approval);
+        if let Some(grants) = &mut self.grants {
+            grants.review(message, workspace, &mut approval);
         }
         if let Some(proposal) = &approval.orca
-            && !self.calls.insert(proposal.call.clone())
+            && !self.remember_call(&proposal.call)?
         {
             self.pending
                 .retain(|a| a.orca.as_ref().is_none_or(|p| p.call != proposal.call));
@@ -204,8 +292,8 @@ impl Approvals {
     }
 
     pub(super) fn started(&mut self, turn: &TurnId) {
-        if let Some(finder) = &mut self.finder {
-            finder.started(turn);
+        if let Some(grants) = &mut self.grants {
+            grants.started(turn);
         }
     }
 
@@ -251,7 +339,7 @@ impl Client {
         self.check_turn(&approval.turn)?;
         if self.rpc.queued().any(|message| {
             if message["id"] == approval.server_id {
-                return self.approvals.token(message) != approval.id;
+                return self.approvals.token(message) != approval.callback;
             }
             approval.orca.as_ref().is_some_and(|proposal| {
                 message["method"] == "item/tool/call"
@@ -270,6 +358,31 @@ impl Client {
         self.rpc.reply(server_id, result).await
     }
 
+    fn renew(&mut self, id: &str) -> Result<String, Error> {
+        let fresh = format!("{:016x}", self.approvals.tokens.hash_one(id));
+        if self.approvals.pending.iter().any(|a| a.id == fresh) {
+            return Err(Error::Protocol);
+        }
+        let approval = self
+            .approvals
+            .pending
+            .iter_mut()
+            .find(|a| a.id == id)
+            .ok_or(Error::StaleApproval)?;
+        approval.id.clone_from(&fresh);
+        Ok(fresh)
+    }
+
+    /// Require a fresh decision after the registered local destination changed.
+    ///
+    /// # Errors
+    ///
+    /// Rejects stale callbacks and mismatched tool calls.
+    pub async fn revise_orca(&mut self, id: &str, call: &CallId) -> Result<String, Error> {
+        self.pending_orca(id, call).await?;
+        self.renew(id)
+    }
+
     /// Reply once to the exact callback shown to the user.
     ///
     /// # Errors
@@ -278,6 +391,19 @@ impl Client {
     /// fails, reconnect to check the outcome before making another decision.
     pub async fn decide(&mut self, id: &str, decision: Decision) -> Result<(), Error> {
         self.rpc.drain_ready().await?;
+        self.checked_approval(id)?;
+        if decision == Decision::AcceptOnce
+            && let Some(write) = self
+                .approvals
+                .pending
+                .iter_mut()
+                .find(|a| a.id == id)
+                .and_then(|a| a.write.as_mut())
+            && write.refresh()
+        {
+            self.renew(id)?;
+            return Err(Error::StaleApproval);
+        }
         let approval = self.checked_approval(id)?;
         self.answer(approval.server_id.clone(), approval.result(decision)?)
             .await
@@ -319,13 +445,22 @@ impl Client {
         Ok(approval.server_id.clone())
     }
 
-    /// Recheck a proposal immediately before each external side effect.
+    /// Commit to this proposal immediately before an external side effect.
+    /// Later changes cannot reopen the callback for another approval.
     ///
     /// # Errors
     ///
     /// Fails if the connection, request, call or turn is no longer valid.
     pub async fn check_orca(&mut self, id: &str, call: &CallId) -> Result<(), Error> {
-        self.pending_orca(id, call).await.map(drop)
+        self.pending_orca(id, call).await?;
+        let approval = self
+            .approvals
+            .pending
+            .iter_mut()
+            .find(|a| a.id == id)
+            .ok_or(Error::StaleApproval)?;
+        approval.committed = true;
+        Ok(())
     }
 
     /// Return the outcome for this exact proposal once. No external work runs here.
@@ -463,10 +598,15 @@ mod tests {
             reconnected.pending.first().ok_or(Error::Protocol)?.id,
             token
         );
-        let mut changed = first;
+        let initial = reconnected.pending[0].id.clone();
+        let mut changed = first.clone();
         changed["params"]["command"] = json!("different");
-        assert!(reconnected.register(&changed, &turn, workspace).is_err());
-        assert!(reconnected.pending.is_empty());
+        assert!(reconnected.register(&changed, &turn, workspace)?.is_some());
+        assert_eq!(reconnected.pending.len(), 1);
+        assert!(reconnected.pending[0].revised());
+        assert_ne!(reconnected.pending[0].id, initial);
+        assert!(reconnected.register(&first, &turn, workspace)?.is_some());
+        assert_ne!(reconnected.pending[0].id, initial);
         Ok(())
     }
 }

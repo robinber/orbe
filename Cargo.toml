@@ -36,6 +36,9 @@ multiple_unsafe_ops_per_block = "deny"
 [workspace.dependencies]
 orbe-core = { path = "crates/orbe-core" }
 orbe-codex = { path = "crates/orbe-codex" }
+orbe-hub = { path = "crates/orbe-hub" }
+orbe-orca = { path = "crates/orbe-orca" }
+orbe-process = { path = "crates/orbe-process" }
 orbe-storage = { path = "crates/orbe-storage" }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 serde_json = "1.0.157"

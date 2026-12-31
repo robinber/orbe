@@ -2,90 +2,212 @@ use orbe_codex::{Client, Error, History, Status};
 use orbe_core::delegation::ChatStatus;
 use orbe_core::{Runtime, TurnId};
 
-use super::{View, busy};
-use crate::session::{DelegationStatus, same_name};
+use super::busy;
+use crate::session::{DelegationStatus, Inspection, same_name};
 use crate::{Local, Result};
 
 const MISSING: &str = "No matching recent answer is available.";
 const EXCERPT_LIMIT: usize = 280;
 
-pub(super) async fn inspect(
-    client: &mut Client,
-    local: &Local,
-    view: View,
-    selector: Option<&str>,
-    text: &str,
-) -> Result<String> {
+pub(super) fn project_matches(client: &Client, local: &Local, selector: Option<&str>) -> bool {
     if local.assistant_home.is_none()
         && let Some(name) = selector
     {
         let cwd = client.conversation().workspace();
-        if cwd.to_str() != Some(name)
-            && cwd
+        return cwd.to_str() == Some(name)
+            || cwd
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_none_or(|n| !same_name(n, name))
-        {
-            return Ok("This CLI conversation belongs to a different project.".into());
-        }
+                .is_some_and(|n| same_name(n, name));
     }
-    let turn = busy(client, local);
-    match local
-        .spoken_status(
-            text,
-            selector,
-            view == View::LastAnswer,
-            &crate::orca::Client::local(),
-        )
+    true
+}
+
+pub(super) async fn status(
+    inspection: &Inspection,
+    turn: Option<&str>,
+    selector: Option<&str>,
+    text: &str,
+) -> Answer {
+    let mut answer = match inspection
+        .spoken_status(text, selector, false, &crate::orca::Client::local())
         .await
     {
-        Err(reason) => {
-            return Ok(turn.map_or_else(|| reason.into(), |status| format!("{status} {reason}")));
-        }
+        Err(reason) => Answer::notice(
+            turn.map_or_else(|| reason.into(), |status| format!("{status} {reason}")),
+        ),
+        Ok(Some((_, DelegationStatus::Counts(text)))) => Answer::speech(text, None),
         // The user can hear which project was understood.
-        Ok(Some((name, state))) => {
-            return Ok(format!("Project {name:?}. {}", delegation(state)));
+        Ok(Some((Some(name), state))) => {
+            Answer::notice(format!("Project {name:?}. {}", delegation(state)))
         }
-        Ok(None) => {}
+        Ok(Some((None, state))) => Answer::notice(delegation(state)),
+        Ok(None) => {
+            let turn = turn.unwrap_or("Codex is idle.");
+            Answer::notice(match inspection.delegation_status(None).await {
+                Some(state) => format!("{turn} {}", delegation(state)),
+                None => turn.into(),
+            })
+        }
+    };
+    let count = inspection.pending_count().await;
+    if count > 0 {
+        use std::fmt::Write as _;
+        if answer.speech {
+            let _ = write!(
+                answer.message,
+                " {count} résultat{} en attente de lecture.",
+                if count == 1 { "" } else { "s" }
+            );
+        } else {
+            let _ = write!(answer.message, " {count} pending for playback.");
+        }
     }
-    if view != View::Status {
-        return match turn {
-            Some(state) => Ok(format!("{state} No confirmed answer is available yet.")),
-            None => read(client, local, local.last_displayed()).await,
-        };
+    answer
+}
+
+pub(super) async fn pending(client: &mut Client, local: &Local, id: &TurnId) -> Result<Answer> {
+    if busy(client, local).is_some() {
+        return Ok(Answer::speech(
+            "Codex est occupé. Redemande cette réponse après le travail en cours.",
+            None,
+        ));
     }
-    let turn = turn.unwrap_or("Codex is idle.");
-    Ok(match local.delegation_status(None).await {
-        Some(state) => format!("{turn} {}", delegation(state)),
-        None => turn.into(),
-    })
+    let answer = read(client, local, Target::Exact(id), None).await?;
+    let message = if answer.turn.is_some() {
+        format!("Réponse de Codex. {}", answer.message)
+    } else {
+        "Cette réponse de Codex est indisponible.".into()
+    };
+    Ok(Answer::speech(message, answer.turn))
+}
+
+pub(super) async fn replay(client: &mut Client, local: &Local) -> Result<Answer> {
+    match busy(client, local) {
+        Some(state) => Ok(Answer::notice(format!(
+            "{state} No confirmed answer is available yet."
+        ))),
+        None => read(client, local, Target::Latest(local.last_displayed()), None).await,
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+pub(super) enum Outcome {
+    #[default]
+    Other,
+    Approval,
+    Refused,
+    Blocked,
+    Failed,
+    #[cfg(target_os = "macos")]
+    Unverified,
+}
+
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+pub(crate) struct Answer {
+    pub(crate) message: String,
+    pub(super) turn: Option<TurnId>,
+    pub(super) speech: bool,
+    pub(super) outcome: Outcome,
+}
+
+impl Answer {
+    pub(super) fn speech(message: impl Into<String>, turn: Option<TurnId>) -> Self {
+        Self {
+            message: message.into(),
+            turn,
+            speech: true,
+            outcome: Outcome::Other,
+        }
+    }
+
+    pub(super) fn notice(message: impl Into<String>) -> Self {
+        Self::outcome(message, Outcome::Other)
+    }
+
+    pub(super) fn outcome(message: impl Into<String>, outcome: Outcome) -> Self {
+        Self {
+            message: message.into(),
+            turn: None,
+            speech: false,
+            outcome,
+        }
+    }
+}
+
+pub(super) enum Target<'a> {
+    Latest(Option<&'a TurnId>),
+    Exact(&'a TurnId),
 }
 
 pub(super) async fn read(
     client: &mut Client,
     local: &Local,
-    expected: Option<&TurnId>,
-) -> Result<String> {
-    let Some(id) = expected else {
-        return Ok(MISSING.into());
+    target: Target<'_>,
+    notify: Option<&super::Port>,
+) -> Result<Answer> {
+    let (id, result) = match target {
+        Target::Latest(None) => return Ok(Answer::notice(MISSING)),
+        Target::Latest(Some(id)) => (id, client.history().await),
+        Target::Exact(id) => (
+            id,
+            client
+                .result(id)
+                .await
+                .map(|turn| turn.into_iter().collect()),
+        ),
     };
-    let history = match client.history().await {
+    let history = match result {
         Ok(history) => history,
         Err(Error::Rejected(..) | Error::IncompleteHistory | Error::AmbiguousHistory) => {
-            return Ok(MISSING.into());
+            return Ok(Answer::notice(MISSING));
         }
         Err(error) => return Err(error.into()),
     };
     let reply = match select(&history, id) {
         Ok(reply) => reply,
-        Err(reason) => return Ok(reason.into()),
+        Err(reason) => return Ok(Answer::notice(reason)),
     };
     // Completing a dispatch turn says nothing about the workers. Only a
     // later, separately requested answer can speak for Codex's analysis.
-    if let Some(state) = local.delegation_status(Some(id)).await {
-        return Ok(delegation(state));
+    if let Some(state) = local.inspection().delegation_status(Some(id)).await {
+        return Ok(Answer::notice(delegation(state)));
     }
-    Ok(reply.map_or_else(|| MISSING.into(), spoken))
+    #[cfg(target_os = "macos")]
+    if local.needs_web_proof(id).await? {
+        if let Some(searched) = client.offline_search(id) {
+            if searched {
+                return Ok(Answer::outcome(
+                    "Codex used web search despite the prohibition.",
+                    Outcome::Unverified,
+                ));
+            }
+        } else {
+            let Some((_, requirement)) = local.verification.as_ref().filter(|(turn, _)| turn == id)
+            else {
+                return Ok(Answer::outcome(
+                    "No verified source is available for this reply.",
+                    Outcome::Unverified,
+                ));
+            };
+            let Some(source) =
+                super::search::codex_source(client, id, requirement, reply.unwrap_or_default())
+            else {
+                return Ok(Answer::outcome(
+                    "Codex did not supply a matching verified source.",
+                    Outcome::Unverified,
+                ));
+            };
+            if let Some(port) = notify {
+                port.capsule.show_codex_source(id, source);
+            }
+        }
+        local.confirm_web(id).await?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = notify;
+    Ok(reply.map_or_else(|| Answer::notice(MISSING), |text| spoken(text, id)))
 }
 
 fn select<'a>(
@@ -112,6 +234,7 @@ fn select<'a>(
 // Never relay coordinator text, approval details or receipt identifiers.
 pub(super) fn delegation(state: DelegationStatus) -> String {
     let (prefix, status, report) = match state {
+        DelegationStatus::Audit(status) | DelegationStatus::Counts(status) => return status,
         DelegationStatus::Unavailable => {
             return "The assignment state is unavailable. Worker results are unverified.".into();
         }
@@ -153,26 +276,41 @@ pub(super) fn delegation(state: DelegationStatus) -> String {
     result
 }
 
-fn spoken(reply: &str) -> String {
+/// The first line of a reply, short enough to read aloud.
+pub(super) fn excerpt(reply: &str, limit: usize) -> Option<String> {
     let line = reply
         .trim_start()
         .lines()
         .next()
         .unwrap_or_default()
         .trim_end();
-    let Some((limit, _)) = line.char_indices().nth(EXCERPT_LIMIT) else {
-        return line.into();
+    let Some((limit, _)) = line.char_indices().nth(limit) else {
+        return Some(line.into());
     };
     // Keep non-breaking spaces intact and leave room for an ellipsis.
-    let Some((prefix, _)) = line[..limit].rsplit_once([' ', '\t']) else {
-        return "The answer is too long to read aloud.".into();
+    let (prefix, _) = line[..limit].rsplit_once([' ', '\t'])?;
+    Some(format!("{}…", prefix.trim_end()))
+}
+
+fn spoken(reply: &str, id: &TurnId) -> Answer {
+    let Some(message) = excerpt(reply, EXCERPT_LIMIT) else {
+        return Answer::notice("The answer is too long to read aloud.");
     };
-    format!("{}…", prefix.trim_end())
+    Answer {
+        message,
+        turn: Some(id.clone()),
+        speech: false,
+        outcome: Outcome::Other,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn spoken(text: &str) -> Answer {
+        super::spoken(text, &TurnId::new("one").unwrap())
+    }
 
     #[test]
     fn only_a_current_coordinator_report_can_prompt_an_offer_to_summarize() {
@@ -223,13 +361,15 @@ mod tests {
             "Use `git status` to check the branch.",
             "The tests pass. Deployment is pending.",
         ] {
-            assert_eq!(spoken(line), line);
+            let answer = spoken(line);
+            assert!(answer.turn.is_some());
+            assert_eq!(answer.message, line);
         }
         assert_eq!(
-            spoken("1. Chiffre d’affaires : 743 €\n2. Articles : 27"),
+            spoken("1. Chiffre d’affaires : 743 €\n2. Articles : 27").message,
             "1. Chiffre d’affaires : 743 €"
         );
-        assert_eq!(spoken("\n  Résumé\r\nMore details."), "Résumé");
+        assert_eq!(spoken("\n  Résumé\r\nMore details.").message, "Résumé");
     }
 
     #[test]
@@ -265,16 +405,18 @@ mod tests {
     #[test]
     fn bounds_long_replies_at_a_word_boundary() {
         let exact = "é".repeat(280);
-        assert_eq!(spoken(&exact), exact);
-        assert_eq!(
-            spoken(&"é".repeat(281)),
-            "The answer is too long to read aloud."
-        );
+        assert_eq!(spoken(&exact).message, exact);
+        let oversized = spoken(&"é".repeat(281));
+        assert!(oversized.turn.is_none());
+        assert_eq!(oversized.message, "The answer is too long to read aloud.");
         let prefix = "é".repeat(278);
-        assert_eq!(spoken(&format!("{prefix} 12345 €")), format!("{prefix}…"));
+        assert_eq!(
+            spoken(&format!("{prefix} 12345 €")).message,
+            format!("{prefix}…")
+        );
         let prefix = "é".repeat(276);
         assert_eq!(
-            spoken(&format!("{prefix}\t1\u{202f}234 €")),
+            spoken(&format!("{prefix}\t1\u{202f}234 €")).message,
             format!("{prefix}…")
         );
     }

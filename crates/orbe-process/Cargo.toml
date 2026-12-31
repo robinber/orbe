@@ -1,0 +1,18 @@
+[package]
+name = "orbe-process"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rustix = { version = "1.1.6", features = ["process"] }
+tokio = { workspace = true, features = ["process"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "test-util"] }
+
+[lints]
+workspace = true

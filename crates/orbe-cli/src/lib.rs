@@ -24,7 +24,8 @@ use tokio::sync::{mpsc::Receiver, watch};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "Usage: orbe --socket PATH [--resume THREAD_ID] [--voice]";
+const USAGE: &str =
+    "Usage: orbe --socket PATH [--resume THREAD_ID] [--voice]\n       orbe --agents";
 
 struct Options {
     socket: PathBuf,
@@ -103,13 +104,124 @@ async fn restore(
                 display(&reply)?;
                 display("\n")?;
             }
-            let recovered = local.displayed(&history.id).await?;
+            let recovered = local.displayed(&history.id, history.status).await?;
             if recovered && history.status == Status::Failed {
                 turn_failed(finder, port)?;
             }
         }
     }
     Ok(fallback)
+}
+
+async fn restore_work(
+    local: &Local,
+    client: &mut orbe_codex::Client,
+    port: &voice::Port,
+    finder: bool,
+) -> Result<()> {
+    if !finder && local.assistant_home.is_none() {
+        // Keep the existing CLI report for the latest target.
+        local.inspection().refresh_delegation().await?;
+    }
+    port.follow.notify_one();
+    #[cfg(target_os = "macos")]
+    if finder {
+        let work = local.work().await?;
+        port.capsule.show_work(&work);
+        // Restore a visible reference only. Reopening Orbe never starts speech.
+        if let Some(turn) = work
+            .replies
+            .iter()
+            .find(|turn| !work.assignments.iter().any(|a| a.turn == **turn))
+        {
+            match client.result(turn).await {
+                Ok(Some(reply))
+                    if reply.status == Status::Completed
+                        && reply
+                            .reply
+                            .as_ref()
+                            .is_some_and(|text| !text.trim().is_empty()) =>
+                {
+                    port.capsule.reply_ready(None);
+                }
+                Ok(_)
+                | Err(
+                    orbe_codex::Error::AmbiguousHistory
+                    | orbe_codex::Error::IncompleteHistory
+                    | orbe_codex::Error::Rejected(..),
+                ) => port.capsule.reply_unavailable(),
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (client, port);
+    Ok(())
+}
+
+enum Control {
+    Continue,
+    Break,
+    Recovered(History),
+}
+
+async fn control(
+    client: &mut orbe_codex::Client,
+    local: &mut Local,
+    line: &str,
+    port: &voice::Port,
+    finder: bool,
+    voice: bool,
+) -> Result<Control> {
+    if finder
+        && let Some(id) = line.strip_prefix("/abandon ")
+        && local
+            .unconfirmed_request()
+            .is_none_or(|request| request.as_str() != id)
+    {
+        // A wake lookup can resolve delivery while this click is queued.
+        return Ok(Control::Continue);
+    }
+    #[cfg(target_os = "macos")]
+    let approved = line
+        .strip_prefix("/approve ")
+        .and_then(|id| client.orca_call(id).ok())
+        .map(|proposal| proposal.call.clone());
+    let outcome = controls::handle(client, local, line, finder).await?;
+    if let controls::Outcome::Recovered(history) = outcome {
+        return Ok(Control::Recovered(history));
+    }
+    if line.starts_with("/approve ") {
+        port.follow.notify_one();
+    }
+    #[cfg(target_os = "macos")]
+    if voice {
+        let work = local.work().await?;
+        if let Some(id) = approved
+            && let Some(saved) = work.assignments.iter().find(|saved| saved.call == id)
+            && saved.report.is_some()
+            && saved.receipt.is_some()
+        {
+            port.capsule.watch_report(saved.turn.clone());
+        }
+        port.capsule.show_work(&work);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (port, voice);
+    match outcome {
+        controls::Outcome::Continue | controls::Outcome::Recovered(_) => {}
+        controls::Outcome::Released if finder => {}
+        controls::Outcome::Released | controls::Outcome::Detach => return Ok(Control::Break),
+        controls::Outcome::StopRejected(id) => {
+            writeln!(
+                io::stderr(),
+                "Codex rejected the stop request for {id}. Review the decision again."
+            )?;
+            #[cfg(target_os = "macos")]
+            port.capsule.stop_rejected(id);
+        }
+    }
+    Ok(Control::Continue)
 }
 
 async fn interact(
@@ -120,6 +232,18 @@ async fn interact(
     voice: watch::Sender<bool>,
     port: &voice::Port,
 ) -> Result<()> {
+    attach(options, cwd, directory, &mut lines, &voice, port).await
+}
+
+// One connection. Finder lends the same input and voice switch to the next one.
+async fn attach(
+    options: &Options,
+    cwd: &Path,
+    directory: &Path,
+    lines: &mut input::Lines,
+    voice: &watch::Sender<bool>,
+    port: &voice::Port,
+) -> Result<()> {
     let finder = lines.finder();
     let (mut local, mut client, history) = Local::connect(options, cwd, directory, finder).await?;
     writeln!(
@@ -128,15 +252,60 @@ async fn interact(
         cwd.to_string_lossy().escape_debug(),
         client.conversation().thread_id().as_str().escape_debug()
     )?;
-    if local.assistant_home.is_none() {
-        local.refresh_delegation().await?;
+    let fallback = restore(history, &mut local, finder, port).await?;
+    restore_work(&local, &mut client, port, finder).await?;
+    // Keep polling even while a foreground handler waits for the shared SQLite connection.
+    let source = orca::Client::local();
+    let following = local.follow(cwd, port, finder, &source);
+    tokio::select! {
+        () = following => Ok(()),
+        result = foreground(options, local, client, lines, voice, port, fallback) => result,
     }
-    let mut fallback = restore(history, &mut local, finder, port).await?;
+}
+
+#[derive(Default)]
+struct StreamState {
+    fallback: Option<String>,
+    streamed: bool,
+    delivery: voice::Delivery,
+}
+
+impl StreamState {
+    async fn apply_recovery(
+        &mut self,
+        history: Option<History>,
+        local: &mut Local,
+        client: &mut orbe_codex::Client,
+        port: &voice::Port,
+        finder: bool,
+    ) -> Result<()> {
+        if let Some(history) = history {
+            self.fallback = restore(Some(history), local, finder, port).await?;
+            self.streamed = false;
+            self.delivery = voice::Delivery::default();
+        }
+        restore_work(local, client, port, finder).await
+    }
+}
+
+async fn foreground(
+    options: &Options,
+    mut local: Local,
+    mut client: orbe_codex::Client,
+    lines: &mut input::Lines,
+    voice: &watch::Sender<bool>,
+    port: &voice::Port,
+    fallback: Option<String>,
+) -> Result<()> {
+    let finder = lines.finder();
     if options.voice {
-        voice.send_replace(true);
+        // Reattaching must not restart voice, which any new value would do.
+        voice.send_if_modified(|enabled| !std::mem::replace(enabled, true));
     }
-    let mut streamed = false;
-    let mut delivery = voice::Delivery::default();
+    let mut state = StreamState {
+        fallback,
+        ..StreamState::default()
+    };
     let mut eof = false;
     while !eof || (client.conversation().active_turn().is_some() && !client.has_current_approval())
     {
@@ -149,20 +318,13 @@ async fn interact(
             biased;
             event = client.next_event() => match event? {
                 Event::Text(text) => {
-                    fallback = None;
+                    state.fallback = None;
                     display(&text)?;
-                    streamed |= !text.is_empty();
+                    state.streamed |= !text.is_empty();
                 }
                 Event::ApprovalPending => {
-                    if let Some(request) = client.approvals().last() {
-                        if request.orca.is_some() {
-                            let id = request.id.clone();
-                            local.orca_request(&mut client, &id).await?;
-                        } else {
-                            controls::approval(request)?;
-                        }
-                        delivery.approval(&client);
-                    }
+                    controls::review(&mut client, &mut local).await?;
+                    state.delivery.approval(&client);
                 }
                 Event::UnsupportedTool(id) => {
                     controls::report(client.reject_tool(&id).await, "Unsupported tool request refused.")?;
@@ -172,72 +334,99 @@ async fn interact(
                 }
                 Event::Finished(id, status) => {
                     // A client message ID can first appear in history at completion.
-                    if local.unconfirmed() || (!streamed && fallback.is_none() && status == Status::Completed) {
-                        let found = local.recover(&mut client, Some(&id)).await?;
-                        if !streamed {
-                            fallback = found.and_then(|turn| turn.reply).or(fallback);
+                    if local.unconfirmed() || (!state.streamed && state.fallback.is_none() && status == Status::Completed) {
+                        let found = local.recover(&mut client, Some(&id), finder).await?;
+                        if !state.streamed {
+                            state.fallback = found.and_then(|turn| turn.reply).or(state.fallback);
                         }
                     }
-                    if let Some(reply) = fallback.take() {
+                    if let Some(reply) = state.fallback.take() {
                         display(&reply)?;
                     }
-                    streamed = false;
+                    state.streamed = false;
                     display("\n")?;
                     writeln!(io::stderr(), "turn {} {status:?}", id.as_str().escape_debug())?;
-                    local.displayed(&id).await?;
-                    delivery.finished(&mut client, &local, &id, status).await?;
+                    let saved = local.displayed(&id, status).await?;
+                    let notify = (saved && (finder || client.web_results(&id).is_some())).then_some(port);
+                    state.delivery.finished(&mut client, &local, &id, status, notify).await?;
                     if status == Status::Failed {
                         turn_failed(finder, port)?;
                     }
                 }
             },
+            checked = state.delivery.checked() => {
+                #[cfg(target_os = "macos")]
+                port.capsule.show_work(&local.work().await?);
+                if let Some((reply, answer)) = checked? {
+                    let _ = reply.send(answer);
+                }
+            }
+            () = port.playback.notified() => {
+                for turn in port.played.take() {
+                    local.played(&turn).await?;
+                }
+                #[cfg(target_os = "macos")]
+                port.capsule.show_work(&local.work().await?);
+            }
+            () = port.wake.notified() => {
+                let recovered = local.recover(&mut client, None, finder).await?;
+                state.apply_recovery(recovered, &mut local, &mut client, port, finder).await?;
+            }
             line = lines.recv(), if !eof => {
                 let Some(line) = line else { eof = true; continue };
                 if !finder {
-                    delivery.typed(port, &line);
+                    state.delivery.typed(port, &line);
                 }
-                if voice::toggle(&line, options.voice, &voice)? {
+                if voice::toggle(&line, options.voice, voice)? {
                     continue;
                 }
-                match controls::handle(&mut client, &mut local, &line).await? {
-                    controls::Outcome::Continue => {}
-                    controls::Outcome::Released if finder => {}
-                    controls::Outcome::Released | controls::Outcome::Detach => break,
-                    controls::Outcome::StopRejected(id) => {
-                        writeln!(io::stderr(), "Codex rejected the stop request for {id}. Review the decision again.")?;
-                        #[cfg(target_os = "macos")]
-                        port.capsule.stop_rejected(id);
+                match control(&mut client, &mut local, &line, port, finder, options.voice).await? {
+                    Control::Continue => {}
+                    Control::Break => break,
+                    Control::Recovered(history) => {
+                        state.apply_recovery(Some(history), &mut local, &mut client, port, finder).await?;
                     }
                 }
             }
             Ok(request) = port.receive(), if options.voice && !eof && *voice.borrow() => {
-                delivery.handle(request, &mut client, &mut local).await?;
+                state.delivery.handle(request, &mut client, &mut local, port).await?;
             }
         }
     }
     Ok(())
 }
 
+async fn shutdown_signal() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        let mut hup = signal(SignalKind::hangup())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = term.recv() => Ok(()),
+            _ = hup.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await
+    }
+}
+
 async fn run_session(
-    options: &Options,
+    voice: bool,
     cwd: &Path,
-    directory: &Path,
     terminal: Option<Receiver<String>>,
+    session: impl AsyncFnOnce(input::Lines, watch::Sender<bool>, &voice::Port) -> Result<()>,
 ) -> Result<()> {
     let (switch, enabled) = watch::channel(false);
     let port = voice::Port::default();
     #[cfg(target_os = "macos")]
     let finder = terminal.is_none();
     #[cfg(target_os = "macos")]
-    let show = options.voice && (finder || voice::shortcut().is_ok());
+    let show = voice && (finder || voice::shortcut().is_ok());
     let (lines, clicks) = input::Lines::new(terminal);
-    let session = async {
-        #[cfg(target_os = "macos")]
-        if finder {
-            app::wait_for_socket(&options.socket).await?;
-        }
-        interact(options, cwd, directory, lines, switch, &port).await
-    };
     let ui = async {
         #[cfg(target_os = "macos")]
         if show {
@@ -247,11 +436,46 @@ async fn run_session(
         std::future::pending().await
     };
     tokio::select! {
-        result = session => result,
+        result = session(lines, switch, &port) => result,
         result = voice::run(enabled, &port) => result,
         result = ui => result,
-        signal = tokio::signal::ctrl_c() => Ok(signal?),
+        signal = shutdown_signal() => Ok(signal?),
     }
+}
+
+#[cfg(target_os = "macos")]
+async fn run_agents(directory: &Path, home: &Path, terminal: Receiver<String>) -> Result<()> {
+    let (switch, enabled) = watch::channel(false);
+    switch.send_replace(true);
+    let port = voice::Port::default();
+    let (orders, requests) = tokio::sync::mpsc::channel(1);
+    let desk = voice::desk::Desk::new(orders);
+    let mut hub = orbe_hub::Hub::new(orbe_hub::Programs::default(), directory, home);
+    let (mut lines, clicks) = input::Lines::new(Some(terminal));
+    let commands = async {
+        while let Some(line) = lines.recv().await {
+            let line = line.trim();
+            if line == "/detach" {
+                break;
+            }
+            if !line.is_empty() && !desk.decide(line).await && !voice::toggle(line, true, &switch)?
+            {
+                writeln!(
+                    io::stderr(),
+                    "Use /approve ID, /decline ID, /voice on, /voice off or /detach."
+                )?;
+            }
+        }
+        Ok(())
+    };
+    let ended = tokio::select! {
+        result = commands => result,
+        result = desk.serve(&mut hub, requests, &port.capsule) => result,
+        result = voice::run_agents(enabled, &port, &desk) => result,
+        result = capsule::run(Some(directory), &port.capsule, clicks) => result,
+        signal = shutdown_signal() => signal.map_err(Into::into),
+    };
+    ended.and(hub.close().await.map_err(Into::into))
 }
 
 /// Run the interactive client with process arguments and standard streams.
@@ -264,6 +488,14 @@ pub fn run() -> Result<()> {
     if env::current_exe()?.ends_with("Contents/MacOS/Orbe") {
         return app::run();
     }
+    #[cfg(target_os = "macos")]
+    if env::args_os().skip(1).eq(["--agents"]) {
+        let cwd = env::current_dir()?.canonicalize()?;
+        let home = session::home()?;
+        return with_runtime(|runtime| {
+            input::with_lines(|lines| runtime.block_on(run_agents(&cwd, &home, lines)))
+        });
+    }
     let Some(options) = options()? else {
         return Ok(writeln!(io::stdout(), "{USAGE}\n{}", controls::HELP)?);
     };
@@ -271,7 +503,14 @@ pub fn run() -> Result<()> {
     let directory = session::data_directory(&session::home()?, &cwd)?;
     with_runtime(|runtime| {
         input::with_lines(|lines| {
-            runtime.block_on(run_session(&options, &cwd, &directory, Some(lines)))
+            runtime.block_on(run_session(
+                options.voice,
+                &cwd,
+                Some(lines),
+                async |lines, switch, port| {
+                    interact(&options, &cwd, &directory, lines, switch, port).await
+                },
+            ))
         })
     })
 }

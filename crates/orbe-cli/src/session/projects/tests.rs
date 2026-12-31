@@ -23,6 +23,7 @@ impl ReceiptObserver for Registry {
         &self,
         chat: &ChatId,
         receipt: &ReceiptId,
+        _audit: Option<&orbe_core::storage::RequestId>,
     ) -> impl Future<Output = std::result::Result<Observation<Self::Error>, Self::Error>> {
         assert_eq!(chat.as_str(), "first");
         assert_eq!(receipt.as_str(), "first");
@@ -116,7 +117,11 @@ async fn spoken_project_checks_never_fall_back_to_the_latest_other_chat() -> Res
                 session: reopened.load(main.workspace()).await?,
                 store: reopened,
                 preview: None,
-            };
+                incomplete: false,
+                #[cfg(target_os = "macos")]
+                verification: None,
+            }
+            .inspection();
             assert!(
                 local
                     .spoken_status("What about Boreal?", None, false, &registry)
@@ -144,23 +149,24 @@ async fn spoken_project_checks_never_fall_back_to_the_latest_other_chat() -> Res
         session: store.load(main.workspace()).await?,
         store,
         preview: None,
-    };
+        incomplete: false,
+        #[cfg(target_os = "macos")]
+        verification: None,
+    }
+    .inspection();
     for (utterance, selector, progress) in [
         ("Results for Atlas?", Some("atlas"), false),
         ("And ATLAS?", None, false),
     ] {
-        let state = local
-            .spoken_status(utterance, selector, progress, &registry)
-            .await?;
+        let replied = DelegationStatus::Current {
+            status: ChatStatus::Replied,
+            report_available: true,
+        };
         assert_eq!(
-            state,
-            Some((
-                "Atlas".into(),
-                DelegationStatus::Current {
-                    status: ChatStatus::Replied,
-                    report_available: true
-                }
-            ))
+            local
+                .spoken_status(utterance, selector, progress, &registry)
+                .await?,
+            Some((Some("Atlas".into()), replied))
         );
     }
     for (utterance, selector) in [
@@ -180,7 +186,7 @@ async fn spoken_project_checks_never_fall_back_to_the_latest_other_chat() -> Res
     registry.0[0] = Project::new(registry.0[0].path(), "replacement")?;
     assert_eq!(
         local.spoken_status("Atlas", None, true, &registry).await?,
-        Some(("Atlas".into(), DelegationStatus::Unavailable))
+        Some((Some("Atlas".into()), DelegationStatus::Unavailable))
     );
     Ok(())
 }
@@ -204,6 +210,12 @@ fn a_longer_spoken_name_never_selects_the_shorter_one_inside_it() {
         ("Lexis training ?", Some("lexis training"), "lexis-training"),
         ("Lexis training ?", Some("Lexis-Training"), "lexis-training"),
         ("Lexis, oui, lexis ?", Some("lexis"), "lexis"),
+        ("Le projet Lexis ?", Some("projet lexis"), "lexis"),
+        (
+            "Le projet lexis training ?",
+            Some("projet Lexis-training"),
+            "lexis-training",
+        ),
         ("Et /work/b/Atlas ?", None, "/work/b/Atlas"),
     ] {
         assert_eq!(
@@ -214,6 +226,8 @@ fn a_longer_spoken_name_never_selects_the_shorter_one_inside_it() {
     }
     for (transcript, selector) in [
         ("Lexis training ?", Some("lexis")),
+        ("Le projet lexis training ?", Some("projet lexis")),
+        ("Lexis ?", Some("projet lexis")),
         ("Lexis ?", Some("lexis-training")),
         ("Lexis et lexis training ?", None),
         ("Et Atlas ?", None),

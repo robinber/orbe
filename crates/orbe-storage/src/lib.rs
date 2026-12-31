@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 mod delegation;
+mod work;
+pub use work::{Completion, Issue, Work};
 
 use orbe_core::storage::{PendingRequest, RequestId, Session, SessionId, Storage};
 use orbe_core::{Conversation, ConversationError, ThreadId, TurnId};
@@ -11,7 +13,7 @@ use sqlx::{Row, SqlitePool};
 use std::io;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use tokio::fs;
 
 /// Failures opening the store or applying a session transition.
@@ -47,9 +49,10 @@ pub enum Error {
 }
 
 /// One local Orbe database. Each client serializes its writes through a single connection.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SqliteStore {
     pool: SqlitePool,
+    voice: Option<bool>,
 }
 
 impl SqliteStore {
@@ -72,7 +75,7 @@ impl SqliteStore {
         let version: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut *tx)
             .await?;
-        if !(0..=3).contains(&version) {
+        if !(0..=6).contains(&version) {
             return Err(Error::Schema(version));
         }
         if version == 0 {
@@ -90,23 +93,138 @@ impl SqliteStore {
                 .execute(&mut *tx)
                 .await?;
         }
+        if version < 4 {
+            sqlx::raw_sql(include_str!("../migrations/0004.sql"))
+                .execute(&mut *tx)
+                .await?;
+        }
+        if version < 5 {
+            sqlx::raw_sql(include_str!("../migrations/0005.sql"))
+                .execute(&mut *tx)
+                .await?;
+        }
+        if version < 6 {
+            sqlx::raw_sql(include_str!("../migrations/0006.sql"))
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
-        Ok(Self { pool })
+        Ok(Self { pool, voice: None })
+    }
+
+    /// Mark this dispatch for voice playback and optionally require web evidence.
+    #[must_use]
+    pub fn for_dispatch(&self, check_web_policy: bool) -> Self {
+        Self {
+            pool: self.pool.clone(),
+            voice: Some(check_web_policy),
+        }
+    }
+
+    /// Return whether a web check is required but still lacks proof.
+    ///
+    /// # Errors
+    ///
+    /// Fails if SQLite cannot identify the exact request.
+    pub async fn needs_web_proof(&self, session: &SessionId, turn: &TurnId) -> Result<bool, Error> {
+        Ok(sqlx::query_scalar(
+            "SELECT web_verified IS 0 FROM requests WHERE session_id = ? AND turn_id = ?",
+        )
+        .bind(session.as_str())
+        .bind(turn.as_str())
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// Allow replay only after the completed turn's web activity has been checked.
+    ///
+    /// # Errors
+    ///
+    /// Fails for a missing, unfinished or ordinary request or a database error.
+    pub async fn confirm_web(&self, session: &SessionId, turn: &TurnId) -> Result<(), Error> {
+        let saved = sqlx::query(
+            "UPDATE requests SET web_verified = 1, updated_at = unixepoch()
+                WHERE session_id = ? AND turn_id = ? AND state = 'finished' AND web_verified = 0",
+        )
+        .bind(session.as_str())
+        .bind(turn.as_str())
+        .execute(&self.pool)
+        .await?;
+        require_one(&saved, Error::StaleRequest)
     }
 }
 
+fn normalize_storage_dir(directory: &Path) -> Result<PathBuf, Error> {
+    if !directory.is_absolute() {
+        return Err(Error::InsecurePath);
+    }
+    let mut clean = PathBuf::new();
+    for component in directory.components() {
+        match component {
+            Component::ParentDir => return Err(Error::InsecurePath),
+            Component::CurDir => {}
+            other => clean.push(other),
+        }
+    }
+    if clean == Path::new("/") {
+        return Err(Error::InsecurePath);
+    }
+    Ok(clean)
+}
+
+fn verify_dir_component(
+    prefix: &Path,
+    clean: &Path,
+    meta: &std::fs::Metadata,
+) -> Result<(), Error> {
+    if meta.file_type().is_symlink() {
+        // macOS mounts /var and /tmp as root-owned top-level symlinks.
+        let os_root_link =
+            prefix != clean && prefix.parent() == Some(Path::new("/")) && meta.uid() == 0;
+        if !os_root_link {
+            return Err(Error::InsecurePath);
+        }
+    } else if !meta.is_dir() {
+        return Err(Error::InsecurePath);
+    }
+    Ok(())
+}
+
+async fn create_private_dir(clean: &Path) -> Result<(), Error> {
+    let mut prefix = PathBuf::new();
+    for component in clean.components() {
+        prefix.push(component);
+        if prefix == Path::new("/") {
+            continue;
+        }
+        match fs::symlink_metadata(&prefix).await {
+            Ok(meta) => verify_dir_component(&prefix, clean, &meta)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match fs::DirBuilder::new().mode(0o700).create(&prefix).await {
+                    Ok(()) => {}
+                    Err(create) if create.kind() == io::ErrorKind::AlreadyExists => {
+                        let meta = fs::symlink_metadata(&prefix).await?;
+                        verify_dir_component(&prefix, clean, &meta)?;
+                    }
+                    Err(create) => return Err(create.into()),
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
 async fn private_database(directory: &Path) -> Result<PathBuf, Error> {
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .recursive(true)
-        .create(directory)
-        .await?;
-    let dir = fs::symlink_metadata(directory).await?;
-    if !dir.is_dir() || dir.mode() & 0o077 != 0 {
+    let clean = normalize_storage_dir(directory)?;
+    create_private_dir(&clean).await?;
+
+    let dir = fs::symlink_metadata(&clean).await?;
+    if dir.file_type().is_symlink() || !dir.is_dir() || dir.mode() & 0o077 != 0 {
         return Err(Error::InsecurePath);
     }
 
-    let path = fs::canonicalize(directory).await?.join("orbe.sqlite3");
+    let path = fs::canonicalize(&clean).await?.join("orbe.sqlite3");
     if let Err(error) = fs::OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -118,7 +236,12 @@ async fn private_database(directory: &Path) -> Result<PathBuf, Error> {
         return Err(error.into());
     }
     let file = fs::symlink_metadata(&path).await?;
-    if !file.is_file() || file.nlink() != 1 || file.mode() & 0o077 != 0 {
+    if file.file_type().is_symlink()
+        || !file.is_file()
+        || file.nlink() != 1
+        || file.mode() & 0o077 != 0
+        || file.uid() != dir.uid()
+    {
         return Err(Error::InsecurePath);
     }
     Ok(path)
@@ -182,7 +305,7 @@ impl Storage for SqliteStore {
     ) -> Result<(SessionId, RequestId), Error> {
         let workspace = project_key(conversation.workspace()).await?;
         let thread = conversation.thread_id().as_str();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
             "INSERT INTO sessions (workspace, runtime, thread_id) VALUES (?, 'codex', ?)
              ON CONFLICT DO NOTHING",
@@ -210,6 +333,16 @@ impl Storage for SqliteStore {
         .await?
         .ok_or(Error::Pending)?;
         let request = RequestId::new(id)?;
+        if let Some(check_web_policy) = self.voice {
+            let marked = sqlx::query(
+                "UPDATE requests SET playback = 'pending', web_verified = ? WHERE id = ?",
+            )
+            .bind(check_web_policy.then_some(false))
+            .bind(request.as_str())
+            .execute(&mut *tx)
+            .await?;
+            require_one(&marked, Error::StaleRequest)?;
+        }
         tx.commit().await?;
         Ok((session, request))
     }
@@ -233,15 +366,11 @@ impl Storage for SqliteStore {
     }
 
     async fn abandon(&self, session: &SessionId, request: &RequestId) -> Result<(), Error> {
-        let result = sqlx::query(
-            "UPDATE requests SET state = 'abandoned', updated_at = unixepoch()
-             WHERE session_id = ? AND id = ? AND turn_id IS NULL AND state = 'pending'",
-        )
-        .bind(session.as_str())
-        .bind(request.as_str())
-        .execute(&self.pool)
-        .await?;
-        require_one(&result, Error::StaleRequest)
+        self.release(session, request, false).await
+    }
+
+    async fn refuse(&self, session: &SessionId, request: &RequestId) -> Result<(), Error> {
+        self.release(session, request, true).await
     }
 
     async fn finish_displayed(
@@ -250,25 +379,9 @@ impl Storage for SqliteStore {
         request: &RequestId,
         turn: &TurnId,
     ) -> Result<(), Error> {
-        let mut tx = self.pool.begin().await?;
-        let result = sqlx::query(
-            "UPDATE requests SET state = 'finished', updated_at = unixepoch()
-             WHERE session_id = ? AND id = ? AND turn_id = ? AND state = 'pending'",
-        )
-        .bind(session.as_str())
-        .bind(request.as_str())
-        .bind(turn.as_str())
-        .execute(&mut *tx)
-        .await?;
-        require_one(&result, Error::StaleRequest)?;
-        let result = sqlx::query("UPDATE sessions SET last_displayed = ? WHERE id = ?")
-            .bind(turn.as_str())
-            .bind(session.as_str())
-            .execute(&mut *tx)
-            .await?;
-        require_one(&result, Error::StaleRequest)?;
-        tx.commit().await?;
-        Ok(())
+        self.finish(session, request, turn, Completion::Completed)
+            .await
+            .map(drop)
     }
 }
 

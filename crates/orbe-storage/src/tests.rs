@@ -1,4 +1,5 @@
 use super::*;
+use orbe_core::delegation::{ChatId, ChatStatus, DelegationStore, ReceiptId};
 use std::os::unix::fs::PermissionsExt;
 use tempfile::tempdir;
 
@@ -181,17 +182,17 @@ async fn unknown_schema_is_left_untouched() -> Result<(), Error> {
     let root = tempdir()?;
     let data = root.path().join("data");
     let store = SqliteStore::open(&data).await?;
-    sqlx::query("PRAGMA user_version = 4")
+    sqlx::query("PRAGMA user_version = 7")
         .execute(&store.pool)
         .await?;
     assert!(matches!(
         SqliteStore::open(&data).await,
-        Err(Error::Schema(4))
+        Err(Error::Schema(7))
     ));
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&store.pool)
         .await?;
-    assert_eq!(version, 4);
+    assert_eq!(version, 7);
     Ok(())
 }
 
@@ -208,6 +209,31 @@ async fn reject_public_or_redirected_storage() -> Result<(), Error> {
     fs::symlink(&data, &alias).await?;
     assert!(matches!(
         SqliteStore::open(&alias).await,
+        Err(Error::InsecurePath)
+    ));
+    let trailing = PathBuf::from(format!("{}/", alias.display()));
+    assert!(matches!(
+        SqliteStore::open(&trailing).await,
+        Err(Error::InsecurePath)
+    ));
+    let nested = alias.join("child");
+    assert!(matches!(
+        SqliteStore::open(&nested).await,
+        Err(Error::InsecurePath)
+    ));
+    assert!(!data.join("child").exists());
+    assert!(matches!(
+        SqliteStore::open(&data.join("..").join("data")).await,
+        Err(Error::InsecurePath)
+    ));
+    assert!(matches!(
+        SqliteStore::open(Path::new("relative/data")).await,
+        Err(Error::InsecurePath)
+    ));
+    let blocker = root.path().join("blocker");
+    fs::write(&blocker, b"not a directory").await?;
+    assert!(matches!(
+        SqliteStore::open(&blocker.join("data")).await,
         Err(Error::InsecurePath)
     ));
     fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).await?;
@@ -322,7 +348,9 @@ async fn an_explicit_refusal_closes_the_intent_and_allows_the_next_send() -> Res
         dispatch(&store, &mut runtime, "refused").await,
         Err(DispatchError::Refused(_))
     ));
-    assert_eq!(store.load(&project).await?.unwrap().pending, None);
+    let saved = store.load(&project).await?.unwrap();
+    assert_eq!(saved.pending, None);
+    assert_eq!(store.work(&saved.id).await?.issue, Some(Issue::Refused));
     assert!(matches!(
         dispatch(&store, &mut runtime, "lost").await,
         Err(DispatchError::Send(_))
@@ -331,5 +359,228 @@ async fn an_explicit_refusal_closes_the_intent_and_allows_the_next_send() -> Res
     assert_eq!(pending.turn, None);
     assert_ne!(runtime.1[0], runtime.1[1]);
     assert_eq!(runtime.1, [runtime.1[0].clone(), pending.id]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn version_three_requests_remain_ordinary_and_only_a_checked_turn_can_be_confirmed()
+-> Result<(), Error> {
+    let dir = tempdir()?;
+    let database = dir.path().join("data");
+    let options = SqliteConnectOptions::new().filename(private_database(&database).await?);
+    let pool = SqlitePoolOptions::new().connect_with(options).await?;
+    for migration in [
+        include_str!("../migrations/0001.sql"),
+        include_str!("../migrations/0002.sql"),
+        include_str!("../migrations/0003.sql"),
+    ] {
+        sqlx::raw_sql(migration).execute(&pool).await?;
+    }
+    let old = SqliteStore { pool, voice: None };
+    let project = Conversation::new(ThreadId::new("thread")?, dir.path().to_owned());
+    let (session, request) = old.record_intent(&project).await?;
+    let first = TurnId::new("first")?;
+    old.acknowledge(&session, &request, &first).await?;
+    sqlx::query("UPDATE requests SET state = 'finished' WHERE id = ?")
+        .bind(request.as_str())
+        .execute(&old.pool)
+        .await?;
+    sqlx::query("UPDATE sessions SET last_displayed = ? WHERE id = ?")
+        .bind(first.as_str())
+        .bind(session.as_str())
+        .execute(&old.pool)
+        .await?;
+    for (name, status) in [("old", "replied"), ("a", "accepted"), ("b", "timed_out")] {
+        sqlx::query(
+            "INSERT INTO requests(id, session_id, turn_id, state) VALUES (?1, ?2, ?1, 'finished')",
+        )
+        .bind(name)
+        .bind(session.as_str())
+        .execute(&old.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO delegations(parent_id, call_id, chat_id, receipt_id, project, instance_id, status)
+             VALUES (?1, ?1, 'shared-chat', ?1, '/Atlas', 'original', ?2)",
+        ).bind(name).bind(status).execute(&old.pool).await?;
+    }
+    old.pool.close().await;
+    let store = SqliteStore::open(&database).await?;
+    let chat = ChatId::new("shared-chat")?;
+    for (receipt, status) in [("b", ChatStatus::Shared), ("a", ChatStatus::Failed)] {
+        store
+            .observe_chat(&session, &chat, &ReceiptId::new(receipt)?, status)
+            .await?;
+    }
+    let work = store.work(&session).await?;
+    assert_eq!(work.assignments.len(), 2);
+    assert_eq!(work.assignments[0].status, ChatStatus::Failed);
+    assert_eq!(work.assignments[1].status, ChatStatus::Shared);
+    assert_eq!(
+        store
+            .assignment(&session, &TurnId::new("a")?)
+            .await?
+            .as_ref(),
+        work.assignments.first()
+    );
+    assert!(!store.needs_web_proof(&session, &first).await?);
+    assert_eq!(store.work(&session).await?.replies, [] as [TurnId; 0]);
+    assert_eq!(
+        store
+            .load(project.workspace())
+            .await?
+            .unwrap()
+            .last_displayed,
+        Some(first.clone())
+    );
+    assert!(matches!(
+        store.confirm_web(&session, &first).await,
+        Err(Error::StaleRequest)
+    ));
+    let (same, request) = store.for_dispatch(true).record_intent(&project).await?;
+    assert_eq!(same, session);
+    let next = TurnId::new("next")?;
+    store.acknowledge(&session, &request, &next).await?;
+    assert!(matches!(
+        store.confirm_web(&session, &next).await,
+        Err(Error::StaleRequest)
+    ));
+    store.finish_displayed(&session, &request, &next).await?;
+    assert!(store.needs_web_proof(&session, &next).await?);
+    store.played(&session, &next).await?;
+    let blocked = store.work(&session).await?;
+    assert_eq!(blocked.issue, Some(Issue::Unverified));
+    assert_eq!(blocked.replies, [] as [TurnId; 0]);
+    store.confirm_web(&session, &next).await?;
+    assert_eq!(
+        store.work(&session).await?.replies,
+        std::slice::from_ref(&next)
+    );
+    assert!(!store.needs_web_proof(&session, &next).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn earlier_playback_and_recovery_cannot_move_a_newer_cursor() -> Result<(), Error> {
+    let dir = tempdir()?;
+    let data = dir.path().join("data");
+    let store = SqliteStore::open(&data).await?;
+    let project = Conversation::new(ThreadId::new("thread")?, dir.path().to_owned());
+    let first = TurnId::new("first")?;
+    let (session, request) = store.for_dispatch(false).record_intent(&project).await?;
+    store.acknowledge(&session, &request, &first).await?;
+    store.finish_displayed(&session, &request, &first).await?;
+
+    for (name, completion, issue) in [
+        (
+            "interrupted",
+            Completion::Interrupted,
+            Some(Issue::Interrupted),
+        ),
+        ("failed", Completion::Failed, Some(Issue::Failed)),
+        ("latest", Completion::Completed, None),
+    ] {
+        let turn = TurnId::new(name)?;
+        let (_, id) = store.for_dispatch(false).record_intent(&project).await?;
+        store.acknowledge(&session, &id, &turn).await?;
+        store.finish(&session, &id, &turn, completion).await?;
+        assert_eq!(store.work(&session).await?.issue, issue);
+    }
+    sqlx::query("UPDATE requests SET state='pending', outcome=NULL WHERE id = ?")
+        .bind(request.as_str())
+        .execute(&store.pool)
+        .await?;
+    store.pool.close().await;
+
+    let store = SqliteStore::open(&data).await?;
+    let latest = TurnId::new("latest")?;
+    assert_eq!(
+        store
+            .finish(&session, &request, &first, Completion::Completed)
+            .await?,
+        latest
+    );
+    assert_eq!(
+        store.work(&session).await?.replies,
+        [first.clone(), latest.clone()]
+    );
+    store.played(&session, &first).await?;
+    store.played(&session, &first).await?;
+    assert_eq!(
+        store.work(&session).await?.replies,
+        std::slice::from_ref(&latest)
+    );
+    assert_eq!(
+        store
+            .load(project.workspace())
+            .await?
+            .unwrap()
+            .last_displayed,
+        Some(latest)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn work_isolates_pending_replies_from_unverified_turns_and_tracked_delegations()
+-> Result<(), Error> {
+    use orbe_core::delegation::{CallId, DelegationStore, Target};
+
+    let root = tempdir()?;
+    let data = root.path().join("data");
+    let workspace = root.path().join("project");
+    fs::create_dir(&workspace).await?;
+    let store = SqliteStore::open(&data).await?;
+    let project = Conversation::new(ThreadId::new("thread-work-cap")?, workspace);
+
+    // Record one genuinely playable direct voice reply early in the session.
+    let (session, reply_req) = store.for_dispatch(false).record_intent(&project).await?;
+    let reply_turn = TurnId::new("playable-first")?;
+    store.acknowledge(&session, &reply_req, &reply_turn).await?;
+    store
+        .finish(&session, &reply_req, &reply_turn, Completion::Completed)
+        .await?;
+
+    // Add an unverified web turn that can never be marked played.
+    let (_, web_req) = store.for_dispatch(true).record_intent(&project).await?;
+    let web_turn = TurnId::new("unverified-web")?;
+    store.acknowledge(&session, &web_req, &web_turn).await?;
+    store
+        .finish(&session, &web_req, &web_turn, Completion::Completed)
+        .await?;
+
+    // Add 260 tracked delegations (exceeding the 256-item delegation cap).
+    for index in 0..260 {
+        let (_, req) = store.record_intent(&project).await?;
+        let turn = TurnId::new(format!("delegation-{index}"))?;
+        store.acknowledge(&session, &req, &turn).await?;
+        store
+            .begin_delegation(
+                &session,
+                &req,
+                &turn,
+                &CallId::new(format!("call-{index}"))?,
+                Target::New,
+            )
+            .await?;
+        store
+            .finish(&session, &req, &turn, Completion::Completed)
+            .await?;
+    }
+
+    // Add one idle completed typed turn as the latest row.
+    let (_, latest_req) = store.record_intent(&project).await?;
+    let latest_turn = TurnId::new("idle-latest")?;
+    store
+        .acknowledge(&session, &latest_req, &latest_turn)
+        .await?;
+    store
+        .finish(&session, &latest_req, &latest_turn, Completion::Completed)
+        .await?;
+
+    let snapshot = store.work(&session).await?;
+    assert_eq!(snapshot.issue, None);
+    assert_eq!(snapshot.replies, [reply_turn]);
+    assert_eq!(snapshot.assignments.len(), 256);
+    assert!(snapshot.truncated);
     Ok(())
 }
