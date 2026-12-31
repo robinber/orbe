@@ -52,6 +52,10 @@ impl Server {
         Ok(())
     }
 
+    pub(crate) async fn close(mut self) -> Result<()> {
+        Ok(self.0.close(None).await?)
+    }
+
     pub(crate) async fn reply(&mut self, method: &str, result: Value) -> Result<()> {
         let request = self.receive(method).await?;
         self.send(json!({"id":request["id"], "result":result}))

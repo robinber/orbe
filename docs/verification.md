@@ -57,7 +57,8 @@ In a separate test, the local CLI accepted a message and its output was withheld
 4. When a CLI command only offers acceptance and cancellation, use **Stop turn** and check for interruption of the correct turn. Return to the app, complete a separate question, then click **×**. Check that the private server exits, its socket is cleaned up and any separately launched CLI server remains alive.
 5. Reopen the app and ask for the last answer. Confirm the main thread ID is unchanged and the CLI project still has its own saved conversation. In that project, use CLI voice with Orca available. Compare the entire assignment, host, directory and target with the CLI preview. Check **Decline** and verify no assignment was sent.
 6. Make a turn fail in the app, for example by disconnecting the network. Check that the app stays open, shows **Turn failed** and answers the next request once the network is back.
-7. Stop the private server while a request is being sent, then reopen the app. If the request is missing from history, check that the capsule shows **Delivery unconfirmed** and that speaking sends nothing. Click **Release request** and verify that the next request starts one turn in the same thread.
+7. Stop the private server while a request is being sent. Check that the capsule shows **Reconnecting Codex**, a new private server starts and general questions still get an answer. If the request is missing from history, check that the capsule shows **Delivery unconfirmed** and that speaking sends nothing. Click **Release request** and verify that the next request starts one turn in the same thread.
+8. Stop the server while an approval is displayed. Check that the card disappears at once and that no decision or request is sent after Orbe reconnects. Then make the Codex CLI unavailable and stop the server again. Expect an alert without repeated attempts. Restore the CLI, choose **Try Again** and check that the same conversation opens.
 
 ### Direct project work
 
@@ -113,6 +114,31 @@ Record timings and counts only. Measure key release to first useful audio separa
 
 A real Gemini session refusal left the terminal usable. The local WebSocket and audio tests cover intermediate speech and idle events while Codex works. A lost or late close after the reply leaves playback and voice running. A second valid tool call before or after the result ends only that press. Malformed requests remain errors. These checks do not establish recognition quality, physical microphone behavior or end-to-end speech latency.
 
+### Background agents
+
+Run `cargo run -p orbe-hub` from a disposable project that is also open in Orca. The console prints every command. The voice mode uses the same tasks, so these checks need no microphone or Gemini key.
+
+1. Ask Codex a question about a file, then continue the task with `tell 1 TEXT`. Check that the answer uses the earlier context.
+2. Ask the same task to change the file. Check the path and reason, then `approve ID`. The file must be unchanged until then. Repeat with `decline ID`.
+3. Ask Codex to run a long command, then `stop N`. Check that the task ends as stopped and that the command is gone.
+4. Start a Claude and a Gemini task. Both chats must appear in Orca. Continue one, stop it during a long answer, then `quit`. If an agent ignores the stop, the task must end with that reason after 20 seconds. The chats must remain in Orca. No `codex app-server` process or `/tmp/orbe-*` directory from this run may remain.
+5. Repeat a Claude task in a folder that is not open in Orca. The task must fail with that reason.
+6. While Codex runs a long command, `quit`. Repeat and kill the console with `kill -KILL`. Within five seconds the server, the command, the `orbe-watch` process and the `/tmp/orbe-*` directory must be gone.
+7. Pipe one request that needs a write into the console, so that its input closes. It must end without changing the file.
+8. Repeat, but send `approve ID` just before the input closes. The console must wait for the answer and the file must change.
+9. Ask `web` for today's news. The answer must come from a search, and the task must take no follow-up.
+10. Ask Codex for an analysis, then `show N`. The first line must be a spoken summary of a few sentences, without Markdown.
+11. Run `projects`, then `use` another one. Ask Codex and `quick` for their working directory. Ask Codex to change a file and check the path in the request before `decline ID`. A task started earlier must stay in its own project. `use` with an unknown name must change nothing.
+
+Then check the voice with `orbe --agents`.
+
+1. Ask Codex for an analysis and confirm it in a second press, such as “On est d'accord, tu le lances en arrière-plan.” No second task may start.
+2. After the announcement, ask “Répète, s'il te plaît.” and then “Tu n'as pas plus d'infos ?” Orbe must repeat that result, then go through the rest, without starting a task.
+3. Ask for something on the internet. A web task must start.
+4. Name another project in a request, then ask to move to a third one and start a task without naming it. Check the project of each task in the terminal, and the name in the capsule.
+
+On December 31, 2026, these checks passed with Codex 0.179.0, Claude Code 2.1.355 and Orca 1.4.327. Gemini ignored a stop during a long answer and Orbe reported it. Claude stopped in one second. A first live voice session started Codex tasks and announced their results. It also failed the first three voice checks above, which led to the current behaviour. The four voice checks have not been run since.
+
 ## Limits
 
 The live checks cover client restarts with a running local server. They do not establish that running work survives a server shutdown or machine restart. Orca can still act on a command dispatched before a cancellation arrives.
@@ -127,7 +153,7 @@ Repeat with two accepted receipts in the same project and chat. Let one wait exp
 
 Use a disposable registered worktree. On both a fresh and a resumed thread, ask Orca to coordinate five read-only reviewers. Inspect the complete assignment before approval. The existing tool accepts the exact first line `ORBE_ORCHESTRATE` for this intent. Orbe replaces it with instructions for a fresh local run whose objective is `Orbe:<request-id>`. The identifier correlates evidence and grants no permission. Compare the preview with the single sent message.
 
-1. Check the original receipt and local worktree instance. Verify the approved instruction in `agent read`, exactly one matching non-legacy run in `orchestration run-list`, and the complete `orchestration task-list` for that run. A partial chat or a run inventory beyond four pages of 20 cannot establish the link.
+1. Check the original receipt and local worktree instance. Verify the approved instruction in `agent read`, exactly one matching non-legacy run in `orchestration run-list`, and the complete `orchestration task-list` for that run. A partial chat or a run inventory beyond 50 pages of 100 cannot establish the link.
 2. Return an early shared coordinator reply. Add a fifth task after the first four, then return a blocked task, a failed task and an outage. Confirm that progress updates remain silent, checks back off and the last valid counts survive. Ask a general question and verify that a slow status check cannot delay a Codex approval.
 3. Complete every task with a dated result. Require the coordinator’s final line `ORBE_FINAL <request-id> <run-id> <finding>` after the matching user instruction. A later message mentioning a task from the same run supersedes an earlier conclusion. A notification from another run must leave it intact.
 4. Repeat with two assignments sharing a chat. Check both states in order and verify each receipt keeps its own run. Replace the chat or the registered instance and check that Orbe withholds new findings. Restore the original evidence, reopen the app and request progress after an unrelated question. Verify that only read commands ran after approval and that no report text appears in SQLite.

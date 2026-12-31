@@ -4,10 +4,10 @@ use std::collections::VecDeque;
 use std::future::{pending, ready};
 
 #[derive(Default)]
-struct Device {
-    events: VecDeque<Input>,
-    idle_polls: usize,
-    played: Vec<i16>,
+pub(super) struct Device {
+    pub(super) events: VecDeque<Input>,
+    pub(super) idle_polls: usize,
+    pub(super) played: Vec<i16>,
     playback_started: bool,
     speech_finished: usize,
     fail_poll_after: Option<usize>,
@@ -197,7 +197,7 @@ fn transcript() -> Incoming {
     Incoming::Transcript("Épelle Orbe".into())
 }
 
-fn microphone() -> Device {
+pub(super) fn microphone() -> Device {
     Device {
         events: [
             Input::Samples(vec![1]),
@@ -338,7 +338,7 @@ async fn fast_synthesis_cannot_overfill_the_fifteen_second_speaker_buffer() -> R
         Some(&TurnId::new("test")?),
     )
     .await?;
-    assert!(matches!(end, End::Finished));
+    assert!(matches!(end, End::Finished { .. }));
     assert_eq!(audio.played.len(), 35 * 24_000);
     assert!(audio.peak < 15 * 24_000);
     Ok(())
@@ -363,7 +363,7 @@ async fn a_long_announcement_finishes_and_a_stalled_connection_is_not_retried() 
         Some(&TurnId::new("test")?),
     )
     .await?;
-    assert!(matches!(end, End::Finished));
+    assert!(matches!(end, End::Finished { .. }));
     assert!(script.spoken);
     assert_eq!(audio.played, [1]);
 
@@ -379,7 +379,7 @@ async fn a_long_announcement_finishes_and_a_stalled_connection_is_not_retried() 
         ),
     )
     .await??;
-    assert!(matches!(end, End::Finished));
+    assert!(matches!(end, End::Finished { .. }));
     assert!(port.capsule.take_announcement().is_none());
     Ok(())
 }
@@ -1231,13 +1231,13 @@ async fn audit_counts_and_findings_only_reach_the_speech_channel() -> Result<()>
 
 #[tokio::test(start_paused = true)]
 async fn long_live_reply_is_paced_through_the_fifteen_second_speaker_buffer() -> Result<()> {
-    // 30 chunks of 3 seconds (90s total) exercise the full ANNOUNCEMENT_LIMIT
+    // 80 chunks of 3 seconds (240s total) exercise the full REPLY_LIMIT
     // and backpressure on the speaker channel when draining starts.
     let port = Port::default();
     let mut timer = time::interval(POLL);
     let mut audio = microphone();
     let mut reply = Vec::new();
-    for _ in 0..30 {
+    for _ in 0..80 {
         reply.push(Incoming::Samples(vec![1; 3 * 24_000]));
     }
     reply.push(Incoming::Idle);
@@ -1254,7 +1254,7 @@ async fn long_live_reply_is_paced_through_the_fifteen_second_speaker_buffer() ->
     )
     .await?;
     assert!(!restart);
-    assert_eq!(audio.played.len(), 90 * 24_000);
+    assert_eq!(audio.played.len(), 240 * 24_000);
     assert!(audio.peak < 15 * 24_000);
     assert_eq!(audio.speech_finished, 1);
     Ok(())
@@ -1421,6 +1421,59 @@ async fn verify_surfaces_approval_and_refusal_instead_of_verification_failure() 
             notice.contains(expected),
             "{notice:?} did not contain {expected:?}"
         );
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_lost_with_codex_is_never_reported_as_unsent() -> Result<()> {
+    let verify = Route::Verify {
+        linked: false,
+        named: false,
+    };
+    for (route, lost, expected) in [
+        (Route::Work, true, "Do not repeat"),
+        (verify, true, "Ne la répète pas"),
+        (Route::Work, false, "se reconnecte"),
+        (verify, false, "se reconnecte"),
+    ] {
+        let port = Port::default();
+        let request = port.ready();
+        let mut script = Script {
+            events: [call(), transcript()].into(),
+            reply: vec![Incoming::Idle],
+            ..Script::default()
+        };
+        if !lost {
+            port.capsule.disconnected();
+        }
+        let terminal = async {
+            if lost {
+                // Codex can already be back when the voice learns about it.
+                drop(request.await?);
+            }
+            Result::Ok(())
+        };
+        let mut audio = microphone();
+        let mut timer = time::interval(POLL);
+        tokio::try_join!(
+            press(
+                &mut audio,
+                &mut timer,
+                ready(Ok((&mut script, route))),
+                &port
+            ),
+            terminal
+        )?;
+        let status = script.sent.iter().find_map(|message| match message {
+            Outgoing::Reply {
+                response: Response::Status(text),
+                ..
+            } => Some(text.as_str()),
+            _ => None,
+        });
+        let message = port.search.notice.take().or(status).unwrap();
+        assert!(message.contains(expected), "{message:?}");
     }
     Ok(())
 }

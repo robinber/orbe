@@ -848,6 +848,10 @@ async fn incomplete_or_ambiguous_evidence_blocks_work_without_offering_release()
 }
 
 impl State {
+    pub(crate) fn accept_click(&self) -> Option<String> {
+        self.review.borrow().as_ref()?.action(true)
+    }
+
     pub(crate) fn mock_decision(&self, pending: bool) {
         self.review.replace(pending.then(|| {
             Rc::new(Review {

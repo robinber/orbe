@@ -2,26 +2,27 @@
 
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::fs::Permissions;
-use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use objc2::{MainThreadMarker, rc::autoreleasepool};
-use objc2_app_kit::NSAlert;
+use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn};
 use objc2_foundation::{NSString, ns_string};
+use orbe_codex::{Error, Server};
 use rustix::fs::{FileType, FlockOperation, Mode, OFlags, flock, fstat, mkdirat, open, openat};
-use rustix::process::{Pid, Signal, geteuid, kill_process_group};
-use tokio::process::Child;
-use tokio::time::{sleep, timeout};
+use rustix::process::geteuid;
+use tokio::sync::watch;
+use tokio::time::{Instant, sleep};
 
-use crate::{Options, Result, capsule, run_session, session, with_runtime};
+use crate::{Options, Result, attach, capsule, input, run_session, session, voice, with_runtime};
 
+const RETRY: Duration = Duration::from_millis(500);
+const RETRY_LIMIT: Duration = Duration::from_secs(8);
+const STABLE: Duration = Duration::from_secs(60);
 const BINARIES: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 const USER_BINARIES: [&str; 5] = [
     ".local/bin",
@@ -75,7 +76,15 @@ fn finder_path(home: Option<&Path>) -> OsString {
 
 #[must_use = "dropping InstanceLock releases the single-instance file lock"]
 struct InstanceLock {
-    _fd: OwnedFd,
+    fd: OwnedFd,
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        // A child being spawned can briefly inherit the descriptor, and closing
+        // ours would leave the lock held. Closing still releases it on failure.
+        let _ = flock(&self.fd, FlockOperation::Unlock);
+    }
 }
 
 fn acquire_instance_lock(assistant_cwd: &Path) -> Result<InstanceLock> {
@@ -98,7 +107,7 @@ fn acquire_instance_lock(assistant_cwd: &Path) -> Result<InstanceLock> {
         return Err("invalid Orbe instance lock file".into());
     }
     match flock(&fd, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(InstanceLock { _fd: fd }),
+        Ok(()) => Ok(InstanceLock { fd }),
         Err(rustix::io::Errno::WOULDBLOCK) => {
             Err("Orbe is already running. Check the menu bar or capsule.".into())
         }
@@ -108,18 +117,24 @@ fn acquire_instance_lock(assistant_cwd: &Path) -> Result<InstanceLock> {
 
 pub(super) fn run() -> Result<()> {
     let mtm = MainThreadMarker::new().ok_or("launch Orbe on the macOS main thread")?;
-    let result = launch(mtm);
-    if let Err(error) = &result {
-        autoreleasepool(|_| {
+    loop {
+        let Err(error) = launch(mtm) else {
+            return Ok(());
+        };
+        let retry = autoreleasepool(|_| {
             let _ = capsule::application(mtm);
             let alert = NSAlert::new(mtm);
             alert.setMessageText(ns_string!("Orbe could not continue"));
             alert.setInformativeText(&NSString::from_str(&error.to_string()));
+            alert.addButtonWithTitle(ns_string!("Try Again"));
+            alert.addButtonWithTitle(ns_string!("Quit"));
             alert.window().orderFrontRegardless();
-            alert.runModal();
+            alert.runModal() == NSAlertFirstButtonReturn
         });
+        if !retry {
+            return Err(error);
+        }
     }
-    result
 }
 
 fn launch(mtm: MainThreadMarker) -> Result<()> {
@@ -134,43 +149,107 @@ fn launch(mtm: MainThreadMarker) -> Result<()> {
     })?;
     let _instance = acquire_instance_lock(&cwd)?;
     let directory = session::data_directory(&home, &cwd)?;
-    let private = tempfile::Builder::new()
-        .prefix("orbe-")
-        .permissions(Permissions::from_mode(0o700))
-        .tempdir_in("/tmp")?;
+    let program = resolve_binary("codex", path);
+    with_runtime(|runtime| {
+        runtime.block_on(async {
+            let mut server = None;
+            let result = run_session(true, &cwd, None, async |lines, switch, port| {
+                recover(&mut server, &program, &cwd, &directory, lines, switch, port).await
+            })
+            .await;
+            // Closing Orbe never stops a server supplied to the CLI.
+            let stopped = match server {
+                Some(server) => server.stop().await,
+                None => Ok(()),
+            };
+            result?;
+            Ok(stopped?)
+        })
+    })
+}
+
+fn transient(error: &(dyn std::error::Error + 'static)) -> bool {
+    // A failed send wraps the connection error that interrupted it.
+    std::iter::successors(Some(error), |error| error.source())
+        .find_map(|error| error.downcast_ref())
+        .is_some_and(|error| {
+            matches!(
+                error,
+                Error::Socket(_)
+                    | Error::Disconnected
+                    | Error::Timeout
+                    | Error::Startup
+                    | Error::Exited(_)
+            )
+        })
+}
+
+// Growing delays, then none. A conversation that lasted earns a full set again.
+fn next_delay(previous: Option<Duration>, lasted: Duration) -> Option<Duration> {
+    match previous {
+        Some(delay) if lasted < STABLE => (delay < RETRY_LIMIT).then_some(delay * 2),
+        _ => Some(RETRY),
+    }
+}
+
+// The capsule and voice outlive each connection. Only the saved references
+// cross over, so an interrupted request is looked up and never sent again.
+async fn recover(
+    server: &mut Option<Server>,
+    program: &Path,
+    cwd: &Path,
+    directory: &Path,
+    mut lines: input::Lines,
+    switch: watch::Sender<bool>,
+    port: &voice::Port,
+) -> Result<()> {
+    // Waiting cannot fix an installation that never started.
+    *server = Some(Server::start(program, child_path(), cwd).await?);
+    let mut delay = None;
+    loop {
+        let started = Instant::now();
+        let connection = connect(server, program, cwd, directory, &mut lines, &switch, port);
+        let Err(error) = connection.await else {
+            return Ok(());
+        };
+        let lasted = if port.capsule.offline() {
+            Duration::ZERO
+        } else {
+            started.elapsed()
+        };
+        delay = next_delay(delay, lasted).filter(|_| transient(&*error));
+        let Some(pause) = delay else {
+            return Err(error);
+        };
+        port.capsule.disconnected();
+        sleep(pause).await;
+    }
+}
+
+async fn connect(
+    slot: &mut Option<Server>,
+    program: &Path,
+    cwd: &Path,
+    directory: &Path,
+    lines: &mut input::Lines,
+    switch: &watch::Sender<bool>,
+    port: &voice::Port,
+) -> Result<()> {
+    // Keep a server that outlived its connection. It may still be running a turn.
+    slot.take_if(|server| !server.is_running());
+    let server = match slot {
+        Some(server) => server,
+        None => slot.insert(Server::start(program, child_path(), cwd).await?),
+    };
     let options = Options {
-        socket: private.path().join("codex.sock"),
+        socket: server.socket().to_owned(),
         resume: None,
         voice: true,
     };
-    let result = with_runtime(|runtime| {
-        runtime.block_on(async {
-            let mut server = tokio::process::Command::new(resolve_binary("codex", path))
-                .env("PATH", path)
-                .current_dir(&cwd)
-                .args([
-                    "app-server",
-                    "--enable",
-                    "request_permissions_tool",
-                    "--listen",
-                ])
-                .arg(format!("unix://{}", options.socket.display()))
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .process_group(0)
-                .kill_on_drop(true)
-                .spawn()
-                .map_err(|error| {
-                    format!("Cannot start the Codex CLI. Check its installation. {error}")
-                })?;
-            let session = std::pin::pin!(run_session(&options, &cwd, &directory, None));
-            supervise(&mut server, session).await
-        })
-    });
-    let cleanup = private.close();
-    result?;
-    Ok(cleanup?)
+    tokio::select! {
+        status = server.exited() => Err(Error::Exited(status?).into()),
+        result = attach(&options, cwd, directory, lines, switch, port) => result,
+    }
 }
 
 pub(super) fn workspace(home: &Path) -> Result<PathBuf> {
@@ -194,72 +273,319 @@ pub(super) fn workspace(home: &Path) -> Result<PathBuf> {
     Ok(cwd)
 }
 
-async fn supervise(server: &mut Child, session: impl Future<Output = Result<()>>) -> Result<()> {
-    let group = server
-        .id()
-        .and_then(|id| i32::try_from(id).ok())
-        .and_then(Pid::from_raw);
-    let result = tokio::select! {
-        status = server.wait() => {
-            if let Some(pid) = group {
-                let _ = kill_process_group(pid, Signal::KILL);
-            }
-            return Err(format!("Codex App Server stopped ({}). Check your Codex installation and account.", status?).into());
-        }
-        result = session => result,
-    };
-    // Closing Orbe never stops a server supplied to the CLI.
-    let stopped = stop(server).await;
-    result?;
-    stopped
-}
-
-async fn stop(server: &mut Child) -> Result<()> {
-    // Only signal our own unreaped child's process group. Let Codex remove its socket target.
-    let Some(id) = server.id() else { return Ok(()) };
-    let pid = Pid::from_raw(i32::try_from(id)?).ok_or("invalid Codex child ID")?;
-    match kill_process_group(pid, Signal::INT) {
-        Ok(()) | Err(rustix::io::Errno::SRCH) => {
-            if let Ok(status) = timeout(Duration::from_secs(3), server.wait()).await {
-                let _ = kill_process_group(pid, Signal::KILL);
-                status?;
-                return Ok(());
-            }
-        }
-        Err(error) => {
-            let _ = kill_process_group(pid, Signal::KILL);
-            server.kill().await?;
-            return Err(error.into());
-        }
-    }
-    let _ = kill_process_group(pid, Signal::KILL);
-    Ok(server.kill().await?)
-}
-
-pub(super) async fn wait_for_socket(socket: &Path) -> Result<()> {
-    timeout(Duration::from_secs(10), ready(socket))
-        .await
-        .map_err(|_| "Codex App Server did not start in time")?
-}
-
-async fn ready(socket: &Path) -> Result<()> {
-    loop {
-        // Codex can put a symlink in the freshly created private directory.
-        match tokio::fs::metadata(socket).await {
-            Ok(meta) if meta.file_type().is_socket() => return Ok(()),
-            Ok(_) => return Err("unexpected file at the Codex socket path".into()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                sleep(Duration::from_millis(25)).await;
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::{fs::symlink, net::UnixListener};
+    use crate::voice::{Port, tests::Server as Codex};
+    use rustix::process::{Pid, Signal, kill_process};
+    use serde_json::json;
+    use std::fs::Permissions;
+    use std::os::unix::fs::symlink;
+    use tokio::net::UnixListener;
+    use tokio::sync::mpsc::Sender;
+    use tokio::time::{self, timeout};
+
+    // Each process stands in for the CLI and links its socket to one listener,
+    // where the test plays the App Server.
+    struct Private {
+        _dir: tempfile::TempDir,
+        home: PathBuf,
+        cwd: PathBuf,
+        listener: UnixListener,
+        program: PathBuf,
+    }
+
+    impl Private {
+        fn new() -> Result<Self> {
+            let dir = tempfile::tempdir_in("/tmp")?;
+            let home = dir.path().canonicalize()?;
+            let private = Self {
+                cwd: workspace(&home)?,
+                listener: UnixListener::bind(home.join("listener"))?,
+                program: home.join("codex"),
+                home,
+                _dir: dir,
+            };
+            private.install("ln -s \"$home/listener\" \"${5#unix://}\"; exec /bin/sleep 120")?;
+            Ok(private)
+        }
+
+        fn install(&self, body: &str) -> Result<()> {
+            let home = self.home.display();
+            let script =
+                format!("#!/bin/sh\nhome='{home}'\necho $$ >> \"$home/started\"\n{body}\n");
+            std::fs::write(&self.program, script)?;
+            Ok(std::fs::set_permissions(
+                &self.program,
+                Permissions::from_mode(0o700),
+            )?)
+        }
+
+        fn started(&self) -> Result<Vec<i32>> {
+            let started = std::fs::read_to_string(self.home.join("started"))?;
+            started.lines().map(|id| Ok(id.parse()?)).collect()
+        }
+
+        fn kill(&self) -> Result<()> {
+            let latest = self.started()?.last().copied().and_then(Pid::from_raw);
+            Ok(kill_process(latest.ok_or("no server")?, Signal::KILL)?)
+        }
+
+        async fn open(&self, resume: bool) -> Result<Codex> {
+            Codex::connect(&self.listener, &self.cwd, resume, "on-request").await
+        }
+
+        // A new server first answers the readiness probe.
+        async fn launched(&self, resume: bool) -> Result<Codex> {
+            self.listener.accept().await?;
+            self.open(resume).await
+        }
+
+        async fn run(
+            &self,
+            verify: impl AsyncFnOnce(&Port, Sender<String>, watch::Receiver<bool>) -> Result<()>,
+        ) -> Result<()> {
+            let port = Port::default();
+            let (lines, clicks) = input::Lines::new(None);
+            let (switch, enabled) = watch::channel(false);
+            let mut server = None;
+            let directory = self.home.join(".orbe");
+            let session = Box::pin(recover(
+                &mut server,
+                &self.program,
+                &self.cwd,
+                &directory,
+                lines,
+                switch,
+                &port,
+            ));
+            // Long enough for every retry on a paused clock.
+            let (result, verified) = timeout(Duration::from_secs(120), async {
+                tokio::join!(session, verify(&port, clicks, enabled))
+            })
+            .await?;
+            if let Some(server) = server {
+                server.stop().await?;
+            }
+            verified?;
+            result
+        }
+    }
+
+    async fn offline(port: &Port) {
+        while !port.capsule.offline() {
+            sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(port.capsule.label_for_test(), "Reconnecting Codex");
+    }
+
+    #[tokio::test]
+    async fn a_dead_server_is_replaced_without_restarting_voice_or_resending() -> Result<()> {
+        let private = Private::new()?;
+        let project = private.home.join("Atlas");
+        std::fs::create_dir(&project)?;
+        private
+            .run(async |port, clicks, mut enabled| {
+                let mut codex = private.launched(false).await?;
+                enabled.changed().await?;
+                port.capsule.set_voice(capsule::Voice::Ready);
+                let reply = voice::tests::ask(port, "Fix the test");
+                codex
+                    .reply("turn/start", json!({"turn":{"id":"first"}}))
+                    .await?;
+                codex
+                    .send(json!({"method":"item/permissions/requestApproval","id":9,
+                        "params":{"threadId":"session","turnId":"first","itemId":"permission",
+                            "environmentId":"local","cwd":private.cwd,"reason":"Fix it",
+                            "permissions":{"fileSystem":{"write":[project]}}}}))
+                    .await?;
+                while !port.capsule.awaiting_decision() {
+                    sleep(Duration::from_millis(1)).await;
+                }
+                let stale = port.capsule.accept_click().ok_or("no approval")?;
+
+                private.kill()?;
+                offline(port).await;
+                assert!(port.capsule.accept_click().is_none());
+                assert!(port.capsule.busy());
+                assert!(reply.await.is_err());
+                clicks.send(stale).await?;
+
+                let mut codex = private.launched(true).await?;
+                // The lookup of the interrupted request, then of its unread reply.
+                codex.answer("first", "Fixed.").await?;
+                codex.answer("first", "Fixed.").await?;
+                while port.capsule.offline() {
+                    sleep(Duration::from_millis(1)).await;
+                }
+                assert_eq!(port.capsule.label_for_test(), "Reply ready");
+                assert!(!enabled.has_changed()?);
+
+                // Voice requests are never queued behind the stale click.
+                while voice::tests::status(port)
+                    .await?
+                    .message
+                    .contains("Nothing sent")
+                {
+                    tokio::task::yield_now().await;
+                }
+                let _reply = voice::tests::ask(port, "Next");
+                let next = codex.frame().await?;
+                assert_eq!(next["method"], "turn/start");
+                assert_eq!(next["params"]["input"][0]["text"], "Next");
+                codex
+                    .send(json!({"id":next["id"],"result":{"turn":{"id":"second"}}}))
+                    .await?;
+                clicks.send("/detach".into()).await?;
+                clicks.closed().await;
+                Ok(())
+            })
+            .await?;
+        let started = private.started()?;
+        assert_eq!(started.len(), 2);
+        assert_ne!(started[0], started[1]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_lost_connection_reattaches_to_the_same_server_and_leaves_the_send_unconfirmed()
+    -> Result<()> {
+        let private = Private::new()?;
+        private
+            .run(async |port, clicks, mut enabled| {
+                let mut codex = private.launched(false).await?;
+                enabled.changed().await?;
+                let reply = voice::tests::ask(port, "Work");
+                let sent = codex.frame().await?;
+                assert_eq!(sent["method"], "turn/start");
+                codex.close().await?;
+                offline(port).await;
+                assert!(reply.await.is_err());
+                let early = voice::tests::ask(port, "Too early").await?;
+                assert!(early.message.contains("Nothing sent"));
+
+                let mut codex = private.open(true).await?;
+                codex.answer("first", "Unrelated").await?;
+                while port.capsule.offline() {
+                    sleep(Duration::from_millis(1)).await;
+                }
+                let request = sent["params"]["clientUserMessageId"].as_str();
+                assert_eq!(
+                    port.capsule.accept_click(),
+                    request.map(|id| format!("/abandon {id}"))
+                );
+                let blocked = voice::tests::ask(port, "Again").await?;
+                assert!(blocked.message.contains("No new request was sent"));
+                clicks.send("/detach".into()).await?;
+                // Nothing was resent. The next frame is the detached connection closing.
+                assert!(codex.frame().await.is_err());
+                clicks.closed().await;
+                Ok(())
+            })
+            .await?;
+        assert_eq!(private.started()?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retries_are_bounded_when_the_server_never_comes_back() -> Result<()> {
+        let private = Private::new()?;
+        let mut waited = Duration::ZERO;
+        let error = private
+            .run(async |port, clicks, mut enabled| {
+                let _codex = private.launched(false).await?;
+                enabled.changed().await?;
+                private.install("exit 1")?;
+                private.kill()?;
+                offline(port).await;
+                time::pause();
+                let started = Instant::now();
+                clicks.closed().await;
+                waited = started.elapsed();
+                time::resume();
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert!(transient(&*error), "{error}");
+        assert!(waited >= Duration::from_secs(15), "{waited:?}");
+        assert!(private.started()?.len() <= 6);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_permission_mismatch_after_a_disconnect_is_not_retried() -> Result<()> {
+        let private = Private::new()?;
+        let error = private
+            .run(async |port, clicks, mut enabled| {
+                let mut codex = private.launched(false).await?;
+                enabled.changed().await?;
+                let _reply = voice::tests::ask(port, "Work");
+                codex
+                    .reply("turn/start", json!({"turn":{"id":"first"}}))
+                    .await?;
+                codex.close().await?;
+                let weakened = Codex::connect(&private.listener, &private.cwd, true, "never").await;
+                assert!(weakened.is_err());
+                clicks.closed().await;
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(error.downcast_ref(), Some(Error::Permissions)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_installation_that_never_starts_is_reported_at_once() -> Result<()> {
+        let private = Private::new()?;
+        private.install("exit 1")?;
+        let error = private
+            .run(async |_, clicks, _| {
+                clicks.closed().await;
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(error.downcast_ref(), Some(Error::Exited(_))));
+        assert_eq!(private.started()?.len(), 1);
+        std::fs::remove_file(&private.program)?;
+        let error = private.run(async |_, _, _| Ok(())).await.unwrap_err();
+        assert!(matches!(error.downcast_ref(), Some(Error::Launch(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn retry_delays_grow_until_a_conversation_lasts() {
+        let mut delay = None;
+        let delays: Vec<_> = std::iter::from_fn(|| {
+            delay = next_delay(delay, Duration::ZERO);
+            delay.map(|delay| delay.as_millis())
+        })
+        .collect();
+        assert_eq!(delays, [500, 1000, 2000, 4000, 8000]);
+        assert_eq!(next_delay(Some(RETRY_LIMIT), STABLE), Some(RETRY));
+    }
+
+    #[test]
+    fn only_connection_failures_are_transient() {
+        for error in [
+            Error::Launch(std::io::ErrorKind::NotFound.into()),
+            Error::Permissions,
+            Error::Mismatch,
+            Error::Protocol,
+            Error::IncompleteHistory,
+            Error::Rejected("thread/resume", None),
+        ] {
+            assert!(!transient(&error), "{error}");
+        }
+        let storage: orbe_storage::Error = std::io::Error::other("disk").into();
+        assert!(!transient(&storage));
+        for error in [Error::Disconnected, Error::Timeout] {
+            type Sent = orbe_core::DispatchError<orbe_storage::Error, Error>;
+            assert!(transient(&Sent::Send(error)));
+        }
+    }
 
     #[test]
     fn the_assistant_workspace_is_private_and_reused() -> Result<()> {
@@ -289,88 +615,6 @@ mod tests {
             assert!(workspace(&home).is_err());
             assert!(other.read_dir()?.next().is_none());
         }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn accepts_codex_socket_links_but_not_ordinary_files() -> Result<()> {
-        let dir = tempfile::tempdir_in("/tmp")?;
-        let socket = dir.path().join("socket");
-        let _listener = UnixListener::bind(&socket)?;
-        let link = dir.path().join("codex.sock");
-        symlink(&socket, &link)?;
-        timeout(Duration::from_secs(2), ready(&link)).await??;
-        std::fs::remove_file(&socket)?;
-        std::fs::write(&socket, [])?;
-        assert!(
-            timeout(Duration::from_secs(2), ready(&link))
-                .await?
-                .is_err()
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_broken_startup_reaps_the_private_server() -> Result<()> {
-        use std::os::unix::process::ExitStatusExt;
-        let dir = tempfile::tempdir()?;
-        let socket = dir.path().join("bad");
-        std::fs::write(&socket, [])?;
-        let mut child = tokio::process::Command::new("/bin/sleep")
-            .arg("30")
-            .process_group(0)
-            .kill_on_drop(true)
-            .spawn()?;
-        let error = supervise(&mut child, wait_for_socket(&socket))
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("unexpected file"));
-        assert!(child.id().is_none());
-        assert_eq!(child.wait().await?.signal(), Some(Signal::INT.as_raw()));
-        Ok(())
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn an_unresponsive_server_is_killed_after_the_grace_period() -> Result<()> {
-        use std::os::unix::process::ExitStatusExt;
-        use tokio::io::AsyncReadExt;
-        let mut child = tokio::process::Command::new("/bin/sh")
-            .args(["-c", "trap '' INT; printf x; exec /bin/sleep 120"])
-            .stdout(Stdio::piped())
-            .process_group(0)
-            .kill_on_drop(true)
-            .spawn()?;
-        assert_eq!(child.stdout.take().unwrap().read_u8().await?, b'x');
-        stop(&mut child).await?;
-        assert_eq!(child.wait().await?.signal(), Some(Signal::KILL.as_raw()));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn graceful_shutdown_also_cleans_up_surviving_process_group_members() -> Result<()> {
-        use tokio::io::{AsyncBufReadExt, BufReader};
-        let mut child = tokio::process::Command::new("/bin/sh")
-            .args([
-                "-c",
-                "(trap '' INT; exec /bin/sleep 120) & echo $!; exec /bin/sleep 120",
-            ])
-            .stdout(Stdio::piped())
-            .process_group(0)
-            .kill_on_drop(true)
-            .spawn()?;
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .await?;
-        let grandchild = Pid::from_raw(line.trim().parse::<i32>()?).ok_or("invalid grandchild")?;
-        assert!(rustix::process::test_kill_process(grandchild).is_ok());
-        stop(&mut child).await?;
-        timeout(Duration::from_secs(2), async {
-            while rustix::process::test_kill_process(grandchild) != Err(rustix::io::Errno::SRCH) {
-                sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await?;
         Ok(())
     }
 
@@ -425,9 +669,13 @@ mod tests {
                 .err()
                 .is_some_and(|error| error.to_string().contains("already running"))
         );
+        // A child spawned by a parallel test inherits the descriptor until it
+        // runs its program. Keep a copy to hold the worst case open.
+        let inherited = first.fd.try_clone()?;
         drop(first);
         let third = acquire_instance_lock(&cwd)?;
         drop(third);
+        drop(inherited);
 
         let lock = cwd.parent().unwrap().join("app.lock");
         std::fs::remove_file(&lock)?;

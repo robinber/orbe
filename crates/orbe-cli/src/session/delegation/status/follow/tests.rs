@@ -254,3 +254,55 @@ async fn unavailable_audit_does_not_hide_later_direct_answers() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn checks_slow_down_until_the_evidence_changes_or_a_wake_arrives() -> Result<()> {
+    let mut saved = Delegation {
+        project: None,
+        parent: RequestId::new("parent")?,
+        turn: TurnId::new("turn")?,
+        call: CallId::new("call")?,
+        chat: None,
+        receipt: None,
+        report: Some(ReportState::Waiting),
+        progress: None,
+        progress_at: None,
+        status: ChatStatus::Accepted,
+        observed_at: 0,
+    };
+    let wake = Notify::new();
+    let mut pace = Pace::new();
+    let mut check = async |saved: &Delegation| {
+        let start = tokio::time::Instant::now();
+        pace.note(std::slice::from_ref(saved));
+        pace.rest(&wake).await;
+        start.elapsed().as_secs()
+    };
+    for expected in [5, 10, 20, 40, 60, 60] {
+        assert_eq!(check(&saved).await, expected);
+        saved.observed_at += 1;
+        saved.progress_at = Some(saved.observed_at);
+    }
+    saved.progress = Some(Progress {
+        run: RunId::new("run_000000000001")?,
+        total: 2,
+        completed: 0,
+        failed: 0,
+        blocked: 0,
+    });
+    assert_eq!(check(&saved).await, 5);
+    assert_eq!(check(&saved).await, 10);
+    if let Some(progress) = &mut saved.progress {
+        progress.completed = 1;
+    }
+    assert_eq!(check(&saved).await, 5);
+    assert_eq!(check(&saved).await, 10);
+    saved.status = ChatStatus::Shared;
+    assert_eq!(check(&saved).await, 5);
+    assert_eq!(check(&saved).await, 10);
+    wake.notify_one();
+    assert_eq!(check(&saved).await, 0);
+    assert_eq!(check(&saved).await, 5);
+    assert_eq!(check(&saved).await, 10);
+    Ok(())
+}

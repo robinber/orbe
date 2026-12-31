@@ -24,7 +24,8 @@ use tokio::sync::{mpsc::Receiver, watch};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "Usage: orbe --socket PATH [--resume THREAD_ID] [--voice]";
+const USAGE: &str =
+    "Usage: orbe --socket PATH [--resume THREAD_ID] [--voice]\n       orbe --agents";
 
 struct Options {
     socket: PathBuf,
@@ -227,8 +228,20 @@ async fn interact(
     options: &Options,
     cwd: &Path,
     directory: &Path,
-    lines: input::Lines,
+    mut lines: input::Lines,
     voice: watch::Sender<bool>,
+    port: &voice::Port,
+) -> Result<()> {
+    attach(options, cwd, directory, &mut lines, &voice, port).await
+}
+
+// One connection. Finder lends the same input and voice switch to the next one.
+async fn attach(
+    options: &Options,
+    cwd: &Path,
+    directory: &Path,
+    lines: &mut input::Lines,
+    voice: &watch::Sender<bool>,
     port: &voice::Port,
 ) -> Result<()> {
     let finder = lines.finder();
@@ -279,14 +292,15 @@ async fn foreground(
     options: &Options,
     mut local: Local,
     mut client: orbe_codex::Client,
-    mut lines: input::Lines,
-    voice: watch::Sender<bool>,
+    lines: &mut input::Lines,
+    voice: &watch::Sender<bool>,
     port: &voice::Port,
     fallback: Option<String>,
 ) -> Result<()> {
     let finder = lines.finder();
     if options.voice {
-        voice.send_replace(true);
+        // Reattaching must not restart voice, which any new value would do.
+        voice.send_if_modified(|enabled| !std::mem::replace(enabled, true));
     }
     let mut state = StreamState {
         fallback,
@@ -363,7 +377,7 @@ async fn foreground(
                 if !finder {
                     state.delivery.typed(port, &line);
                 }
-                if voice::toggle(&line, options.voice, &voice)? {
+                if voice::toggle(&line, options.voice, voice)? {
                     continue;
                 }
                 match control(&mut client, &mut local, &line, port, finder, options.voice).await? {
@@ -401,25 +415,18 @@ async fn shutdown_signal() -> io::Result<()> {
 }
 
 async fn run_session(
-    options: &Options,
+    voice: bool,
     cwd: &Path,
-    directory: &Path,
     terminal: Option<Receiver<String>>,
+    session: impl AsyncFnOnce(input::Lines, watch::Sender<bool>, &voice::Port) -> Result<()>,
 ) -> Result<()> {
     let (switch, enabled) = watch::channel(false);
     let port = voice::Port::default();
     #[cfg(target_os = "macos")]
     let finder = terminal.is_none();
     #[cfg(target_os = "macos")]
-    let show = options.voice && (finder || voice::shortcut().is_ok());
+    let show = voice && (finder || voice::shortcut().is_ok());
     let (lines, clicks) = input::Lines::new(terminal);
-    let session = async {
-        #[cfg(target_os = "macos")]
-        if finder {
-            app::wait_for_socket(&options.socket).await?;
-        }
-        interact(options, cwd, directory, lines, switch, &port).await
-    };
     let ui = async {
         #[cfg(target_os = "macos")]
         if show {
@@ -429,11 +436,46 @@ async fn run_session(
         std::future::pending().await
     };
     tokio::select! {
-        result = session => result,
+        result = session(lines, switch, &port) => result,
         result = voice::run(enabled, &port) => result,
         result = ui => result,
         signal = shutdown_signal() => Ok(signal?),
     }
+}
+
+#[cfg(target_os = "macos")]
+async fn run_agents(directory: &Path, home: &Path, terminal: Receiver<String>) -> Result<()> {
+    let (switch, enabled) = watch::channel(false);
+    switch.send_replace(true);
+    let port = voice::Port::default();
+    let (orders, requests) = tokio::sync::mpsc::channel(1);
+    let desk = voice::desk::Desk::new(orders);
+    let mut hub = orbe_hub::Hub::new(orbe_hub::Programs::default(), directory, home);
+    let (mut lines, clicks) = input::Lines::new(Some(terminal));
+    let commands = async {
+        while let Some(line) = lines.recv().await {
+            let line = line.trim();
+            if line == "/detach" {
+                break;
+            }
+            if !line.is_empty() && !desk.decide(line).await && !voice::toggle(line, true, &switch)?
+            {
+                writeln!(
+                    io::stderr(),
+                    "Use /approve ID, /decline ID, /voice on, /voice off or /detach."
+                )?;
+            }
+        }
+        Ok(())
+    };
+    let ended = tokio::select! {
+        result = commands => result,
+        result = desk.serve(&mut hub, requests, &port.capsule) => result,
+        result = voice::run_agents(enabled, &port, &desk) => result,
+        result = capsule::run(Some(directory), &port.capsule, clicks) => result,
+        signal = shutdown_signal() => signal.map_err(Into::into),
+    };
+    ended.and(hub.close().await.map_err(Into::into))
 }
 
 /// Run the interactive client with process arguments and standard streams.
@@ -446,6 +488,14 @@ pub fn run() -> Result<()> {
     if env::current_exe()?.ends_with("Contents/MacOS/Orbe") {
         return app::run();
     }
+    #[cfg(target_os = "macos")]
+    if env::args_os().skip(1).eq(["--agents"]) {
+        let cwd = env::current_dir()?.canonicalize()?;
+        let home = session::home()?;
+        return with_runtime(|runtime| {
+            input::with_lines(|lines| runtime.block_on(run_agents(&cwd, &home, lines)))
+        });
+    }
     let Some(options) = options()? else {
         return Ok(writeln!(io::stdout(), "{USAGE}\n{}", controls::HELP)?);
     };
@@ -453,7 +503,14 @@ pub fn run() -> Result<()> {
     let directory = session::data_directory(&session::home()?, &cwd)?;
     with_runtime(|runtime| {
         input::with_lines(|lines| {
-            runtime.block_on(run_session(&options, &cwd, &directory, Some(lines)))
+            runtime.block_on(run_session(
+                options.voice,
+                &cwd,
+                Some(lines),
+                async |lines, switch, port| {
+                    interact(&options, &cwd, &directory, lines, switch, port).await
+                },
+            ))
         })
     })
 }

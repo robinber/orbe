@@ -8,6 +8,12 @@ use serde_json::Value;
 
 use super::{Client, Error};
 
+// A partial list cannot prove that a run is unique, so every page is read.
+// Orca allows at most 100 runs per page. At about 30 ms each, 50 pages cost 1.5 s,
+// within the five seconds allowed for a status request.
+const RUNS_PER_PAGE: usize = 100;
+const RUN_PAGES: usize = 50;
+
 pub(crate) struct Audit {
     pub(crate) progress: Progress,
     pub(crate) finding: Option<String>,
@@ -37,6 +43,7 @@ impl Client {
     pub(super) async fn audit(&self, chat: &ChatId, parent: &RequestId) -> Result<Audit, Error> {
         let target = format!("orca_session_id:{chat}");
         let (exit, result) = self
+            .cli
             .run(&["agent", "read", &target, "--limit", "100"])
             .await?;
         if exit != 0
@@ -53,6 +60,7 @@ impl Client {
         let replies = replies(entries, parent)?;
         let run = self.find_run(parent).await?;
         let (exit, tasks) = self
+            .cli
             .run(&[
                 "orchestration",
                 "task-list",
@@ -78,16 +86,16 @@ impl Client {
         let mut matched = None;
         let mut cursor = String::new();
         let mut ids = HashSet::new();
-        // Inspect every page in a bounded window. A partial list cannot prove uniqueness.
-        for _ in 0..4 {
-            let mut args = vec!["orchestration", "run-list", "--limit", "20"];
+        let limit = RUNS_PER_PAGE.to_string();
+        for _ in 0..RUN_PAGES {
+            let mut args = vec!["orchestration", "run-list", "--limit", &limit];
             if !cursor.is_empty() {
                 args.extend(["--cursor", &cursor]);
             }
             args.push("--full");
-            let (exit, page) = self.run(&args).await?;
+            let (exit, page) = self.cli.run(&args).await?;
             let runs = page["runs"].as_array().ok_or(Error::Unproven)?;
-            if exit != 0 || runs.len() > 20 {
+            if exit != 0 || runs.len() > RUNS_PER_PAGE {
                 return Err(Error::Unproven);
             }
             for run in runs {

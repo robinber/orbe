@@ -309,7 +309,7 @@ impl Panel {
         // A bounded batch leaves time for audio, terminal and network events.
         let past = NSDate::distantPast();
         let content = self.content.as_mut().ok_or("capsule unavailable")?;
-        content.update(state, &self.status, &self.project);
+        content.update(state, &self.status, &mut self.project);
         for _ in 0..32 {
             let Some(event) = self.app.nextEventMatchingMask_untilDate_inMode_dequeue(
                 NSEventMask(u64::MAX),
@@ -533,7 +533,14 @@ impl Content {
         self.buttons.push((button, action));
     }
 
-    fn update(&mut self, state: &State, status: &NSStatusBarButton, project: &str) {
+    fn update(&mut self, state: &State, status: &NSStatusBarButton, project: &mut String) {
+        if let Some(chosen) = state.project.borrow().as_deref()
+            && chosen != project
+        {
+            chosen.clone_into(project);
+            // Draw the title again under the new name.
+            self.label = "";
+        }
         if let Some(Details { text, hint, .. }) = &self.details {
             hint.setHidden(text.visibleRect().max().y + 1.0 >= text.bounds().max().y);
         }

@@ -417,7 +417,11 @@ impl Local {
             Target::FollowUp(chat) => chat.clone(),
             Target::New => {
                 let chat = match orca
-                    .launch(preview.directory(client.conversation().workspace()))
+                    .cli
+                    .launch(
+                        "codex",
+                        preview.directory(client.conversation().workspace()),
+                    )
                     .await
                 {
                     Ok(chat) => chat,
@@ -440,7 +444,7 @@ impl Local {
                 chat
             }
         };
-        let receipt = match orca.send(&chat, &preview.assignment).await {
+        let receipt = match orca.cli.send(&chat, &preview.assignment).await {
             Ok(receipt) => receipt,
             Err(error) if matches!(target, Target::FollowUp(_)) => {
                 return Ok(self.first_command_failed(id, &call.call, error).await);

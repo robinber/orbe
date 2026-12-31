@@ -56,8 +56,10 @@ pub(crate) struct State {
     voice: Cell<Voice>,
     level: Cell<f64>,
     working: Cell<bool>,
+    offline: Cell<bool>,
     incomplete: Cell<bool>,
     summary: RefCell<Rc<str>>,
+    project: RefCell<Option<Rc<str>>>,
     notice: Cell<Option<&'static str>>,
     announcements: RefCell<VecDeque<Announcement>>,
     watching: RefCell<HashSet<TurnId>>,
@@ -138,6 +140,21 @@ impl State {
         if queued {
             self.reading_ready.notify_one();
         }
+    }
+
+    /// Replace the project name given when the capsule opened.
+    pub(crate) fn show_project(&self, name: &str) {
+        if self.project.borrow().as_deref() != Some(name) {
+            self.project.replace(Some(name.into()));
+        }
+    }
+
+    pub(crate) fn show_tasks(&self, running: usize) {
+        self.summary.replace(match running {
+            0 => "".into(),
+            1 => "1 task running".into(),
+            count => format!("{count} tasks running").into(),
+        });
     }
 
     fn summarize(work: &orbe_storage::Work) -> String {
@@ -266,7 +283,23 @@ impl State {
     }
 
     pub(crate) fn busy(&self) -> bool {
-        self.working.get() || self.incomplete.get() || self.review.borrow().is_some()
+        self.working.get()
+            || self.offline.get()
+            || self.incomplete.get()
+            || self.review.borrow().is_some()
+    }
+
+    /// Codex is unreachable until the next [`Self::sync`].
+    pub(crate) fn offline(&self) -> bool {
+        self.offline.get()
+    }
+
+    // A decision can only reach the connection that asked for it.
+    pub(crate) fn disconnected(&self) {
+        self.offline.set(true);
+        self.working.set(false);
+        self.incomplete.set(false);
+        self.review.replace(None);
     }
 
     pub(crate) fn can_announce(&self) -> bool {
@@ -388,7 +421,7 @@ impl State {
     }
 
     pub(crate) fn has_announcement(&self) -> bool {
-        if !self.can_announce() || self.working.get() {
+        if !self.can_announce() || self.working.get() || self.offline.get() {
             return false;
         }
         let queue = self.announcements.borrow();
@@ -415,6 +448,7 @@ impl State {
         let conversation = client.conversation();
         let working = conversation.active_turn().is_some();
         let prev_working = self.working.replace(working);
+        self.offline.set(false);
         self.incomplete.set(local.incomplete);
         if working {
             self.notice.set(None);
@@ -425,20 +459,38 @@ impl State {
             .unconfirmed_request()
             .filter(|_| finder && !working)
             .map(RequestId::as_str);
-        let mut current = self.review.borrow_mut();
-        let review_changed =
-            current.as_ref().map(|r| r.id.as_str()) != next.map(|r| r.id.as_str()).or(unconfirmed);
-        if review_changed {
-            *current = next
-                .and_then(|r| Review::new(r, conversation.workspace(), local))
+        let review_cleared =
+            self.replace_review(next.map(|r| r.id.as_str()).or(unconfirmed), || {
+                next.and_then(|request| {
+                    let workspace = conversation.workspace();
+                    let destination = request
+                        .orca
+                        .as_ref()
+                        .and_then(|call| local.destination(request, call, workspace));
+                    Review::new(request, workspace, destination)
+                })
                 .or_else(|| unconfirmed.map(Review::unconfirmed))
-                .map(Rc::new);
-        }
-        let review_cleared = review_changed && current.is_none();
-        drop(current);
+            });
         if review_cleared || (prev_working && !working) {
             self.reading_ready.notify_one();
         }
+    }
+
+    // Returns true when the user no longer has anything to review.
+    fn replace_review(&self, id: Option<&str>, build: impl FnOnce() -> Option<Review>) -> bool {
+        let mut current = self.review.borrow_mut();
+        if current.as_ref().map(|review| review.id.as_str()) == id {
+            return false;
+        }
+        *current = build().map(Rc::new);
+        current.is_none()
+    }
+
+    /// Show the approval a background task is waiting for, or clear it.
+    pub(crate) fn show_approval(&self, workspace: &Path, request: Option<&Approval>) {
+        self.replace_review(request.map(|request| request.id.as_str()), || {
+            request.and_then(|request| Review::new(request, workspace, None))
+        });
     }
 
     pub(crate) fn stop_rejected(&self, id: &str) {
@@ -461,6 +513,7 @@ impl State {
         match self.voice.get() {
             Voice::Listening => "Listening",
             Voice::Speaking => "Speaking",
+            _ if self.offline.get() => "Reconnecting Codex",
             _ if self.review.borrow().is_some() => "Review",
             _ if self.working.get() => "Working",
             _ if self.incomplete.get() => "Check history",
@@ -494,9 +547,13 @@ struct Review {
 }
 
 impl Review {
-    fn new(request: &Approval, workspace: &Path, local: &Local) -> Option<Self> {
-        let (title, details, accept, decline) = if let Some(call) = &request.orca {
-            let (destination, text) = local.destination(request, call, workspace)?;
+    fn new(
+        request: &Approval,
+        workspace: &Path,
+        destination: Option<(String, &str)>,
+    ) -> Option<Self> {
+        let (title, details, accept, decline) = if request.orca.is_some() {
+            let (destination, text) = destination?;
             // Distinguish invisible characters from their literal escape sequences.
             // Only the preview is escaped. Orca receives the original assignment.
             let mut assignment = String::new();

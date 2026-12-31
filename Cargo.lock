@@ -1297,6 +1297,8 @@ dependencies = [
  "objc2-foundation",
  "orbe-codex",
  "orbe-core",
+ "orbe-hub",
+ "orbe-orca",
  "orbe-storage",
  "reqwest",
  "rightkit-power",
@@ -1317,7 +1319,10 @@ version = "0.1.0"
 dependencies = [
  "futures-util",
  "orbe-core",
+ "orbe-process",
+ "rustix",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",
@@ -1328,6 +1333,44 @@ name = "orbe-core"
 version = "0.1.0"
 dependencies = [
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "orbe-hub"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "orbe-codex",
+ "orbe-core",
+ "orbe-orca",
+ "orbe-process",
+ "rustix",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
+name = "orbe-orca"
+version = "0.1.0"
+dependencies = [
+ "orbe-core",
+ "rustix",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "orbe-process"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

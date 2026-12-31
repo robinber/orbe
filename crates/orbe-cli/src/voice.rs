@@ -12,6 +12,8 @@ use crate::{Local, Result};
 
 mod answer;
 #[cfg(target_os = "macos")]
+pub(super) mod desk;
+#[cfg(target_os = "macos")]
 mod dialogue;
 #[cfg(target_os = "macos")]
 mod gemini;
@@ -132,12 +134,21 @@ impl Port {
     #[cfg(target_os = "macos")]
     fn submit(&self, intent: Intent, transcript: String) -> oneshot::Receiver<answer::Answer> {
         let (reply, receive) = oneshot::channel();
-        if let Some(slot) = self.slot.take() {
-            let _ = slot.send(Request {
-                intent,
-                transcript,
-                reply,
-            });
+        let request = Request {
+            intent,
+            transcript,
+            reply,
+        };
+        let refused = match self.slot.take() {
+            Some(slot) => slot.send(request).err(),
+            None => Some(request),
+        };
+        // Any other request that gets no reply may have reached Codex.
+        if let Some(request) = refused {
+            let _ = request.reply.send(answer::Answer::outcome(
+                "Orbe is busy. Nothing sent. Please repeat.",
+                answer::Outcome::Blocked,
+            ));
         }
         receive
     }
@@ -458,7 +469,11 @@ pub(super) fn toggle(line: &str, allowed: bool, switch: &watch::Sender<bool>) ->
 
 // The text client owns the switch. Any change drops the current audio devices,
 // remaining playback and the current request, even if off/on were coalesced.
-pub(super) async fn run(mut switch: watch::Receiver<bool>, port: &Port) -> Result<()> {
+async fn supervise(
+    mut switch: watch::Receiver<bool>,
+    port: &Port,
+    listen: impl AsyncFn() -> Result<()>,
+) -> Result<()> {
     // Keep the capsule in Starting while the project connection is opening.
     switch.changed().await?;
     #[cfg(target_os = "macos")]
@@ -482,7 +497,7 @@ pub(super) async fn run(mut switch: watch::Receiver<bool>, port: &Port) -> Resul
                 }
                 continue;
             }
-            result = listen(port), if enabled => match result {
+            result = listen(), if enabled => match result {
                 Ok(()) => return Ok(()),
                 Err(error) => error.to_string(),
             },
@@ -509,12 +524,38 @@ pub(super) fn shortcut() -> Result<String> {
     }
 }
 
+pub(super) async fn run(switch: watch::Receiver<bool>, port: &Port) -> Result<()> {
+    supervise(switch, port, async || listen(port).await).await
+}
+
+/// Voice in front of background agents, without a main Codex conversation.
 #[cfg(target_os = "macos")]
-async fn listen(port: &Port) -> Result<()> {
+pub(super) async fn run_agents(
+    switch: watch::Receiver<bool>,
+    port: &Port,
+    desk: &desk::Desk,
+) -> Result<()> {
+    supervise(switch, port, async || {
+        let (audio, credentials) = open(port, gemini::AGENTS_NOTICE).await?;
+        let client = gemini::client()?;
+        Box::pin(session::converse(
+            audio,
+            port,
+            desk,
+            async |recent, known| gemini::dispatcher(&credentials, recent, known).await,
+            async |text| gemini::read_aloud(&client, &credentials, text).await,
+        ))
+        .await
+    })
+    .await
+}
+
+#[cfg(target_os = "macos")]
+async fn open<'a>(port: &'a Port, notice: &str) -> Result<(mac::Mac<'a>, gemini::Credentials)> {
     use crate::capsule::Voice;
 
     let shortcut = shortcut()?;
-    writeln!(io::stderr(), "{NOTICE}")?;
+    writeln!(io::stderr(), "{notice}")?;
     port.capsule.set_voice(Voice::Keychain);
     let credentials = gemini::Credentials::load().await?;
     port.capsule.set_voice(Voice::Starting);
@@ -523,6 +564,12 @@ async fn listen(port: &Port) -> Result<()> {
         io::stderr(),
         "Hold {shortcut:?} to speak. Use /voice off to stop."
     )?;
+    Ok((audio, credentials))
+}
+
+#[cfg(target_os = "macos")]
+async fn listen(port: &Port) -> Result<()> {
+    let (audio, credentials) = open(port, NOTICE).await?;
     let client = gemini::client()?;
     tokio::select! {
         result = search::run(port, gemini::Flash(&client, &credentials)) => result,
