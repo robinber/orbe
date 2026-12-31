@@ -7,12 +7,12 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use orbe_hub::{Decision, Event, Hub, Programs, State, Task, Worker};
+use orbe_hub::{Decision, Error, Event, Hub, Programs, State, Task, Worker};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc::{self, Receiver};
 
-const HELP: &str = "codex, claude, gemini or quick TEXT, tell N TEXT, status, show N, stop N, \
-    approve ID, decline ID, orca or quit";
+const HELP: &str = "codex, claude, gemini, quick or web TEXT, tell N TEXT, status, show N, stop N, \
+    approve ID, decline ID, projects, use PROJECT, orca or quit";
 
 #[derive(Debug, Eq, PartialEq)]
 enum Input<'a> {
@@ -22,6 +22,8 @@ enum Input<'a> {
     Show(u32),
     Stop(u32),
     Decide(&'a str, Decision),
+    Projects,
+    Use(&'a str),
     Orca,
     Quit,
 }
@@ -31,6 +33,7 @@ impl<'a> Input<'a> {
         let (name, rest) = cut(line);
         Some(match name {
             "status" if rest.is_empty() => Self::Status,
+            "projects" if rest.is_empty() => Self::Projects,
             "orca" if rest.is_empty() => Self::Orca,
             "quit" if rest.is_empty() => Self::Quit,
             "show" => Self::Show(rest.parse().ok()?),
@@ -40,6 +43,8 @@ impl<'a> Input<'a> {
             "claude" => Self::Start(Worker::Claude, rest),
             "gemini" => Self::Start(Worker::Gemini, rest),
             "quick" => Self::Start(Worker::Quick, rest),
+            "web" => Self::Start(Worker::Web, rest),
+            "use" => Self::Use(rest),
             "approve" => Self::Decide(rest, Decision::AcceptOnce),
             "decline" => Self::Decide(rest, Decision::Decline),
             "tell" => {
@@ -165,6 +170,32 @@ async fn orca(hub: &Hub) -> io::Result<()> {
     }
 }
 
+async fn projects(hub: &mut Hub) -> io::Result<()> {
+    if let Err(error) = hub.refresh().await {
+        say(&error.to_string())?;
+    }
+    let current = hub.current();
+    for project in hub.projects() {
+        let mark = if project.path == current.path {
+            '*'
+        } else {
+            ' '
+        };
+        say(&format!(
+            "{mark} {} · {}",
+            project.name,
+            project.path.display()
+        ))?;
+    }
+    Ok(())
+}
+
+async fn choose(hub: &mut Hub, name: &str) -> Result<(), Error> {
+    let project = hub.find(name).await?;
+    hub.choose(&project);
+    Ok(())
+}
+
 async fn handle(hub: &mut Hub, line: &str) -> io::Result<bool> {
     let done = match Input::parse(line) {
         Some(Input::Start(worker, text)) => match hub.start(worker, text) {
@@ -182,6 +213,8 @@ async fn handle(hub: &mut Hub, line: &str) -> io::Result<bool> {
             }
             Ok(())
         }
+        Some(Input::Use(name)) => choose(hub, name).await,
+        Some(Input::Projects) => return projects(hub).await.map(|()| true),
         Some(Input::Status) => return status(hub).map(|()| true),
         Some(Input::Show(id)) => return show(hub, id).map(|()| true),
         Some(Input::Orca) => return orca(hub).await.map(|()| true),

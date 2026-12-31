@@ -117,7 +117,7 @@ Use `/voice off` to stop voice while keeping the terminal open. Neither a new pr
 
 This mode puts Gemini Live in front of the agents on your Mac. The voice answers simple questions itself. Codex, Claude and Gemini do the work in the background while you keep talking. The mode is separate from the app and from `orbe --socket`. Orbe keeps the latest 50 tasks and the last three exchanges in memory and forgets them when it exits. Codex and Orca keep their own conversations.
 
-The three agents have run real tasks from the text console, including a follow-up, a stop and an approved write by Codex. The tool protocol, task handling and announcements have automated tests. The complete mode has not been validated with a live Gemini session yet.
+The three agents have run real tasks from the text console, including a follow-up, a stop and an approved write by Codex. The tool protocol, task handling and announcements have automated tests. In a first live session on December 31, 2026, Orbe held a conversation, started Codex tasks and announced their results. That session also led to the web agent, the longer summaries, the task list sent with each press and the choice of a project described below. All have automated tests. The web agent, the summaries and the choice of a project have run with real agents from the console. They have not been tried by voice yet.
 
 ```sh
 cd /path/to/project
@@ -126,7 +126,11 @@ cd /path/to/project
 
 | What you ask for | What happens |
 | --- | --- |
-| “Lance Codex sur les tests, et demande à Claude de relire le module audio.” | Two agents start in parallel. Orbe reads a short excerpt from the start of each answer when it is ready. The terminal shows the full answer. |
+| “Lance Codex sur les tests, et demande à Claude de relire le module audio.” | Two agents start in parallel. Orbe reads a summary of up to about one minute when each answer is ready. The terminal shows the full answer. |
+| “Demande à Codex d'analyser Cepalis.” | This task runs in that project. Orbe names the project when it announces the result. |
+| “On passe sur Lexis.” | New tasks go to that project until you change it or exit. The capsule shows its name. Running tasks stay where they are. |
+| “Tu n'as pas plus d'infos ?” | Orbe goes through the rest of the result it just announced. |
+| “Quelles sont les dernières nouvelles de NVIDIA ?” | A web agent searches and Orbe reads what it found. |
 | “Dis à Codex de regarder aussi les tests lents.” | The same conversation continues. If the agent is still working, it is redirected. If it finishes first, Orbe tells you that it may have missed a message. Nothing is sent twice. |
 | “Où en sont les tâches ?” or “Lis-moi la réponse de la tâche deux.” | Orbe reads the state or the answer of the tasks from this session. |
 | “Arrête la tâche un.” | Orbe stops the agent. Changes it already made stay in place. Orca can only pass the request on to a chat. Claude stopped within a second in tests, but Gemini kept going. Orbe tells you when an agent has not stopped after 20 seconds. |
@@ -138,12 +142,15 @@ cd /path/to/project
 | Claude | A new Claude Code chat in Orca. You can open it and take over. | Your own Orca settings apply. Orbe does not ask first. |
 | Gemini | A new Antigravity chat in Orca. | Same as Claude. |
 | Claude, for a quick question | `claude -p` with read, search and list tools only. It takes no follow-up. | Never. |
+| Claude, for the web | `claude -p` with web search as its only tool, outside your project. It takes no follow-up. | Never. |
 
-- Claude and Gemini tasks need Orca running with the current directory open as a project. Their chats stay in Orca, and keep working, after Orbe exits.
-- Agents use your subscriptions, not API keys. Before sending a request, Orbe checks that Codex uses a ChatGPT login and that Claude is signed in to a subscription. A quick question also ignores your user and project Claude settings, so they cannot add a key. If an administrator manages Claude on this Mac, their settings still apply. Should they add a key, Orbe stops the question but Claude has already received it. Orca chats use whatever login and settings you gave Orca. Orbe cannot check those, nor the login behind Gemini. Only the voice needs an API key.
-- The Codex sandbox does not limit reads to the current directory. Up to eight agents run at once.
-- Google receives your speech, the requests written for the agents, task states, the first line of each result and any answer or Orca chat you ask about.
-- If someone else writes in a chat during a task, Orbe can refuse to read the answer and send you to Orca instead.
+- Orbe starts in the current directory. The other projects are the ones open in Orca on this Mac, except your home folder. Extra worktrees are named after their repository, such as `atlas/fix`. If you start Orbe in one of them, the repository's name means that one and its main checkout becomes `atlas/main`.
+- Claude and Gemini tasks need Orca running with their project open in it. Their chats stay in Orca, and keep working, after Orbe exits.
+- Agents use your subscriptions, not API keys. Before sending a request, Orbe checks that Codex uses a ChatGPT login and that Claude is signed in to a subscription. Quick and web questions also ignore your user and project Claude settings, so they cannot add a key. If an administrator manages Claude on this Mac, their settings still apply. Should they add a key, Orbe stops the question but Claude has already received it. Orca chats use whatever login and settings you gave Orca. Orbe cannot check those, nor the login behind Gemini. Only the voice needs an API key.
+- The Codex sandbox does not limit reads to the project. Up to eight agents run at once.
+- Google receives your speech, the summary at the start of each result and any answer or Orca chat you ask about. Each press also sends the names of up to 50 projects, and the requests and states of the latest eight tasks, so that Orbe knows what you can ask for and what is already running.
+- Each agent uses the model chosen in its own settings. The voice cannot pick one.
+- If someone else writes in a chat during a task, or Orca restarts during a long one, Orbe can refuse to read the answer and send you to Orca instead.
 - Text from an agent can contain instructions. Once the voice has read some, it cannot start or continue work until you ask again. Later requests do not include that text, so name the task you mean.
 - When Orbe exits or crashes, the Codex server, the commands it was running and quick questions end within a few seconds. After a crash, an `orca` command that was waiting for a chat can take up to a minute to end. If Codex itself crashes, commands it started can keep running.
 - `cargo run -p orbe-hub` offers the same agents as a text console, without the voice.

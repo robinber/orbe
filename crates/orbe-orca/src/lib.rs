@@ -12,7 +12,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use orbe_core::ConversationError;
-use orbe_core::delegation::{ChatId, ReceiptId};
+use orbe_core::delegation::{ChatId, Project, ReceiptId};
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -93,6 +93,19 @@ pub struct Seen {
     pub workspace: String,
     /// Last assistant message as shortened by Orca.
     pub message: Option<String>,
+}
+
+/// One local folder open in Orca.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Worktree {
+    /// Folder and registration.
+    pub project: Project,
+    /// Shared by every worktree of a repository.
+    pub repo: Option<String>,
+    /// Name shown in Orca.
+    pub title: Option<String>,
+    /// The repository's own checkout rather than an extra worktree.
+    pub main: bool,
 }
 
 /// Runs one `orca` process per call. Dropping a call kills its process, which
@@ -281,8 +294,8 @@ impl Client {
     /// Read the reply to one message whose turn has just ended. Returns nothing if
     /// another message came before the reply, or if the message cannot be found.
     ///
-    /// `alone` says that no other message joined the turn. A page without any user
-    /// message then holds the end of this turn, unless a later one already filled it.
+    /// `alone` says that no other message joined the turn and that it ended just now.
+    /// A page without any user message then holds the end of this turn.
     ///
     /// # Errors
     ///
@@ -342,6 +355,19 @@ impl Client {
             .as_array()
             .and_then(|rows| rows.iter().map(seen).collect())
             .ok_or(Error::Unproven)
+    }
+
+    /// List the local folders open in Orca, without archived or bare ones.
+    ///
+    /// # Errors
+    ///
+    /// Fails if Orca is unavailable or returns an incomplete or unexpected list.
+    pub async fn worktrees(&self) -> Result<Vec<Worktree>, Error> {
+        let (exit, result) = self.run(&["worktree", "list"]).await?;
+        if exit != 0 {
+            return Err(Error::Unproven);
+        }
+        worktrees(&result)
     }
 
     /// Run one command and return its exit code with the verified local result.
@@ -415,6 +441,44 @@ fn entries(result: &Value) -> Result<&Vec<Value>, Error> {
 fn said(entry: &Value) -> Option<String> {
     let text = entry["text"].as_str()?;
     (!text.trim().is_empty()).then(|| text.to_owned())
+}
+
+fn worktrees(result: &Value) -> Result<Vec<Worktree>, Error> {
+    let rows = result["worktrees"].as_array().ok_or(Error::Unproven)?;
+    let scope = &result["hostScope"];
+    if rows.len() > 1024
+        || result["truncated"] != false
+        || result["totalCount"] != rows.len()
+        || !scope["hostIds"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|id| id == HOST))
+        || !scope["omittedHostIds"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+    {
+        return Err(Error::Unproven);
+    }
+    let mut open = Vec::new();
+    for row in rows {
+        if row["hostId"].as_str().ok_or(Error::Unproven)? != HOST
+            || row["isArchived"].as_bool().ok_or(Error::Unproven)?
+            || row["isBare"].as_bool().ok_or(Error::Unproven)?
+        {
+            continue;
+        }
+        let project = Project::new(
+            row["path"].as_str().ok_or(Error::Unproven)?,
+            row["instanceId"].as_str().ok_or(Error::Unproven)?,
+        )
+        .map_err(Error::InvalidId)?;
+        open.push(Worktree {
+            project,
+            repo: row["repoId"].as_str().map(str::to_owned),
+            title: row["displayName"].as_str().map(str::to_owned),
+            main: row["isMainWorktree"] != false,
+        });
+    }
+    Ok(open)
 }
 
 fn seen(row: &Value) -> Option<Seen> {

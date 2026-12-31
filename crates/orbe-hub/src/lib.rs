@@ -1,16 +1,18 @@
 //! Run several agents in the background and follow them from one place.
 //!
 //! Codex works on a private App Server. Claude and Gemini work in visible Orca sessions.
-//! Short questions can go to a read-only `claude -p`.
+//! Short questions can go to `claude -p`, either to read the project or to search the web.
 
 #![forbid(unsafe_code)]
 
 mod codex;
 mod link;
+mod projects;
 mod quick;
 mod session;
 
 use std::collections::BTreeMap;
+use std::env;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -22,16 +24,18 @@ use orbe_core::delegation::ChatId;
 use orbe_core::storage::RequestId;
 use tokio::sync::Notify;
 use tokio::task::{self, JoinSet};
+use tokio::time::timeout;
 
 use codex::Codex;
 use link::{Handle, Link, Order, link};
 pub use orbe_codex::{Approval, Decision};
 pub use orbe_orca::Seen;
+pub use projects::Project;
+use projects::Projects;
 
 const MAX_RUNNING: usize = 8;
 const KEPT: usize = 50;
-const SPOKEN: &str = "\n\nStart your final answer with one short plain sentence that can be read aloud, \
-    in the language of this request.";
+const LIST_LIMIT: Duration = Duration::from_secs(2);
 
 /// Why a request was not accepted or did not succeed.
 #[derive(Debug, thiserror::Error)]
@@ -60,6 +64,12 @@ pub enum Error {
     /// One output line exceeded the limit.
     #[error("the agent sent an oversized line")]
     Overflow,
+    /// Neither Orca nor this session has a project by this name.
+    #[error("no project named {0} is open in Orca")]
+    NoProject(String),
+    /// The name fits several projects.
+    #[error("several projects match: {0}")]
+    Ambiguous(String),
     /// Every slot is taken.
     #[error("{MAX_RUNNING} tasks are already running")]
     Full,
@@ -85,6 +95,8 @@ pub enum Worker {
     Gemini,
     /// A short read-only question to `claude -p`.
     Quick,
+    /// A web search by `claude -p`, without access to any file.
+    Web,
 }
 
 impl Worker {
@@ -93,7 +105,7 @@ impl Worker {
     pub fn title(self) -> &'static str {
         match self {
             Self::Codex => "Codex",
-            Self::Claude | Self::Quick => "Claude",
+            Self::Claude | Self::Quick | Self::Web => "Claude",
             Self::Gemini => "Gemini",
         }
     }
@@ -123,6 +135,8 @@ struct Conversation {
 pub struct Task {
     /// Agent handling it.
     pub worker: Worker,
+    /// Where it works. A web question ignores it.
+    pub project: Project,
     /// The latest request as given.
     pub request: String,
     /// Current state.
@@ -203,7 +217,6 @@ impl Default for Programs {
 }
 
 struct Agents {
-    directory: PathBuf,
     codex: Codex,
     orca: orbe_orca::Client,
     claude: PathBuf,
@@ -213,6 +226,7 @@ impl Agents {
     async fn run(
         &self,
         worker: Worker,
+        directory: &Path,
         request: &str,
         id: &RequestId,
         conversation: &mut Conversation,
@@ -222,15 +236,20 @@ impl Agents {
             Worker::Codex => {
                 return self
                     .codex
-                    .run(request, id, &mut conversation.thread, link)
+                    .run(directory, request, id, &mut conversation.thread, link)
                     .await;
             }
             Worker::Quick => {
-                return quick::run(&self.claude, &self.directory, request, link).await;
+                return quick::run(&self.claude, directory, &quick::FILES, request, link).await;
+            }
+            Worker::Web => {
+                // Text from the web must not meet private files.
+                let away = env::temp_dir();
+                return quick::run(&self.claude, &away, &quick::WEB, request, link).await;
             }
             Worker::Claude => {
                 // Orca can add its own settings. This only covers the saved login.
-                quick::subscribed(&self.claude, &self.directory).await?;
+                quick::subscribed(&self.claude, directory).await?;
                 "claude"
             }
             Worker::Gemini => "antigravity",
@@ -238,7 +257,7 @@ impl Agents {
         session::run(
             &self.orca,
             agent,
-            &self.directory,
+            directory,
             request,
             &mut conversation.chat,
             link,
@@ -258,6 +277,7 @@ struct Ended {
 /// Prefer [`Self::close`]. After a drop, Codex and quick questions end within seconds.
 pub struct Hub {
     agents: Arc<Agents>,
+    projects: Projects,
     tasks: BTreeMap<u32, Task>,
     workers: JoinSet<Ended>,
     changed: Arc<Notify>,
@@ -270,16 +290,17 @@ impl fmt::Debug for Hub {
 }
 
 impl Hub {
-    /// Run every agent in this directory. `home` protects private folders from write grants.
+    /// Run agents in this directory until another project is chosen. `home` protects
+    /// private folders from write grants.
     #[must_use]
     pub fn new(programs: Programs, directory: &Path, home: &Path) -> Self {
         Self {
             agents: Arc::new(Agents {
-                directory: directory.to_owned(),
                 codex: Codex::new(programs.codex, directory.to_owned(), home.to_owned()),
                 orca: orbe_orca::Client::new(programs.orca, None),
                 claude: programs.claude,
             }),
+            projects: Projects::new(directory, home),
             tasks: BTreeMap::new(),
             workers: JoinSet::new(),
             changed: Arc::default(),
@@ -296,19 +317,80 @@ impl Hub {
         self.agents.codex.stop().await
     }
 
+    /// Read again which projects are open in Orca. The last list stays on failure.
+    ///
+    /// # Errors
+    ///
+    /// Fails if Orca is missing, too slow or returns an incomplete list.
+    pub async fn refresh(&mut self) -> Result<(), Error> {
+        let open = timeout(LIST_LIMIT, self.agents.orca.worktrees())
+            .await
+            .map_err(|_| orbe_orca::Error::Timeout)??;
+        self.projects.update(&open);
+        Ok(())
+    }
+
+    /// The projects known since the last [`Self::refresh`].
+    #[must_use]
+    pub fn projects(&self) -> &[Project] {
+        self.projects.all()
+    }
+
+    /// Where new tasks go unless told otherwise.
+    #[must_use]
+    pub fn current(&self) -> Project {
+        self.projects.current()
+    }
+
+    /// Find a project by its spoken name. Asks Orca again before giving up.
+    ///
+    /// # Errors
+    ///
+    /// Refuses unknown and ambiguous names. Reports why Orca could not be asked.
+    pub async fn find(&mut self, name: &str) -> Result<Project, Error> {
+        match self.projects.find(name) {
+            Err(Error::NoProject(_)) => {
+                self.refresh().await?;
+                self.projects.find(name)
+            }
+            found => found,
+        }
+    }
+
+    /// Send the next tasks to this project. Running tasks stay where they are.
+    pub fn choose(&mut self, project: &Project) {
+        self.projects.choose(project);
+    }
+
+    /// Start a task in the current project, as [`Self::start_in`] does.
+    ///
+    /// # Errors
+    ///
+    /// Refuses new work while every slot is taken.
+    pub fn start(&mut self, worker: Worker, request: &str) -> Result<u32, Error> {
+        self.start_in(self.current(), worker, request)
+    }
+
     /// Start a task and return its number at once. Later failures appear in the task.
     /// Only the latest finished tasks are kept.
     ///
     /// # Errors
     ///
     /// Refuses new work while every slot is taken.
-    pub fn start(&mut self, worker: Worker, request: &str) -> Result<u32, Error> {
+    pub fn start_in(
+        &mut self,
+        project: Project,
+        worker: Worker,
+        request: &str,
+    ) -> Result<u32, Error> {
         let id = self.tasks.last_key_value().map_or(1, |(id, _)| id + 1);
-        let (handle, running) = self.spawn(worker, id, 1, request, Conversation::default())?;
+        let (handle, running) =
+            self.spawn(worker, &project, id, 1, request, Conversation::default())?;
         self.tasks.insert(
             id,
             Task {
                 worker,
+                project,
                 request: request.to_owned(),
                 state: State::Running,
                 missed: false,
@@ -335,7 +417,7 @@ impl Hub {
     /// Refuses unknown tasks, quick questions and conversations that never opened.
     pub fn tell(&mut self, id: u32, text: &str) -> Result<(), Error> {
         let task = self.tasks.get(&id).ok_or(Error::Unknown(id))?;
-        if task.worker == Worker::Quick {
+        if matches!(task.worker, Worker::Quick | Worker::Web) {
             return Err(Error::Closed(id));
         }
         if task.state == State::Running {
@@ -345,8 +427,8 @@ impl Hub {
         if conversation.thread.is_none() && conversation.chat.is_none() {
             return Err(Error::Closed(id));
         }
-        let (worker, turns) = (task.worker, task.turns + 1);
-        let (handle, running) = self.spawn(worker, id, turns, text, conversation)?;
+        let (worker, project, turns) = (task.worker, task.project.clone(), task.turns + 1);
+        let (handle, running) = self.spawn(worker, &project, id, turns, text, conversation)?;
         let task = self.tasks.get_mut(&id).ok_or(Error::Unknown(id))?;
         text.clone_into(&mut task.request);
         task.state = State::Running;
@@ -362,6 +444,7 @@ impl Hub {
     fn spawn(
         &mut self,
         worker: Worker,
+        project: &Project,
         id: u32,
         turn: u32,
         request: &str,
@@ -372,12 +455,20 @@ impl Hub {
         }
         let (mut link, handle) = link(Arc::clone(&self.changed));
         let agents = Arc::clone(&self.agents);
+        let directory = project.path.clone();
         let request = request.to_owned();
         let receipt = RequestId::new(format!("orbe-task-{id}-{turn}"))
             .map_err(orbe_codex::Error::Conversation)?;
         let running = self.workers.spawn(async move {
             let result = agents
-                .run(worker, &request, &receipt, &mut conversation, &mut link)
+                .run(
+                    worker,
+                    &directory,
+                    &request,
+                    &receipt,
+                    &mut conversation,
+                    &mut link,
+                )
                 .await;
             let state = result.unwrap_or_else(|error| State::Failed(error.to_string()));
             Ended {

@@ -13,8 +13,9 @@ const LIMIT: Duration = Duration::from_secs(10);
 // replace the login and the first line of the session.
 const CLAUDE: &str = r#"#!/bin/sh
 [ "$1|$2" = "--setting-sources|" ] || exit 1
-[ "$3" != auth ] || { cat login; [ ! -e signed-out ]; exit; }
-cat init
+[ "$3" != auth ] || { cat "${0%/*}/login"; [ ! -e "${0%/*}/signed-out" ]; exit; }
+printf '%s ' "$@" > "${0%/*}/arguments"
+cat "${0%/*}/init"
 exec /bin/sh /dev/stdin
 "#;
 const LOGIN: &str = r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"max"}"#;
@@ -103,6 +104,32 @@ async fn a_later_task_can_finish_while_an_earlier_one_still_runs() {
     fs::write(dir.path().join("go"), []).unwrap();
     assert_eq!(end(&mut hub).await, (first, State::Done("first".into())));
     assert!(!hub.busy());
+}
+
+#[tokio::test]
+async fn a_web_question_has_no_project_and_no_file_tool() {
+    let (mut hub, dir) = hub();
+    let place = r#"printf '{"type":"result","is_error":false,"result":"%s"}\n' "$(pwd -P)""#;
+    for (worker, directory, tools) in [
+        (
+            Worker::Quick,
+            dir.path().to_owned(),
+            "--tools Read,Grep,Glob ",
+        ),
+        (
+            Worker::Web,
+            env::temp_dir(),
+            "--tools WebSearch --allowedTools WebSearch ",
+        ),
+    ] {
+        let id = hub.start(worker, &script(place)).unwrap();
+        let place = directory.canonicalize().unwrap();
+        let place = place.to_str().unwrap().to_owned();
+        assert_eq!(end(&mut hub).await, (id, State::Done(place)));
+        let arguments = fs::read_to_string(dir.path().join("arguments")).unwrap();
+        assert!(arguments.ends_with(tools), "{arguments}");
+        assert!(matches!(hub.tell(id, "encore"), Err(Error::Closed(_))));
+    }
 }
 
 #[tokio::test]

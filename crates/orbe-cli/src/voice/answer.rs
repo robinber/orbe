@@ -273,14 +273,14 @@ pub(super) fn delegation(state: DelegationStatus) -> String {
 }
 
 /// The first line of a reply, short enough to read aloud.
-pub(super) fn excerpt(reply: &str) -> Option<String> {
+pub(super) fn excerpt(reply: &str, limit: usize) -> Option<String> {
     let line = reply
         .trim_start()
         .lines()
         .next()
         .unwrap_or_default()
         .trim_end();
-    let Some((limit, _)) = line.char_indices().nth(EXCERPT_LIMIT) else {
+    let Some((limit, _)) = line.char_indices().nth(limit) else {
         return Some(line.into());
     };
     // Keep non-breaking spaces intact and leave room for an ellipsis.
@@ -289,7 +289,7 @@ pub(super) fn excerpt(reply: &str) -> Option<String> {
 }
 
 fn spoken(reply: &str, id: &TurnId) -> Answer {
-    let Some(message) = excerpt(reply) else {
+    let Some(message) = excerpt(reply, EXCERPT_LIMIT) else {
         return Answer::notice("The answer is too long to read aloud.");
     };
     Answer {

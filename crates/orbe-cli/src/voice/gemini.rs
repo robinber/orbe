@@ -35,8 +35,8 @@ pub(crate) const NOTICE: &str = "Google receives held-key audio, transcripts, up
     Google Search retains public questions, context and results for 30 days.";
 
 pub(super) const AGENTS_NOTICE: &str = "Google receives held-key audio, transcripts, up to 3 recent \
-    voice exchanges, your requests to agents, task states, the first line of each result and any \
-    agent answer or Orca title and message you ask about. These may contain sensitive text.";
+    voice exchanges, the names of your Orca projects, your requests to agents, task states, the first \
+    line of each result and any agent answer or Orca title and message you ask about. These may contain sensitive text.";
 
 const ENDPOINT: &str = "wss://generativelanguage.googleapis.com/v1beta/interactions/live";
 const TOOL: &str = "route_request";

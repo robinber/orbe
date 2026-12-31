@@ -18,7 +18,8 @@ chat=chat-1
 case "$2" in
 launch) printf '{"ok":true,"result":{"worktreeId":"repo::%s","outcome":{"kind":"structured","sessionId":"%s"},"receipt":{"mode":"structured"}}}' "$(cat project)" "$chat" ;;
 send) printf '{"ok":true,"result":{"status":"accepted","receipt":{"kind":"chat","orcaSessionId":"%s","requestId":"turn-%s"}}}' "$chat" "$(grep -c 'agent|send|' calls)" ;;
-wait) while [ ! -s "$3" ]; do sleep 0.02; done
+wait) [ ! -e outage ] || { rm outage; exit 1; }
+  while [ ! -s "$3" ]; do sleep 0.02; done
   status=$(cat "$3")
   printf '{"ok":true,"result":{"requestId":"%s","orcaSessionId":"%s","status":"%s","turn":"%s","outcome":"success"}}' "$3" "$chat" "$status" "$(cat turn)"
   [ "$status" = done ] ;;
@@ -168,4 +169,15 @@ async fn an_answer_shared_with_a_message_from_elsewhere_is_withheld() {
     let state = fixture.run(&mut None, &mut link).await;
     assert!(matches!(state, Err(Error::Agent(reason)) if reason == MIXED));
     assert!(!fixture.calls().contains("agent|read|"));
+}
+
+#[tokio::test]
+async fn an_answer_without_its_request_is_withheld_after_an_outage() {
+    let fixture = Fixture::new();
+    fs::write(fixture.dir.path().join("outage"), []).unwrap();
+    fixture.finish(1);
+    let (mut link, _handle) = link(Arc::new(Notify::new()));
+    let state = fixture.run(&mut None, &mut link).await;
+    assert!(matches!(state, Err(Error::Agent(reason)) if reason == MIXED));
+    assert!(fixture.calls().contains("agent|read|"));
 }

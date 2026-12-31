@@ -3,19 +3,20 @@
 use std::path::Path;
 use std::time::Duration;
 
+use orbe_codex::SPOKEN;
 use orbe_core::delegation::{ChatId, ReceiptId};
 use orbe_orca::{Client, Turn};
 use tokio::time::{sleep, timeout};
 
 use crate::link::{Link, Order};
-use crate::{Error, SPOKEN, State};
+use crate::{Error, State};
 
 const WAIT: Duration = Duration::from_secs(60);
 const RETRY: Duration = Duration::from_secs(2);
 const RETRIES: u32 = 5;
 const STOP_LIMIT: Duration = Duration::from_secs(20);
 const UNSTOPPED: &str = "the agent did not confirm that it stopped, check it in Orca";
-const MIXED: &str = "the answer is mixed with another message, read it in Orca";
+const MIXED: &str = "the answer may belong to another message, read it in Orca";
 const STOP: &str = "The user cancelled every earlier request in this chat. Do not continue or restart \
     any of them. Do nothing else and answer only: OK";
 
@@ -41,11 +42,11 @@ pub(crate) async fn run(
     sent.push_str(SPOKEN);
     let mut receipt = client.send(&chat, &sent).await?;
     let mut corrected = false;
-    let (turn, stopping) = loop {
+    let ((turn, steady), stopping) = loop {
         tokio::select! {
             turn = end(client, &chat, &receipt) => break (turn?, false),
             Some(order) = link.orders.recv() => match order {
-                Order::Stop => break (stop(client, &chat, STOP_LIMIT).await?, true),
+                Order::Stop => break ((stop(client, &chat, STOP_LIMIT).await?, true), true),
                 Order::Steer(text) => {
                     // The earlier turn can end before the one that takes this message.
                     sent = text + SPOKEN;
@@ -62,7 +63,8 @@ pub(crate) async fn run(
         Turn::Replied { .. } | Turn::Interrupted if stopping => Ok(State::Stopped),
         // Orbe's own corrections also make Orca report a shared turn.
         Turn::Replied { shared: true } if !corrected => failed(MIXED),
-        Turn::Replied { shared } => match client.reply(&chat, &sent, !shared).await? {
+        // After an outage, a later turn can already fill the page.
+        Turn::Replied { shared } => match client.reply(&chat, &sent, !shared && steady).await? {
             Some(reply) => Ok(State::Done(reply)),
             None => failed(MIXED),
         },
@@ -81,7 +83,7 @@ pub(crate) async fn run(
 async fn stop(client: &Client, chat: &ChatId, limit: Duration) -> Result<Turn, Error> {
     let stopped = async {
         let receipt = client.steer(chat, STOP).await?;
-        end(client, chat, &receipt).await
+        Ok(end(client, chat, &receipt).await?.0)
     };
     timeout(limit, stopped)
         .await
@@ -89,12 +91,13 @@ async fn stop(client: &Client, chat: &ChatId, limit: Duration) -> Result<Turn, E
 }
 
 // Orca can restart while the agent works. Reading again never sends anything.
-async fn end(client: &Client, chat: &ChatId, receipt: &ReceiptId) -> Result<Turn, Error> {
+// Also says whether the turn was followed right up to its end.
+async fn end(client: &Client, chat: &ChatId, receipt: &ReceiptId) -> Result<(Turn, bool), Error> {
     let mut failures = 0;
     loop {
         match client.wait(chat, receipt, WAIT).await {
             Ok(Turn::Running) => failures = 0,
-            Ok(turn) => return Ok(turn),
+            Ok(turn) => return Ok((turn, failures == 0)),
             Err(_) if failures < RETRIES => {
                 failures += 1;
                 sleep(RETRY * failures).await;

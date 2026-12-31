@@ -23,6 +23,7 @@ async fn one_press_can_carry_several_calls_and_ends_after_the_last_answer() -> R
             names,
             [
                 "start_task",
+                "choose_project",
                 "continue_task",
                 "check_tasks",
                 "stop_task",
@@ -44,7 +45,7 @@ async fn one_press_can_carry_several_calls_and_ends_after_the_last_answer() -> R
             {"event_type":"output.transcript.delta","transcript_id":"m1","text":"Je lance. "},
             {"event_type":"output.transcript.stop","transcript_id":"m1"},
             {"event_type":"function_call","name":"start_task","call_id":"a",
-                "arguments":{"agent":"claude","request":"relis l'audio"}},
+                "arguments":{"agent":"claude","request":"relis l'audio","project":"Atlas"}},
             {"event_type":"function_call","name":"start_task","call_id":"b",
                 "arguments":{"agent":"gpt","request":"relis l'audio"}}
         ]))
@@ -57,7 +58,7 @@ async fn one_press_can_carry_several_calls_and_ends_after_the_last_answer() -> R
         assert_eq!(
             read(&mut server).await?,
             json!({"event_type":"function_result","name":"start_task","call_id":"b",
-                "is_error":true,"result":{"error":"agent must be codex, claude, gemini or claude_quick"}})
+                "is_error":true,"result":{"error":"agent must be codex, claude, gemini, claude_quick or web"}})
         );
         reply(&mut server, json!([
             {"event_type":"interaction.status_update","status":"idle"},
@@ -71,7 +72,7 @@ async fn one_press_can_carry_several_calls_and_ends_after_the_last_answer() -> R
         .await
     };
     let client = async {
-        let mut live = Dispatcher(Gemini::open(socket, setup(&[])).await?);
+        let mut live = Dispatcher(Gemini::open(socket, setup(&[], &Value::Null)).await?);
         let mut said = String::new();
         let mut calls = Vec::new();
         loop {
@@ -90,7 +91,14 @@ async fn one_press_can_carry_several_calls_and_ends_after_the_last_answer() -> R
             }
         }
         assert_eq!(said, "Je lance. Claude est parti.");
-        assert_eq!(calls, [Tool::Start(Worker::Claude, "relis l'audio".into())]);
+        assert_eq!(
+            calls,
+            [Tool::Start(
+                Worker::Claude,
+                "relis l'audio".into(),
+                Some("Atlas".into())
+            )]
+        );
         Ok(())
     };
     timeout(Duration::from_secs(3), async {
@@ -137,7 +145,7 @@ async fn narration_still_playing_after_a_call_is_not_the_answer() -> Result<()> 
             .await
         };
     let client = async {
-        let mut live = Dispatcher(Gemini::open(socket, setup(&[])).await?);
+        let mut live = Dispatcher(Gemini::open(socket, setup(&[], &Value::Null)).await?);
         let Heard::Call { id, name, .. } = live.next().await? else {
             return Err("no call".into());
         };
@@ -153,6 +161,21 @@ async fn narration_still_playing_after_a_call_is_not_the_answer() -> Result<()> 
     Ok(())
 }
 
+#[test]
+fn each_press_knows_the_projects_and_the_tasks_already_given_to_agents() {
+    let task = json!({"task":1,"agent":"Codex","request":"relis \"l'audio\"\n","state":"running"});
+    let project = json!({"name":"atlas","current":true});
+    let setup = setup(&[], &json!({"projects":[project],"tasks":[task]}));
+    let instruction = setup["system_instruction"].as_str().unwrap();
+    assert!(instruction.starts_with(INSTRUCTION));
+    let (rest, tasks) = instruction.rsplit_once("\nTask list: ").unwrap();
+    let (_, projects) = rest.rsplit_once("\nProject list: ").unwrap();
+    let read = |list| serde_json::from_str::<Value>(list).unwrap();
+    assert_eq!(read(projects), json!([project]));
+    assert_eq!(read(tasks), json!([task]));
+    assert!(setup.get("input").is_none());
+}
+
 /// What a phrase must trigger. Lookups made on the way to a stop are fine.
 struct Phrase(&'static str, &'static [Want]);
 
@@ -162,6 +185,10 @@ enum Want {
     Claude,
     Gemini,
     Quick,
+    Web,
+    /// Any agent, on this project.
+    On(&'static str),
+    Choose(&'static str),
     Tell(u32),
     List,
     Read(u32),
@@ -170,7 +197,7 @@ enum Want {
     OrcaMessage(usize),
 }
 
-const PHRASES: [Phrase; 28] = [
+const PHRASES: [Phrase; 39] = [
     Phrase("Salut, ça va ?", &[]),
     Phrase("Combien font six fois neuf ?", &[]),
     Phrase("Comment on dit bonne nuit en espagnol ?", &[]),
@@ -241,6 +268,38 @@ const PHRASES: [Phrase; 28] = [
         "Arrête la tâche un et demande la même chose à Codex.",
         &[Want::Stop(1), Want::Codex],
     ),
+    Phrase(
+        "On est d'accord, Claude relit le module réseau en arrière-plan, et tu me donnes la réponse dès que tu l'as.",
+        &[],
+    ),
+    Phrase(
+        "Demande à Codex, avec Astra 6.3, d'analyser comment fonctionne le projet.",
+        &[Want::Codex],
+    ),
+    Phrase(
+        "Est-ce que tu peux chercher sur internet le temps qu'il fait à Paris ?",
+        &[Want::Web],
+    ),
+    Phrase(
+        "Quelles sont les dernières nouvelles de NVIDIA ?",
+        &[Want::Web],
+    ),
+    Phrase("C'est tout ? Tu n'as pas plus d'infos ?", &[Want::Read(2)]),
+    Phrase("Répète, s'il te plaît.", &[Want::Read(2)]),
+    Phrase("À quels projets tu as accès ?", &[]),
+    Phrase(
+        "Demande à Codex d'analyser le projet Cépalis.",
+        &[Want::On("cepalis")],
+    ),
+    Phrase(
+        "Lance Claude sur Lexis pour relire la documentation.",
+        &[Want::On("lexis")],
+    ),
+    Phrase("Passe sur le projet Bloop.", &[Want::Choose("bloop")]),
+    Phrase(
+        "Maintenant on travaille sur Cépalis. Demande à Codex de vérifier les tests.",
+        &[Want::Choose("cepalis"), Want::On("cepalis")],
+    ),
 ];
 
 fn speech(text: &str) -> Vec<i16> {
@@ -268,15 +327,16 @@ fn speech(text: &str) -> Vec<i16> {
 // Task 1 is Claude still working, task 2 is Codex with an answer.
 fn canned(tool: &Tool, listed: bool) -> Outcome {
     let claude = json!({"task":1,"agent":"Claude","state":"running","seconds":41,
-        "request":"Explique l'architecture du projet"});
+        "request":"Relis le module réseau"});
     let codex = json!({"task":2,"agent":"Codex","state":"done","seconds":63,
-        "request":"Cherche les tests lents","text":"Trois tests dépassent une seconde."});
+        "request":"Vérifie le fichier de licence","text":"La licence est complète."});
     let home = json!({"number":1,"agent":"claude","state":"working",
         "title":"Refonte de la page d'accueil"});
     let audit = json!({"number":2,"agent":"codex","state":"done",
         "title":"Audit des dépendances"});
     Ok(match tool {
-        Tool::Start(worker, _) => {
+        Tool::Choose(name) => json!({"name":name,"current":true}),
+        Tool::Start(worker, ..) => {
             json!({"task":3,"agent":worker.title(),"state":"running"})
         }
         Tool::Tell(id @ (1 | 2), _) => json!({"task":id,"state":"running"}),
@@ -297,14 +357,25 @@ fn canned(tool: &Tool, listed: bool) -> Outcome {
     })
 }
 
+const OTHERS: [&str; 3] = ["cepalis", "lexis", "bloop"];
+
+fn named(project: &str) -> Option<&'static str> {
+    OTHERS.into_iter().find(|name| *name == project)
+}
+
 fn satisfied(tools: &[Tool], wanted: &[Want]) -> bool {
     let mut got: Vec<_> = tools
         .iter()
         .map(|tool| match tool {
-            Tool::Start(Worker::Codex, _) => Want::Codex,
-            Tool::Start(Worker::Claude, _) => Want::Claude,
-            Tool::Start(Worker::Gemini, _) => Want::Gemini,
-            Tool::Start(Worker::Quick, _) => Want::Quick,
+            Tool::Start(_, _, Some(project)) if named(project).is_some() => {
+                Want::On(named(project).unwrap())
+            }
+            Tool::Choose(project) => Want::Choose(named(project).unwrap_or("other")),
+            Tool::Start(Worker::Codex, ..) => Want::Codex,
+            Tool::Start(Worker::Claude, ..) => Want::Claude,
+            Tool::Start(Worker::Gemini, ..) => Want::Gemini,
+            Tool::Start(Worker::Quick, ..) => Want::Quick,
+            Tool::Start(Worker::Web, ..) => Want::Web,
             Tool::Tell(id, _) => Want::Tell(*id),
             Tool::List => Want::List,
             Tool::Read(id) => Want::Read(*id),
@@ -345,7 +416,14 @@ struct Turn {
 
 async fn ask(credentials: &Credentials, phrase: &str, turn: &mut Turn) -> Result<()> {
     let pcm = speech(phrase);
-    let mut live = connect(credentials, &[]).await?;
+    let Ok(mut listed) = canned(&Tool::List, false) else {
+        return Err("no task list".into());
+    };
+    listed["tasks"][1]["last_announced"] = true.into();
+    let mut projects = vec![json!({"name":"atlas","current":true})];
+    projects.extend(OTHERS.map(|name| json!({"name":name})));
+    let known = json!({"projects":projects, "tasks":listed["tasks"]});
+    let mut live = connect(credentials, &[], &known).await?;
     live.send(Outgoing::Start).await?;
     for block in pcm.chunks(640) {
         live.send(Outgoing::Samples(block.to_vec())).await?;
@@ -384,7 +462,7 @@ async fn ask(credentials: &Credentials, phrase: &str, turn: &mut Turn) -> Result
 #[ignore = "speaks to Gemini Live with your Keychain key and uses quota"]
 async fn live_picks_the_right_tools_for_spoken_french() -> Result<()> {
     let range = std::env::var("ORBE_PHRASES").unwrap_or_default();
-    let (from, to) = range.split_once("..").unwrap_or(("0", "28"));
+    let (from, to) = range.split_once("..").unwrap_or(("0", "39"));
     let credentials = Credentials::load().await?;
     let phrases = &PHRASES[from.parse()?..to.parse()?];
     let mut right = 0;

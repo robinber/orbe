@@ -34,6 +34,8 @@ const ANSWER_LIMIT: Duration = Duration::from_secs(120);
 const DRAIN_LIMIT: Duration = Duration::from_secs(20);
 // A 280-character excerpt with numbers can take more than 30 seconds to read.
 pub(super) const ANNOUNCEMENT_LIMIT: Duration = Duration::from_secs(90);
+// A detailed answer the user asked for. A press cuts it short.
+const REPLY_LIMIT: Duration = Duration::from_secs(240);
 // One mono 16 kHz 40 ms block per capture chunk. Bound startup buffering to 20 seconds.
 const INPUT_BLOCKS: usize = 500;
 
@@ -495,9 +497,9 @@ async fn drive(
                     audio.play(&pcm).map_err(AudioFault)?;
                     played = true;
                     if !announcement && !done {
-                        // Paced long Live replies need time to stream, bounded by ANNOUNCEMENT_LIMIT.
+                        // Paced long Live replies need time to stream, bounded by REPLY_LIMIT.
                         let now = time::Instant::now();
-                        let cap = *speech_cap.get_or_insert(now + ANNOUNCEMENT_LIMIT);
+                        let cap = *speech_cap.get_or_insert(now + REPLY_LIMIT);
                         let target = (now + RESPONSE_LIMIT).min(cap);
                         if target > limit.deadline() {
                             limit.as_mut().reset(target);

@@ -126,8 +126,18 @@ Run `cargo run -p orbe-hub` from a disposable project that is also open in Orca.
 6. While Codex runs a long command, `quit`. Repeat and kill the console with `kill -KILL`. Within five seconds the server, the command, the `orbe-watch` process and the `/tmp/orbe-*` directory must be gone.
 7. Pipe one request that needs a write into the console, so that its input closes. It must end without changing the file.
 8. Repeat, but send `approve ID` just before the input closes. The console must wait for the answer and the file must change.
+9. Ask `web` for today's news. The answer must come from a search, and the task must take no follow-up.
+10. Ask Codex for an analysis, then `show N`. The first line must be a spoken summary of a few sentences, without Markdown.
+11. Run `projects`, then `use` another one. Ask Codex and `quick` for their working directory. Ask Codex to change a file and check the path in the request before `decline ID`. A task started earlier must stay in its own project. `use` with an unknown name must change nothing.
 
-On December 31, 2026, these checks passed with Codex 0.179.0, Claude Code 2.1.355 and Orca 1.4.327. Gemini ignored a stop during a long answer and Orbe reported it. Claude stopped in one second. `orbe --agents` has started and stopped with voice disabled. No live Gemini session has been tried.
+Then check the voice with `orbe --agents`.
+
+1. Ask Codex for an analysis and confirm it in a second press, such as “On est d'accord, tu le lances en arrière-plan.” No second task may start.
+2. After the announcement, ask “Répète, s'il te plaît.” and then “Tu n'as pas plus d'infos ?” Orbe must repeat that result, then go through the rest, without starting a task.
+3. Ask for something on the internet. A web task must start.
+4. Name another project in a request, then ask to move to a third one and start a task without naming it. Check the project of each task in the terminal, and the name in the capsule.
+
+On December 31, 2026, these checks passed with Codex 0.179.0, Claude Code 2.1.355 and Orca 1.4.327. Gemini ignored a stop during a long answer and Orbe reported it. Claude stopped in one second. A first live voice session started Codex tasks and announced their results. It also failed the first three voice checks above, which led to the current behaviour. The four voice checks have not been run since.
 
 ## Limits
 

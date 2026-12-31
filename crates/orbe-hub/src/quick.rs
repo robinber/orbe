@@ -1,10 +1,11 @@
-//! One short, read-only question to `claude -p`. No session, no follow-up.
+//! One short question to `claude -p`, on the project or on the web. No session, no follow-up.
 
 use std::io;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
+use orbe_codex::SPOKEN;
 use orbe_process::Group;
 use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -12,12 +13,15 @@ use tokio::process::Command;
 use tokio::time::timeout;
 
 use crate::link::{Link, Report, stopped};
-use crate::{Error, SPOKEN, State};
+use crate::{Error, State};
 
 const MAX_LINE: u64 = 8 * 1024 * 1024;
 const EXIT_GRACE: Duration = Duration::from_secs(5);
 const LOGIN_LIMIT: Duration = Duration::from_secs(10);
 const BILLED: &str = "Claude is not using its subscription login, sign in with `claude auth login`";
+
+pub(crate) const FILES: [&str; 2] = ["--tools", "Read,Grep,Glob"];
+pub(crate) const WEB: [&str; 4] = ["--tools", "WebSearch", "--allowedTools", "WebSearch"];
 
 // These take precedence over the subscription login and bill API usage.
 const KEYS: [&str; 5] = [
@@ -141,6 +145,7 @@ pub(crate) async fn subscribed(program: &Path, directory: &Path) -> Result<(), E
 pub(crate) async fn run(
     program: &Path,
     directory: &Path,
+    tools: &[&str],
     prompt: &str,
     link: &mut Link,
 ) -> Result<State, Error> {
@@ -157,8 +162,6 @@ pub(crate) async fn run(
             "--output-format",
             "stream-json",
             "--verbose",
-            "--tools",
-            "Read,Grep,Glob",
             "--strict-mcp-config",
             "--permission-mode",
             "manual",
@@ -166,6 +169,7 @@ pub(crate) async fn run(
             "none",
             "--no-session-persistence",
         ])
+        .args(tools)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
     let mut group = Group::spawn(&mut command, None).map_err(Error::Start)?;

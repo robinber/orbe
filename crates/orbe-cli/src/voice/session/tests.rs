@@ -1231,13 +1231,13 @@ async fn audit_counts_and_findings_only_reach_the_speech_channel() -> Result<()>
 
 #[tokio::test(start_paused = true)]
 async fn long_live_reply_is_paced_through_the_fifteen_second_speaker_buffer() -> Result<()> {
-    // 30 chunks of 3 seconds (90s total) exercise the full ANNOUNCEMENT_LIMIT
+    // 80 chunks of 3 seconds (240s total) exercise the full REPLY_LIMIT
     // and backpressure on the speaker channel when draining starts.
     let port = Port::default();
     let mut timer = time::interval(POLL);
     let mut audio = microphone();
     let mut reply = Vec::new();
-    for _ in 0..30 {
+    for _ in 0..80 {
         reply.push(Incoming::Samples(vec![1; 3 * 24_000]));
     }
     reply.push(Incoming::Idle);
@@ -1254,7 +1254,7 @@ async fn long_live_reply_is_paced_through_the_fifteen_second_speaker_buffer() ->
     )
     .await?;
     assert!(!restart);
-    assert_eq!(audio.played.len(), 90 * 24_000);
+    assert_eq!(audio.played.len(), 240 * 24_000);
     assert!(audio.peak < 15 * 24_000);
     assert_eq!(audio.speech_finished, 1);
     Ok(())

@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::io::{self, Write};
 
+use serde_json::Value;
 use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::sync::watch;
 use tokio::time::{self, Interval, MissedTickBehavior, timeout};
@@ -38,7 +39,7 @@ pub(in crate::voice) async fn converse<L: Live, S: Speech>(
     mut audio: impl Audio,
     port: &Port,
     desk: &Desk,
-    connect: impl AsyncFn(&[Exchange]) -> Result<L>,
+    connect: impl AsyncFn(&[Exchange], &Value) -> Result<L>,
     read_aloud: impl AsyncFn(&str) -> Result<S>,
 ) -> Result<()> {
     let mut dialogue = Dialogue::default();
@@ -85,6 +86,7 @@ pub(in crate::voice) async fn converse<L: Live, S: Speech>(
             _ => continue,
         }
         failed = None;
+        desk.refresh();
         audio.flush();
         loop {
             match press(&mut audio, &mut timer, &connect, port, desk, &mut dialogue).await {
@@ -110,7 +112,7 @@ pub(in crate::voice) async fn converse<L: Live, S: Speech>(
 async fn press<L: Live>(
     audio: &mut impl Audio,
     timer: &mut Interval,
-    connect: impl AsyncFnOnce(&[Exchange]) -> Result<L>,
+    connect: impl AsyncFnOnce(&[Exchange], &Value) -> Result<L>,
     port: &Port,
     desk: &Desk,
     dialogue: &mut Dialogue,
@@ -119,8 +121,9 @@ async fn press<L: Live>(
     let (speaker, playback) = mpsc::channel(2);
     let (extend, deadline) = watch::channel(None);
     let mut heard = None;
+    let known = desk.known();
     let exchange = exchange(
-        connect(dialogue.recent()),
+        connect(dialogue.recent(), &known),
         mic,
         &speaker,
         &extend,
@@ -221,6 +224,7 @@ async fn exchange<L: Live>(
                 *heard = Some(Exchange::new(&text));
             }
             Heard::Model(text) => {
+                writeln!(io::stderr(), "Orbe said {text:?}")?;
                 reply.push_str(&text);
                 if let Some(entry) = heard {
                     entry.spoken(if gate.quoted { QUOTED } else { &reply });

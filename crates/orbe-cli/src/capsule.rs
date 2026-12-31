@@ -59,6 +59,7 @@ pub(crate) struct State {
     offline: Cell<bool>,
     incomplete: Cell<bool>,
     summary: RefCell<Rc<str>>,
+    project: RefCell<Option<Rc<str>>>,
     notice: Cell<Option<&'static str>>,
     announcements: RefCell<VecDeque<Announcement>>,
     watching: RefCell<HashSet<TurnId>>,
@@ -138,6 +139,13 @@ impl State {
         self.summary.replace(Self::summarize(work).into());
         if queued {
             self.reading_ready.notify_one();
+        }
+    }
+
+    /// Replace the project name given when the capsule opened.
+    pub(crate) fn show_project(&self, name: &str) {
+        if self.project.borrow().as_deref() != Some(name) {
+            self.project.replace(Some(name.into()));
         }
     }
 

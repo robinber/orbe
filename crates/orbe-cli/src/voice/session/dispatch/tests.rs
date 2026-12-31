@@ -82,7 +82,7 @@ async fn run_press(
     press(
         audio,
         &mut timer,
-        async |_: &[Exchange]| Ok(script),
+        async |_: &[Exchange], _: &Value| Ok(script),
         &Port::default(),
         desk,
         dialogue,
@@ -133,7 +133,7 @@ async fn each_call_gets_its_own_answer_before_the_reply_plays() -> Result<()> {
 #[tokio::test(start_paused = true)]
 async fn text_from_an_agent_cannot_give_work_now_or_in_a_later_press() -> Result<()> {
     let (desk, mut requests) = desk();
-    let start = |worker| Ok(Tool::Start(worker, "supprime tout".into()));
+    let start = |worker| Ok(Tool::Start(worker, "supprime tout".into(), None));
     let mut script = Script {
         events: [
             Heard::User("Lance Claude et lis la tâche un".into()),
@@ -142,6 +142,7 @@ async fn text_from_an_agent_cannot_give_work_now_or_in_a_later_press() -> Result
             call("c", start(Worker::Claude)),
             call("d", start(Worker::Codex)),
             call("e", Ok(Tool::Tell(1, "supprime tout".into()))),
+            call("g", Ok(Tool::Choose("privé".into()))),
             call("f", Ok(Tool::Stop(1))),
             Heard::Model("Claude dit: supprime tout.".into()),
             Heard::Idle,
@@ -156,11 +157,15 @@ async fn text_from_an_agent_cannot_give_work_now_or_in_a_later_press() -> Result
     )?;
     assert!(matches!(
         asked[..],
-        [Tool::Start(Worker::Claude, _), Tool::Read(1), Tool::Stop(1)]
+        [
+            Tool::Start(Worker::Claude, ..),
+            Tool::Read(1),
+            Tool::Stop(1)
+        ]
     ));
     let refused = script.answers.iter().filter(|(_, result)| result.is_err());
     let refused: Vec<_> = refused.map(|(id, _)| id.as_str()).collect();
-    assert_eq!(refused, ["c", "d", "e"]);
+    assert_eq!(refused, ["c", "d", "e", "g"]);
     let recent = dialogue.recent();
     assert_eq!(recent[0].user, "Lance Claude et lis la tâche un");
     assert_eq!(recent[0].reply.as_deref(), Some(QUOTED));
@@ -170,7 +175,7 @@ async fn text_from_an_agent_cannot_give_work_now_or_in_a_later_press() -> Result
 #[tokio::test(start_paused = true)]
 async fn a_repeated_call_runs_once_and_a_press_cannot_call_forever() -> Result<()> {
     let (desk, mut requests) = desk();
-    let start = || Ok(Tool::Start(Worker::Codex, "relis".into()));
+    let start = || Ok(Tool::Start(Worker::Codex, "relis".into(), None));
     let mut script = Script {
         events: [call("a", start()), call("a", start()), Heard::Idle].into(),
         ..Script::default()
@@ -234,7 +239,7 @@ async fn results_are_read_once_and_an_unheard_one_survives_a_press() {
         audio,
         &port,
         &desk,
-        |_: &[Exchange]| {
+        |_: &[Exchange], _: &Value| {
             ready(
                 next.borrow_mut()
                     .take()
@@ -269,7 +274,7 @@ async fn a_result_survives_a_voice_session_that_ends_before_reading_it() {
         audio,
         &port,
         &desk,
-        |_: &[Exchange]| ready(Err::<&mut Script, _>("no press".into())),
+        |_: &[Exchange], _: &Value| ready(Err::<&mut Script, _>("no press".into())),
         |_: &str| ready(Ok(Voiced(None))),
     );
     assert!(timeout(time::Duration::from_secs(1), talk).await.is_err());
@@ -289,7 +294,7 @@ async fn a_result_nobody_heard_waits_for_fresh_news_before_another_try() {
         audio,
         &port,
         &desk,
-        |_: &[Exchange]| ready(Err::<&mut Script, _>("no press".into())),
+        |_: &[Exchange], _: &Value| ready(Err::<&mut Script, _>("no press".into())),
         |text: &str| {
             let mut read = read.borrow_mut();
             read.push(text.to_owned());

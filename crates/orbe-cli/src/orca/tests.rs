@@ -1,8 +1,6 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
-use serde_json::json;
-
 use super::*;
 
 pub(super) fn fake(script: &str) -> (tempfile::TempDir, Client) {
@@ -12,38 +10,6 @@ pub(super) fn fake(script: &str) -> (tempfile::TempDir, Client) {
     fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
     let cli = orbe_orca::Client::new(program, None);
     (dir, Client { cli })
-}
-
-#[tokio::test]
-async fn discovery_requires_a_complete_local_registry_and_top_level_instance() {
-    let row = json!({"hostId":"local","isArchived":false,"isBare":false,"path":"/Atlas","instanceId":"id","displayName":"main"});
-    let mut result = json!({
-        "worktrees":[row,{"hostId":"ssh"},{"hostId":"local","isArchived":true},
-            {"hostId":"local","isArchived":false,"isBare":true}],
-        "truncated":false,"totalCount":4,"hostScope":{"hostIds":["local","ssh"],"omittedHostIds":[]}
-    });
-    let (_dir, client) = fake(&format!(
-        r#"[ "$*" = "worktree list --environment local --json" ]
-        echo '{{"ok":true,"result":{result}}}'"#
-    ));
-    assert_eq!(
-        client.worktrees().await.unwrap(),
-        [Project::new("/Atlas", "id").unwrap()]
-    );
-    for (key, value) in [
-        ("truncated", json!(true)),
-        ("totalCount", json!(5)),
-        (
-            "hostScope",
-            json!({"hostIds":["local"],"omittedHostIds":["other"]}),
-        ),
-    ] {
-        let mut bad = result.clone();
-        bad[key] = value;
-        assert!(worktrees(&bad).is_err());
-    }
-    result["worktrees"][0]["instanceId"] = Value::Null;
-    assert!(worktrees(&result).is_err());
 }
 
 #[tokio::test]

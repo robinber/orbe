@@ -1,5 +1,6 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -30,7 +31,8 @@ fn hub() -> (Hub, TempDir) {
     }
     echo '{"type":"system","subtype":"init","apiKeySource":"none"}'
     exec /bin/sh /dev/stdin"#;
-    let orca = r#"printf '{"ok":true,"result":{"truncated":false,"agents":%s}}' "$(cat "${0%/*}/agents")""#;
+    let orca = r#"if [ "$1" = worktree ]; then exec cat "${0%/*}/worktrees"; fi
+    printf '{"ok":true,"result":{"truncated":false,"agents":%s}}' "$(cat "${0%/*}/agents")""#;
     let programs = Programs {
         codex: program(
             "codex",
@@ -112,7 +114,7 @@ async fn with_desk(check: impl AsyncFnOnce(&Desk, &Path, &capsule::State)) {
     let capsule = capsule::State::default();
     let project = dir.path().join("project").canonicalize().unwrap();
     let listener = UnixListener::bind(dir.path().join("server")).unwrap();
-    let serve = desk.serve(&mut hub, requests, &project, &capsule);
+    let serve = desk.serve(&mut hub, requests, &capsule);
     let run = async {
         tokio::select! {
             ended = serve => panic!("{ended:?}"),
@@ -131,10 +133,11 @@ fn tool_calls_need_a_known_agent_a_request_and_a_task_number() {
         ("claude", Worker::Claude),
         ("gemini", Worker::Gemini),
         ("claude_quick", Worker::Quick),
+        ("web", Worker::Web),
     ] {
         assert_eq!(
             parse("start_task", json!({"agent":agent, "request":" relis "})),
-            Ok(Tool::Start(worker, "relis".into()))
+            Ok(Tool::Start(worker, "relis".into(), None))
         );
     }
     assert_eq!(
@@ -166,7 +169,7 @@ fn tool_calls_need_a_known_agent_a_request_and_a_task_number() {
 #[tokio::test]
 async fn a_result_waits_for_the_voice_unless_it_was_already_asked() {
     with_desk(async |desk, project, _| {
-        let quick = |body: &str| Tool::Start(Worker::Quick, body.to_owned());
+        let quick = |body: &str| Tool::Start(Worker::Quick, body.to_owned(), None);
         let slow = format!(
             "until [ -e go ]; do sleep 0.01; done\n{}",
             answer("Tout va bien.")
@@ -177,6 +180,11 @@ async fn a_result_waits_for_the_voice_unless_it_was_already_asked() {
         let listed = desk.call(Tool::List).await.unwrap();
         assert_eq!(listed["tasks"][0]["state"], "running");
         assert_eq!(listed["tasks"][1]["state"], "failed");
+        let known = &desk.known()["tasks"];
+        assert_eq!(known.as_array().unwrap().len(), 2);
+        assert_eq!(known[0]["state"], "running");
+        assert_eq!(known[1]["state"], "failed");
+        assert_eq!(known[1]["request"], "exit 1");
         let news = desk.news().unwrap();
         assert_eq!(news.text, "La tâche 2 de Claude n'a pas abouti.");
         desk.call(Tool::Read(2)).await.unwrap();
@@ -190,8 +198,11 @@ async fn a_result_waits_for_the_voice_unless_it_was_already_asked() {
         }
         let news = desk.news().unwrap();
         assert_eq!(news.text, "Claude a terminé la tâche 1. Tout va bien.");
+        assert!(desk.known()["tasks"][0].get("last_announced").is_none());
         desk.heard(&news);
         assert!(desk.news().is_none());
+        assert_eq!(desk.known()["tasks"][0]["last_announced"], true);
+        assert!(desk.known()["tasks"][1].get("last_announced").is_none());
         let read = desk.call(Tool::Read(1)).await.unwrap();
         assert_eq!(read["text"], "Tout va bien.");
         assert!(desk.call(Tool::Read(3)).await.is_err());
@@ -200,9 +211,75 @@ async fn a_result_waits_for_the_voice_unless_it_was_already_asked() {
 }
 
 #[tokio::test]
+async fn work_goes_to_the_named_project_and_then_to_the_chosen_one() {
+    with_desk(async |desk, project, _| {
+        let dir = project.parent().unwrap();
+        let open = |names: &[&str]| {
+            let rows: Vec<_> = names
+                .iter()
+                .map(|name| {
+                    let path = dir.join(name);
+                    fs::create_dir_all(&path).unwrap();
+                    json!({"hostId":"local", "isArchived":false, "isBare":false,
+                        "isMainWorktree":true, "path":path, "instanceId":name, "repoId":name})
+                })
+                .collect();
+            let listed = json!({"ok":true, "result":{"worktrees":rows, "truncated":false,
+                "totalCount":names.len(), "hostScope":{"hostIds":["local"], "omittedHostIds":[]}}});
+            fs::write(dir.join("worktrees"), listed.to_string()).unwrap();
+        };
+        let place =
+            r#"printf '{"type":"result","is_error":false,"result":"%s"}\n' "${PWD##*/}"; exit 0"#;
+        let ask = async |id: u32, worker, name: Option<&str>| {
+            let request = Tool::Start(worker, place.into(), name.map(str::to_owned));
+            let started = desk.call(request).await?;
+            loop {
+                let read = desk.call(Tool::Read(id)).await?;
+                if read["state"] != "running" {
+                    assert_eq!(read["project"], started["project"]);
+                    return Ok::<_, String>(read["text"].as_str().unwrap().to_owned());
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        assert_eq!(ask(1, Worker::Quick, None).await.unwrap(), "project");
+        assert!(ask(2, Worker::Quick, Some("Atlas")).await.is_err());
+
+        // Opened in Orca after the last list.
+        open(&["project", "atlas", "notes"]);
+        assert_eq!(ask(2, Worker::Quick, Some("Atlas")).await.unwrap(), "atlas");
+        while !desk.news.borrow().iter().any(|news| news.task == 2) {
+            tokio::task::yield_now().await;
+        }
+        let said = |task| {
+            let news = desk.news.borrow();
+            news.iter()
+                .find(|news| news.task == task)
+                .unwrap()
+                .text
+                .clone()
+        };
+        assert_eq!(said(1), "Claude a terminé la tâche 1. project");
+        assert_eq!(said(2), "Claude a terminé la tâche 2 sur atlas. atlas");
+        assert_eq!(
+            desk.known()["projects"],
+            json!([{"name":"project","current":true}, {"name":"atlas"}, {"name":"notes"}])
+        );
+
+        assert!(desk.call(Tool::Choose("autre".into())).await.is_err());
+        let chosen = desk.call(Tool::Choose("Notes".into())).await.unwrap();
+        assert_eq!(chosen, json!({"name":"notes", "current":true}));
+        assert_eq!(ask(3, Worker::Quick, None).await.unwrap(), "notes");
+        assert_eq!(desk.known()["projects"][2]["current"], true);
+        assert!(desk.known()["projects"][0].get("current").is_none());
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_task_stopped_on_request_is_not_announced() {
     with_desk(async |desk, _, _| {
-        let request = Tool::Start(Worker::Quick, "exec sleep 120".into());
+        let request = Tool::Start(Worker::Quick, "exec sleep 120".into(), None);
         desk.call(request).await.unwrap();
         desk.call(Tool::Stop(1)).await.unwrap();
         while desk.call(Tool::Read(1)).await.unwrap()["state"] != "stopped" {
@@ -218,7 +295,7 @@ async fn a_task_stopped_on_request_is_not_announced() {
 #[tokio::test]
 async fn a_write_is_announced_once_and_only_the_shown_request_can_be_answered() {
     with_desk(async |desk, _, capsule| {
-        let request = Tool::Start(Worker::Codex, "corrige".into());
+        let request = Tool::Start(Worker::Codex, "corrige".into(), None);
         desk.call(request).await.unwrap();
         desk.ready.notified().await;
         assert!(capsule.awaiting_decision());

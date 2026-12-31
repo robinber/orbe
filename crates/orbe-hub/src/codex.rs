@@ -89,22 +89,14 @@ impl Codex {
     /// Run one turn. The thread is reported as soon as it can take a follow-up.
     pub(crate) async fn run(
         &self,
+        directory: &Path,
         request: &str,
         id: &RequestId,
         thread: &mut Option<ThreadId>,
         link: &mut Link,
     ) -> Result<State, Error> {
         let socket = self.socket().await?;
-        turn(
-            &socket,
-            &self.directory,
-            &self.home,
-            request,
-            id,
-            thread,
-            link,
-        )
-        .await
+        turn(&socket, directory, &self.home, request, id, thread, link).await
     }
 }
 

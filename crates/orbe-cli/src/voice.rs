@@ -542,7 +542,7 @@ pub(super) async fn run_agents(
             audio,
             port,
             desk,
-            async |recent| gemini::dispatcher(&credentials, recent).await,
+            async |recent, known| gemini::dispatcher(&credentials, recent, known).await,
             async |text| gemini::read_aloud(&client, &credentials, text).await,
         ))
         .await

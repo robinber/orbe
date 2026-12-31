@@ -470,7 +470,7 @@ async fn run_agents(directory: &Path, home: &Path, terminal: Receiver<String>) -
     };
     let ended = tokio::select! {
         result = commands => result,
-        result = desk.serve(&mut hub, requests, directory, &port.capsule) => result,
+        result = desk.serve(&mut hub, requests, &port.capsule) => result,
         result = voice::run_agents(enabled, &port, &desk) => result,
         result = capsule::run(Some(directory), &port.capsule, clicks) => result,
         signal = shutdown_signal() => signal.map_err(Into::into),

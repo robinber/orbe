@@ -5,7 +5,6 @@ use std::time::Duration;
 use orbe_core::delegation::{ChatId, ChatStatus, Project, ReceiptId};
 use orbe_core::storage::RequestId;
 use orbe_orca::Turn;
-use serde_json::Value;
 
 use crate::session::{Observation, ReceiptObserver, Worktrees};
 
@@ -44,46 +43,9 @@ impl Worktrees for Client {
     type Error = Error;
 
     async fn worktrees(&self) -> Result<Vec<Project>, Error> {
-        let (exit, result) = self.cli.run(&["worktree", "list"]).await?;
-        if exit != 0 {
-            return Err(Error::Unproven);
-        }
-        worktrees(&result)
+        let open = self.cli.worktrees().await?;
+        Ok(open.into_iter().map(|worktree| worktree.project).collect())
     }
-}
-
-fn worktrees(result: &Value) -> Result<Vec<Project>, Error> {
-    let rows = result["worktrees"].as_array().ok_or(Error::Unproven)?;
-    let scope = &result["hostScope"];
-    if rows.len() > 1024
-        || result["truncated"] != false
-        || result["totalCount"] != rows.len()
-        || !scope["hostIds"]
-            .as_array()
-            .is_some_and(|ids| ids.iter().any(|id| id == HOST))
-        || !scope["omittedHostIds"]
-            .as_array()
-            .is_some_and(Vec::is_empty)
-    {
-        return Err(Error::Unproven);
-    }
-    let mut projects = Vec::new();
-    for row in rows {
-        if row["hostId"].as_str().ok_or(Error::Unproven)? != HOST
-            || row["isArchived"].as_bool().ok_or(Error::Unproven)?
-            || row["isBare"].as_bool().ok_or(Error::Unproven)?
-        {
-            continue;
-        }
-        projects.push(
-            Project::new(
-                row["path"].as_str().ok_or(Error::Unproven)?,
-                row["instanceId"].as_str().ok_or(Error::Unproven)?,
-            )
-            .map_err(Error::InvalidId)?,
-        );
-    }
-    Ok(projects)
 }
 
 impl ReceiptObserver for Client {
