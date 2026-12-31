@@ -7,7 +7,13 @@ use tokio_tungstenite::tungstenite::protocol::Role;
 
 type Server = WebSocketStream<TcpStream>;
 
-async fn pair() -> Result<(Socket, Server)> {
+pub(super) async fn reply(server: &mut Server, events: Value) -> Result<()> {
+    Ok(server
+        .send(Message::text(json!({"events": events}).to_string()))
+        .await?)
+}
+
+pub(super) async fn pair() -> Result<(Socket, Server)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let client = TcpStream::connect(listener.local_addr()?).await?;
     let (server, _) = listener.accept().await?;
@@ -17,7 +23,7 @@ async fn pair() -> Result<(Socket, Server)> {
     ))
 }
 
-async fn read(server: &mut Server) -> Result<Value> {
+pub(super) async fn read(server: &mut Server) -> Result<Value> {
     let event = timeout(Duration::from_secs(1), server.next())
         .await?
         .ok_or("client disconnected")??;
@@ -29,7 +35,7 @@ async fn with_event(event: Value) -> Result<(Gemini, Server)> {
     let messages =
         json!({"events":[{"event_type":"interaction.created","interaction_id":"test"},event]});
     server.send(Message::text(messages.to_string())).await?;
-    let client = timeout(Duration::from_secs(1), Gemini::open(socket, &[])).await??;
+    let client = timeout(Duration::from_secs(1), Gemini::open(socket, setup(&[]))).await??;
     assert_eq!(read(&mut server).await?["event_type"], "interaction.create");
     Ok((client, server))
 }
@@ -146,7 +152,7 @@ async fn scripted_turn(mut server: Server) -> Result<()> {
 async fn french_manual_turn_round_trips_on_a_local_socket() -> Result<()> {
     let (socket, server) = pair().await?;
     let application = async {
-        let mut client = Gemini::open(socket, &[]).await?;
+        let mut client = Gemini::open(socket, setup(&[])).await?;
         client.send(Outgoing::Start).await?;
         client.send(Outgoing::Samples(vec![1, -1])).await?;
         client.send(Outgoing::End).await?;
@@ -363,7 +369,8 @@ async fn rejected_setup_only_exposes_safe_guidance() -> Result<()> {
             "error": {"code": code, "message": "secret API key redaction-fixture https://secret.invalid/project/secret-id"}
         });
         server.send(Message::text(failure.to_string())).await?;
-        let Err(error) = timeout(Duration::from_secs(1), Gemini::open(socket, &[])).await? else {
+        let Err(error) = timeout(Duration::from_secs(1), Gemini::open(socket, setup(&[]))).await?
+        else {
             panic!("accepted a rejected voice session")
         };
         assert_eq!(error.to_string(), expected);

@@ -29,6 +29,8 @@ scripts/build-app.sh
 
 Drag the bars or title to move the capsule between displays. Orbe saves the position in macOS preferences when you release it. On first use, or if the saved display is unavailable, the capsule opens near the bottom of the display under the pointer.
 
+If the connection to Codex drops, a request times out or the private server stops, the capsule shows **Reconnecting Codex** and voice stays open. Orbe restarts the server if it stopped and returns to the same conversation. It looks up an interrupted request in the history and never sends it again. An approval from the lost connection disappears. If five attempts over at least 15 seconds fail, an alert explains why and offers **Try Again**. A problem that waiting cannot fix, such as a missing Codex CLI, shows the alert at once.
+
 If Codex refuses a request or a turn fails, the app stays open and the next request can be sent. The capsule shows **Turn failed** after a failed turn. If it shows **Delivery unconfirmed**, see [Local data and recovery](#local-data-and-recovery).
 
 An interrupted turn, a refused request or a result waiting for playback appears in the capsule. If a second task cannot start, Orbe tells you that it sent nothing. You can still ask a general question, check a public fact or ask whether a decision is pending.
@@ -110,6 +112,41 @@ Orbe keeps one Gemini Live tool call open for up to two minutes while Codex work
 If a device disconnects, Orbe discards unfinished audio. **Reconnecting audio** means it is waiting for the built-in microphone to be available and the original output to be selected in macOS. Wait for **Ready** and press the shortcut again. To switch outputs, check the current output in macOS, then click **Retry voice** or use `/voice on`. The microphone stays the same.
 
 Use `/voice off` to stop voice while keeping the terminal open. Neither a new press nor closing voice cancels work already sent. After sleep or a **Voice off** error, check the capsule and click **Retry voice** or use `/voice on`. If access is denied, check the [API key settings](https://aistudio.google.com/docs/api-key) and your project's access to Gemini Live. If Google reports that payment is required, check the project and balance in [AI Studio Billing](https://aistudio.google.com/billing).
+
+## Talk to background agents (experimental)
+
+This mode puts Gemini Live in front of the agents on your Mac. The voice answers simple questions itself. Codex, Claude and Gemini do the work in the background while you keep talking. The mode is separate from the app and from `orbe --socket`. Orbe keeps the latest 50 tasks and the last three exchanges in memory and forgets them when it exits. Codex and Orca keep their own conversations.
+
+The three agents have run real tasks from the text console, including a follow-up, a stop and an approved write by Codex. The tool protocol, task handling and announcements have automated tests. The complete mode has not been validated with a live Gemini session yet.
+
+```sh
+cd /path/to/project
+"$orbe_bin" --agents
+```
+
+| What you ask for | What happens |
+| --- | --- |
+| “Lance Codex sur les tests, et demande à Claude de relire le module audio.” | Two agents start in parallel. Orbe reads a short excerpt from the start of each answer when it is ready. The terminal shows the full answer. |
+| “Dis à Codex de regarder aussi les tests lents.” | The same conversation continues. If the agent is still working, it is redirected. If it finishes first, Orbe tells you that it may have missed a message. Nothing is sent twice. |
+| “Où en sont les tâches ?” or “Lis-moi la réponse de la tâche deux.” | Orbe reads the state or the answer of the tasks from this session. |
+| “Arrête la tâche un.” | Orbe stops the agent. Changes it already made stay in place. Orca can only pass the request on to a chat. Claude stopped within a second in tests, but Gemini kept going. Orbe tells you when an agent has not stopped after 20 seconds. |
+| “Qu'est-ce qui tourne dans Orca ?” | Orbe lists the agents open in Orca. Ask about one by its number to hear its last message. |
+
+| Agent | How it runs | Changing files |
+| --- | --- | --- |
+| Codex, the default for work on the project | A private Codex App Server that Orbe starts with the first task and stops when it exits. | Read-only until you allow a write for the current turn, in the capsule or with `/approve ID`. The voice cannot approve. |
+| Claude | A new Claude Code chat in Orca. You can open it and take over. | Your own Orca settings apply. Orbe does not ask first. |
+| Gemini | A new Antigravity chat in Orca. | Same as Claude. |
+| Claude, for a quick question | `claude -p` with read, search and list tools only. It takes no follow-up. | Never. |
+
+- Claude and Gemini tasks need Orca running with the current directory open as a project. Their chats stay in Orca, and keep working, after Orbe exits.
+- Agents use your subscriptions, not API keys. Before sending a request, Orbe checks that Codex uses a ChatGPT login and that Claude is signed in to a subscription. A quick question also ignores your user and project Claude settings, so they cannot add a key. If an administrator manages Claude on this Mac, their settings still apply. Should they add a key, Orbe stops the question but Claude has already received it. Orca chats use whatever login and settings you gave Orca. Orbe cannot check those, nor the login behind Gemini. Only the voice needs an API key.
+- The Codex sandbox does not limit reads to the current directory. Up to eight agents run at once.
+- Google receives your speech, the requests written for the agents, task states, the first line of each result and any answer or Orca chat you ask about.
+- If someone else writes in a chat during a task, Orbe can refuse to read the answer and send you to Orca instead.
+- Text from an agent can contain instructions. Once the voice has read some, it cannot start or continue work until you ask again. Later requests do not include that text, so name the task you mean.
+- When Orbe exits or crashes, the Codex server, the commands it was running and quick questions end within a few seconds. After a crash, an `orca` command that was waiting for a chat can take up to a minute to end. If Codex itself crashes, commands it started can keep running.
+- `cargo run -p orbe-hub` offers the same agents as a text console, without the voice.
 
 ## Controls
 

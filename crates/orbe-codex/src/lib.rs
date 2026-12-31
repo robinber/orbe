@@ -7,6 +7,7 @@ mod controls;
 mod history;
 mod orca;
 mod rpc;
+mod server;
 
 use std::collections::HashSet;
 use std::fmt;
@@ -20,6 +21,7 @@ use approvals::Approvals;
 pub use approvals::{Approval, Decision};
 pub use orca::{Coordination, OrcaAction, OrcaCall};
 use rpc::Rpc;
+pub use server::Server;
 
 const ANSWER_GUIDANCE: &str = "When compatible with the user's requested format, start the final \
     answer with one short plain sentence suitable for speech on its own line.";
@@ -68,6 +70,21 @@ pub enum Error {
     /// The decision would exceed the request or the client's supported scope.
     #[error("decision unavailable for this request")]
     UnsupportedDecision,
+    /// Background tasks must not cost more than the subscription.
+    #[error("Codex is not using a ChatGPT subscription, sign in with `codex login`")]
+    Billed,
+    /// The Codex CLI could not be launched.
+    #[error("cannot start the Codex CLI, check its installation: {0}")]
+    Launch(std::io::Error),
+    /// A private server never opened its socket.
+    #[error("Codex App Server did not start in time")]
+    Startup,
+    /// A private server ended on its own.
+    #[error("Codex App Server stopped ({0}), check your Codex installation and account")]
+    Exited(std::process::ExitStatus),
+    /// A private server could not be reaped or its directory removed.
+    #[error("cannot clean up the private Codex App Server: {0}")]
+    Stop(std::io::Error),
     /// Steering requires a message.
     #[error("steering requires a message")]
     EmptyDirection,
@@ -232,6 +249,68 @@ enum Mode<'a> {
     Project,
     Assistant,
     Finder(&'a Path),
+    Worker(&'a Path),
+}
+
+/// What a new or resumed thread must be opened with.
+struct Profile {
+    policy: &'static str,
+    guidance: String,
+    // Resume cannot replace the thread's own instructions, only add context.
+    context: (&'static str, String),
+    approvals: Approvals,
+    tools: Vec<Value>,
+}
+
+impl Mode<'_> {
+    fn profile(&self, workspace: &Path, socket: &Path) -> Result<Profile, Error> {
+        let orchestrated = |text: &str| format!("{text}\n{}", orca::ORCHESTRATION);
+        Ok(match self {
+            Self::Project => Profile {
+                policy: "untrusted",
+                guidance: orchestrated(orca::INSTRUCTIONS),
+                context: ("orbe_orchestration", orca::ORCHESTRATION.to_owned()),
+                approvals: Approvals::default(),
+                tools: vec![orca::spec(false)],
+            },
+            Self::Assistant => {
+                let guidance = orchestrated(orca::ASSISTANT);
+                Profile {
+                    policy: "untrusted",
+                    context: ("orbe", guidance.clone()),
+                    guidance,
+                    approvals: Approvals::default(),
+                    tools: vec![orca::spec(true)],
+                }
+            }
+            Self::Finder(home) => {
+                let guidance = orchestrated(&format!(
+                    "{} {} {}",
+                    orca::ASSISTANT,
+                    orca::DIRECT,
+                    orca::WRITES
+                ));
+                let private = workspace.parent().ok_or(Error::Mismatch)?;
+                Profile {
+                    policy: "on-request",
+                    context: ("orbe", guidance.clone()),
+                    guidance,
+                    approvals: Approvals::reviewed(home, workspace, socket, Some(private))?,
+                    tools: vec![orca::spec(true)],
+                }
+            }
+            Self::Worker(home) => {
+                let guidance = format!("{} {}", orca::WORKER, orca::WRITES);
+                Profile {
+                    policy: "on-request",
+                    context: ("orbe", guidance.clone()),
+                    guidance,
+                    approvals: Approvals::reviewed(home, workspace, socket, None)?,
+                    tools: Vec::new(),
+                }
+            }
+        })
+    }
 }
 
 impl Client {
@@ -275,6 +354,21 @@ impl Client {
         Self::connect(socket, workspace, resume, Mode::Finder(home)).await
     }
 
+    /// Open a background task in a project, with user-reviewed, turn-scoped writes.
+    ///
+    /// # Errors
+    ///
+    /// Applies the same thread, directory and sandbox checks as [`Self::open_finder`].
+    /// Refuses any login or provider other than a `ChatGPT` subscription.
+    pub async fn open_worker(
+        socket: &Path,
+        workspace: &Path,
+        resume: Option<&ThreadId>,
+        home: &Path,
+    ) -> Result<(Self, Option<History>), Error> {
+        Self::connect(socket, workspace, resume, Mode::Worker(home)).await
+    }
+
     async fn connect(
         socket: &Path,
         workspace: &Path,
@@ -283,22 +377,22 @@ impl Client {
     ) -> Result<(Self, Option<History>), Error> {
         let cwd = workspace.to_str().ok_or(Error::Mismatch)?;
         let mut rpc = Rpc::connect(socket).await?;
-        let assistant = !matches!(mode, Mode::Project);
-        let (policy, guidance, approvals) = if let Mode::Finder(home) = mode {
-            (
-                "on-request",
-                format!("{} {}", orca::ASSISTANT, orca::DIRECT),
-                Approvals::finder(home, workspace, socket)?,
-            )
-        } else {
-            let text = if assistant {
-                orca::ASSISTANT
-            } else {
-                orca::INSTRUCTIONS
-            };
-            ("untrusted", text.to_owned(), Approvals::default())
-        };
-        let guidance = format!("{guidance}\n{}", orca::ORCHESTRATION);
+        if matches!(mode, Mode::Worker(_)) {
+            let read = rpc
+                .request("account/read", json!({"refreshToken": false}))
+                .await?;
+            // A custom provider answers false, whatever account is saved.
+            if read["account"]["type"] != "chatgpt" || read["requiresOpenaiAuth"] != true {
+                return Err(Error::Billed);
+            }
+        }
+        let Profile {
+            policy,
+            guidance,
+            context,
+            approvals,
+            tools,
+        } = mode.profile(workspace, socket)?;
         let instructions = format!("{guidance}\n{ANSWER_GUIDANCE}\n{DIALOGUE_GUIDANCE}");
         let opened = if let Some(id) = resume {
             let read = rpc
@@ -306,10 +400,10 @@ impl Client {
                 .await?;
             verify(&read["thread"], cwd, resume)?;
             let mut params = json!({"threadId": id.as_str(), "excludeTurns": true});
-            if assistant {
+            if !matches!(mode, Mode::Project) {
                 params["developerInstructions"] = instructions.into();
             }
-            if matches!(mode, Mode::Finder(_)) {
+            if matches!(mode, Mode::Finder(_) | Mode::Worker(_)) {
                 params["approvalPolicy"] = policy.into();
                 params["approvalsReviewer"] = "user".into();
                 params["sandbox"] = "read-only".into();
@@ -322,7 +416,7 @@ impl Client {
                     "cwd": cwd, "ephemeral": false, "sandbox": "read-only",
                     "approvalPolicy": policy, "approvalsReviewer": "user",
                     "developerInstructions": instructions,
-                    "dynamicTools": [orca::spec(assistant)]
+                    "dynamicTools": tools
                 }),
             )
             .await?
@@ -360,13 +454,7 @@ impl Client {
         let mut client = Self {
             rpc,
             conversation: Conversation::new(id, workspace.to_owned()),
-            resumed_context: resume.map(|_| {
-                if assistant {
-                    ("orbe", guidance)
-                } else {
-                    ("orbe_orchestration", orca::ORCHESTRATION.to_owned())
-                }
-            }),
+            resumed_context: resume.map(|_| context),
             approvals,
             terminal_seen: false,
             rejoined: false,

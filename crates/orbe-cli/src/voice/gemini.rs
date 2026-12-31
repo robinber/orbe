@@ -21,9 +21,11 @@ use super::{Incoming, Outgoing, Provider};
 use crate::Result;
 
 mod decision;
+mod dispatch;
 mod search;
 mod tts;
 pub(super) use decision::client;
+pub(super) use dispatch::connect as dispatcher;
 pub(super) use search::Flash;
 pub(super) use tts::read_aloud;
 
@@ -31,6 +33,10 @@ pub(crate) const NOTICE: &str = "Google receives held-key audio, transcripts, up
     exchanges, status and unfiltered Codex excerpts. Speech can include a project name, task \
     counts and a short audit finding. These may contain sensitive text. \
     Google Search retains public questions, context and results for 30 days.";
+
+pub(super) const AGENTS_NOTICE: &str = "Google receives held-key audio, transcripts, up to 3 recent \
+    voice exchanges, your requests to agents, task states, the first line of each result and any \
+    agent answer or Orca title and message you ask about. These may contain sensitive text.";
 
 const ENDPOINT: &str = "wss://generativelanguage.googleapis.com/v1beta/interactions/live";
 const TOOL: &str = "route_request";
@@ -85,6 +91,11 @@ pub(super) struct Gemini {
     responded: bool,
     called: bool,
     audio: AudioStream,
+}
+
+enum Sound {
+    Samples(Vec<i16>),
+    Interrupted,
 }
 
 struct Transcript {
@@ -242,22 +253,26 @@ fn connect_error(error: &tokio_tungstenite::tungstenite::Error) -> Box<dyn std::
     }
 }
 
+async fn dial(key: HeaderValue) -> Result<Socket> {
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_FRAME))
+        .max_frame_size(Some(MAX_FRAME));
+    // Handshake errors can contain arbitrary headers and response bodies.
+    let (socket, _) = connect_async_with_config(request(key)?, Some(config), true)
+        .await
+        .map_err(|error| connect_error(&error))?;
+    Ok(socket)
+}
+
 pub(super) async fn connect<'a>(
     client: &'a reqwest::Client,
     credentials: &Credentials,
     recent: &[Exchange],
 ) -> Result<(Gemini, impl Router + use<'a>)> {
-    let config = WebSocketConfig::default()
-        .max_message_size(Some(MAX_FRAME))
-        .max_frame_size(Some(MAX_FRAME));
     let key = credentials.header();
-    let handshake = request(key.clone())?;
-    // Handshake errors can contain arbitrary headers and response bodies.
-    let (socket, _) = connect_async_with_config(handshake, Some(config), true)
-        .await
-        .map_err(|error| connect_error(&error))?;
+    let socket = dial(key.clone()).await?;
     Ok((
-        Gemini::open(socket, recent).await?,
+        Gemini::open(socket, setup(recent)).await?,
         decision::Decision { client, key },
     ))
 }
@@ -272,14 +287,8 @@ impl Provider for Gemini {
             }
             Outgoing::End => json!({"event_type": "input.audio.activity_end"}),
             Outgoing::Reply { id, response } => {
-                // A trailing narration stream or idle must not masquerade as the
-                // answer before the post-reply audio stream begins.
-                self.responded = false;
                 self.replying = true;
-                self.model = None;
-                if self.audio == AudioStream::Open {
-                    self.audio = AudioStream::DrainingNarration;
-                }
+                self.await_answer();
                 let result = match response {
                     Response::Conversation => json!({"mode":"conversation"}),
                     Response::Work(text) => json!({"mode":"work", "message":text}),
@@ -305,32 +314,16 @@ impl Provider for Gemini {
         loop {
             let event = self.read().await?;
             match event["event_type"].as_str() {
-                Some("output.audio.append") => {
-                    if self.audio == AudioStream::DrainingNarration {
-                        continue;
-                    }
-                    let pcm = samples(&event)?;
-                    self.responded = true;
-                    return Ok(Incoming::Samples(pcm));
-                }
-                Some("output.audio.start") => {
-                    if event
-                        .get("mime_type")
-                        .is_some_and(|s| s != "audio/pcm;rate=24000")
-                    {
-                        return Err("unsupported Gemini audio format".into());
-                    }
-                    self.audio = AudioStream::Open;
-                }
-                Some("output.audio.stop") => self.audio = AudioStream::Closed,
-                Some("output.interrupted") => {
-                    if self.audio == AudioStream::DrainingNarration {
-                        self.audio = AudioStream::Closed;
-                        continue;
-                    }
-                    self.audio = AudioStream::Closed;
-                    return Ok(Incoming::Interrupted);
-                }
+                Some(
+                    "output.audio.start"
+                    | "output.audio.append"
+                    | "output.audio.stop"
+                    | "output.interrupted",
+                ) => match self.sound(&event)? {
+                    Some(Sound::Samples(pcm)) => return Ok(Incoming::Samples(pcm)),
+                    Some(Sound::Interrupted) => return Ok(Incoming::Interrupted),
+                    None => {}
+                },
                 Some("function_call") => {
                     // This connection serves one press, including the wait for Codex.
                     let request = call(&event)?;
@@ -351,6 +344,7 @@ impl Provider for Gemini {
                     }
                     // Some short answers arrive without a call. Ignore narration while a call is open.
                     if (!self.called || self.replying)
+                        && !self.draining()
                         && let Some(text) = transcript(&mut self.model, &event, "model")?
                     {
                         // A final transcript can be followed by idle without any audio.
@@ -372,7 +366,7 @@ impl Provider for Gemini {
 }
 
 impl Gemini {
-    async fn open(socket: Socket, recent: &[Exchange]) -> Result<Self> {
+    async fn open(socket: Socket, setup: Value) -> Result<Self> {
         let mut session = Self {
             socket,
             pending: Vec::new().into_iter(),
@@ -383,11 +377,62 @@ impl Gemini {
             called: false,
             audio: AudioStream::Closed,
         };
-        session.write(setup(recent)).await?;
+        session.write(setup).await?;
         if session.read().await?["event_type"] != "interaction.created" {
             return Err("Gemini did not confirm the voice session".into());
         }
         Ok(session)
+    }
+
+    // A trailing narration stream or idle must not masquerade as the answer
+    // to a tool result before the next audio stream begins.
+    fn await_answer(&mut self) {
+        self.responded = false;
+        self.model = None;
+        // What already arrived was sent before the result.
+        let mut pending: Vec<_> = self.pending.by_ref().collect();
+        pending.retain(|event| match event["event_type"].as_str() {
+            Some("output.audio.append") => false,
+            Some("output.transcript.start") => event["source"] != "model",
+            Some("interaction.status_update") => event["status"] != "idle",
+            _ => true,
+        });
+        self.pending = pending.into_iter();
+        if self.audio == AudioStream::Open {
+            self.audio = AudioStream::DrainingNarration;
+        }
+    }
+
+    fn draining(&self) -> bool {
+        self.audio == AudioStream::DrainingNarration
+    }
+
+    // Returns nothing for stream boundaries and leftover narration.
+    fn sound(&mut self, event: &Value) -> Result<Option<Sound>> {
+        let draining = self.draining();
+        match event["event_type"].as_str() {
+            Some("output.audio.start") => {
+                if event
+                    .get("mime_type")
+                    .is_some_and(|mime| mime != "audio/pcm;rate=24000")
+                {
+                    return Err("unsupported Gemini audio format".into());
+                }
+                self.audio = AudioStream::Open;
+            }
+            Some("output.audio.append") if !draining => {
+                let pcm = samples(event)?;
+                self.responded = true;
+                return Ok(Some(Sound::Samples(pcm)));
+            }
+            Some("output.audio.stop") => self.audio = AudioStream::Closed,
+            Some("output.interrupted") => {
+                self.audio = AudioStream::Closed;
+                return Ok((!draining).then_some(Sound::Interrupted));
+            }
+            _ => {}
+        }
+        Ok(None)
     }
 
     async fn write(&mut self, event: Value) -> Result<()> {

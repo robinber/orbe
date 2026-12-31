@@ -21,6 +21,7 @@ pub enum Decision {
 }
 
 /// A server callback bound to one turn. Display commands and paths escaped.
+#[derive(Clone)]
 pub struct Approval {
     /// Opaque display token specific to this connection and callback.
     pub id: String,
@@ -171,7 +172,7 @@ impl<T: Eq + Hash + Clone> BoundedSet<T> {
 
 #[derive(Default)]
 pub(super) struct Approvals {
-    finder: Option<permissions::Finder>,
+    grants: Option<permissions::Grants>,
     tokens: RandomState,
     seen: BoundedSet<Value>,
     calls: BoundedSet<CallId>,
@@ -179,9 +180,16 @@ pub(super) struct Approvals {
 }
 
 impl Approvals {
-    pub(super) fn finder(home: &Path, workspace: &Path, socket: &Path) -> Result<Self, Error> {
+    /// Accept one folder grant per turn and refuse everything else.
+    /// `private` is a directory of Orbe's own that must stay out of reach.
+    pub(super) fn reviewed(
+        home: &Path,
+        workspace: &Path,
+        socket: &Path,
+        private: Option<&Path>,
+    ) -> Result<Self, Error> {
         Ok(Self {
-            finder: Some(permissions::Finder::new(home, workspace, socket)?),
+            grants: Some(permissions::Grants::new(home, workspace, socket, private)?),
             ..Self::default()
         })
     }
@@ -264,8 +272,8 @@ impl Approvals {
         if self.pending.iter().any(|a| a.id == approval.id) {
             return Err(Error::Protocol);
         }
-        if let Some(finder) = &mut self.finder {
-            finder.review(message, workspace, &mut approval);
+        if let Some(grants) = &mut self.grants {
+            grants.review(message, workspace, &mut approval);
         }
         if let Some(proposal) = &approval.orca
             && !self.remember_call(&proposal.call)?
@@ -284,8 +292,8 @@ impl Approvals {
     }
 
     pub(super) fn started(&mut self, turn: &TurnId) {
-        if let Some(finder) = &mut self.finder {
-            finder.started(turn);
+        if let Some(grants) = &mut self.grants {
+            grants.started(turn);
         }
     }
 

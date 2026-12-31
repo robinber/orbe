@@ -206,7 +206,8 @@ mod tests {
         let thread = ThreadId::new("thread")?;
         client.conversation = Conversation::new(thread.clone(), workspace.clone());
         client.conversation.begin(&thread, TurnId::new("turn")?)?;
-        client.approvals = Approvals::finder(home, &workspace, &home.join("orbe-cli/socket"))?;
+        let socket = home.join("orbe-cli/socket");
+        client.approvals = Approvals::reviewed(home, &workspace, &socket, workspace.parent())?;
         client.rpc.push(json!({
             "id":7, "method":"item/permissions/requestApproval",
             "params":{"threadId":"thread","turnId":"turn","itemId":"permission","environmentId":"local",

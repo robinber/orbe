@@ -3,8 +3,9 @@
 use std::path::Path;
 use std::time::Duration;
 
-use orbe_core::delegation::{ChatStatus, Delegation, ReportState};
+use orbe_core::delegation::{ChatStatus, Delegation, Progress, ReportState};
 use orbe_core::storage::Storage;
+use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
 
 use super::{Local, ReceiptObserver, Worktrees, refresh};
@@ -17,6 +18,39 @@ fn active(saved: &Delegation) -> bool {
     matches!(saved.status, ChatStatus::Accepted | ChatStatus::TimedOut)
         || (saved.report == Some(ReportState::Waiting)
             && matches!(saved.status, ChatStatus::Replied | ChatStatus::Shared))
+}
+
+/// Checks less and less often while the saved evidence stays the same.
+struct Pace {
+    delay: Duration,
+    seen: Vec<(ChatStatus, Option<ReportState>, Option<Progress>)>,
+}
+
+impl Pace {
+    fn new() -> Self {
+        Self {
+            delay: INTERVAL,
+            seen: Vec::new(),
+        }
+    }
+
+    fn note(&mut self, assignments: &[Delegation]) {
+        let seen = assignments
+            .iter()
+            .map(|saved| (saved.status, saved.report, saved.progress.clone()))
+            .collect();
+        if self.seen != seen {
+            self.seen = seen;
+            self.delay = INTERVAL;
+        }
+    }
+
+    async fn rest(&mut self, wake: &Notify) {
+        tokio::select! {
+            () = wake.notified() => self.delay = INTERVAL,
+            () = sleep(self.delay) => self.delay = (self.delay * 2).min(BACKOFF),
+        }
+    }
 }
 
 impl Local {
@@ -32,10 +66,10 @@ impl Local {
         let store = self.store.clone();
         let home = self.assistant_home.clone();
         async move {
-            let mut delay = INTERVAL;
             let mut offset = 0;
             loop {
                 port.follow.notified().await;
+                let mut pace = Pace::new();
                 // The project CLI already performs its immediate status check.
                 if !finder {
                     sleep(INTERVAL).await;
@@ -56,30 +90,21 @@ impl Local {
                         break;
                     }
                     // Rotate through bounded batches so a large history cannot starve later receipts.
-                    let mut available = true;
                     for _ in 0..assignments.len().min(4) {
                         let saved = assignments[offset % assignments.len()];
                         offset = (offset + 1) % assignments.len();
-                        let result = timeout(
+                        let _ = timeout(
                             Duration::from_secs(12),
                             refresh(&store, &session.id, saved, home.as_deref(), None, source),
                         )
                         .await;
-                        available &= matches!(result, Ok(Ok(_)));
-                        #[cfg(target_os = "macos")]
                         if let Ok(work) = store.work(&session.id).await {
+                            pace.note(&work.assignments);
+                            #[cfg(target_os = "macos")]
                             port.capsule.show_work(&work);
                         }
                     }
-                    delay = if available {
-                        INTERVAL
-                    } else {
-                        (delay * 2).min(BACKOFF)
-                    };
-                    tokio::select! {
-                        () = port.follow.notified() => delay = INTERVAL,
-                        () = sleep(delay) => {}
-                    }
+                    pace.rest(&port.follow).await;
                 }
             }
         }

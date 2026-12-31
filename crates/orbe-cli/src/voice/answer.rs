@@ -272,21 +272,25 @@ pub(super) fn delegation(state: DelegationStatus) -> String {
     result
 }
 
-fn spoken(reply: &str, id: &TurnId) -> Answer {
+/// The first line of a reply, short enough to read aloud.
+pub(super) fn excerpt(reply: &str) -> Option<String> {
     let line = reply
         .trim_start()
         .lines()
         .next()
         .unwrap_or_default()
         .trim_end();
-    let message = if let Some((limit, _)) = line.char_indices().nth(EXCERPT_LIMIT) {
-        // Keep non-breaking spaces intact and leave room for an ellipsis.
-        let Some((prefix, _)) = line[..limit].rsplit_once([' ', '\t']) else {
-            return Answer::notice("The answer is too long to read aloud.");
-        };
-        format!("{}…", prefix.trim_end())
-    } else {
-        line.into()
+    let Some((limit, _)) = line.char_indices().nth(EXCERPT_LIMIT) else {
+        return Some(line.into());
+    };
+    // Keep non-breaking spaces intact and leave room for an ellipsis.
+    let (prefix, _) = line[..limit].rsplit_once([' ', '\t'])?;
+    Some(format!("{}…", prefix.trim_end()))
+}
+
+fn spoken(reply: &str, id: &TurnId) -> Answer {
+    let Some(message) = excerpt(reply) else {
+        return Answer::notice("The answer is too long to read aloud.");
     };
     Answer {
         message,

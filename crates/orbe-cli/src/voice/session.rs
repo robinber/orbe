@@ -17,6 +17,11 @@ use super::{Intent, Port, View};
 use crate::Result;
 use crate::capsule::Announcement;
 
+mod dispatch;
+#[cfg(test)]
+pub(super) use dispatch::Gate;
+pub(super) use dispatch::{Heard, Live, converse};
+
 const POLL: Duration = Duration::from_millis(10);
 // Poll gently while idle (still well under the 750 ms sleep/disconnect watchdog);
 // hotkeys and new announcements wake listen() immediately.
@@ -64,8 +69,8 @@ enum Playback {
 }
 
 enum End {
-    Finished,
-    Cancelled,
+    Finished { played: bool },
+    Cancelled { played: bool },
     Deferred,
     Press { played: bool, drained: bool },
 }
@@ -281,7 +286,7 @@ pub(super) async fn listen<P: Provider, R: Router, S: Speech>(
                     read_aloud(&text).await
                 };
                 match announce(&mut audio, &mut timer, connect, port, reading.turn()).await? {
-                    End::Finished | End::Cancelled => continue,
+                    End::Finished { .. } | End::Cancelled { .. } => continue,
                     End::Deferred => {
                         reading.defer(port);
                         continue;
@@ -350,7 +355,7 @@ async fn press<P: Provider, R: Router>(
     if let Some(mut entry) = pending
         && !matches!(end, End::Press { played: false, .. })
     {
-        if !matches!(end, End::Finished | End::Press { drained: true, .. }) {
+        if !matches!(end, End::Finished { .. } | End::Press { drained: true, .. }) {
             entry.reply = None;
         }
         dialogue.record(entry);
@@ -478,7 +483,7 @@ async fn drive(
                 }
                 Some(Input::Cancel) => {
                     audio.flush();
-                    return Ok(End::Cancelled);
+                    return Ok(End::Cancelled { played });
                 }
                 Some(Input::Press | Input::Release) | None => {}
             },
@@ -514,7 +519,7 @@ async fn drive(
     if let Some(turn) = complete {
         port.drained(turn);
     }
-    Ok(End::Finished)
+    Ok(End::Finished { played })
 }
 
 async fn exchange<P: Provider, R: Router>(
@@ -741,7 +746,9 @@ async fn verify(
                 "Codex n’a pas pu confirmer cette réponse avec une source."
             }
         }),
-        Ok(Err(_)) => Some("Codex est occupé. La demande n’a pas été envoyée."),
+        Ok(Err(_)) => Some(
+            "Codex s’est déconnecté. Orbe vérifie si ta demande est arrivée. Ne la répète pas encore.",
+        ),
         Err(_) => Some("Codex n’a pas encore donné de réponse vérifiée."),
     };
     if notice.is_some() {
@@ -756,7 +763,11 @@ fn notice(port: &Port, route: Option<Route>) -> Option<&'static str> {
         Route::Work | Route::FollowUp | Route::Offline { .. } | Route::Verify { .. }
             if port.capsule.busy() =>
         {
-            Some("Codex est occupé. La nouvelle demande n’a pas été envoyée.")
+            Some(if port.capsule.offline() {
+                "Codex se reconnecte. La nouvelle demande n’a pas été envoyée."
+            } else {
+                "Codex est occupé. La nouvelle demande n’a pas été envoyée."
+            })
         }
         Route::Status if port.capsule.awaiting_decision() => {
             Some("Codex attend ta décision dans la capsule Orbe.")
@@ -949,9 +960,12 @@ async fn local_answer(
     )
     .await
     {
-        Ok(result) => {
-            result?.unwrap_or_else(|| Answer::notice("Orbe is busy. Nothing sent. Please repeat."))
-        }
+        Ok(result) => result?.unwrap_or_else(|| {
+            Answer::notice(
+                "Codex disconnected. Orbe is checking whether it received the request. \
+                Do not repeat it yet.",
+            )
+        }),
         Err(_) => Answer::notice(
             "The two-minute voice wait expired. No final answer yet. \
             You can ask for progress.",

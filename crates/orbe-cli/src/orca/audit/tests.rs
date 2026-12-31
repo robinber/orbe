@@ -100,8 +100,8 @@ async fn shared_chat_correlates_each_receipt_across_pages_without_using_the_late
         case "$*" in
           'agent wait receipt --timeout 1 --environment local --json') method=wait ;;
           'agent read orca_session_id:chat --limit 100 --environment local --json') method=read ;;
-          'orchestration run-list --limit 20 --full --environment local --json') method=page1 ;;
-          'orchestration run-list --limit 20 --cursor next --full --environment local --json') method=page2 ;;
+          'orchestration run-list --limit 100 --full --environment local --json') method=page1 ;;
+          'orchestration run-list --limit 100 --cursor next --full --environment local --json') method=page2 ;;
           'orchestration task-list --run run_000000000001 --full --environment local --json') method=tasks ;;
           *) exit 3 ;;
         esac
@@ -182,4 +182,39 @@ async fn shared_chat_correlates_each_receipt_across_pages_without_using_the_late
     let run = RunId::new(RUN).unwrap();
     let entries = [final_line(&id, RUN, "Result \u{202e}spoofed.")];
     assert!(conclusion(&entries, &id, &run, &tasks).is_none());
+}
+
+#[tokio::test]
+async fn a_run_is_found_in_a_long_history_only_when_every_page_is_read() {
+    let (dir, client) = fake(
+        r#"
+        page=1
+        [ "$5" != --cursor ] || page=$6
+        echo "$page" >> "$0.calls"
+        next=null
+        read -r last own matches < "$0.history"
+        [ "$page" = "$last" ] || next="\"$((page + 1))\""
+        goal=other
+        case " $matches " in *" $page "*) goal=$own ;; esac
+        printf '{"ok":true,"result":{"nextCursor":%s,"runs":[{"id":"run_%012x","objective":"%s","legacy":0}]}}' "$next" "$page" "$goal"
+    "#,
+    );
+    let id = parent('a');
+    let save = |name: &str, value: &str| {
+        std::fs::write(dir.path().join(format!("fake.{name}")), value).unwrap();
+    };
+    let find = async |pages: usize, matches: &str| {
+        save("history", &format!("{pages} Orbe:{id} {matches}\n"));
+        save("calls", "");
+        let found = client.find_run(&id).await;
+        let calls = std::fs::read_to_string(dir.path().join("fake.calls")).unwrap();
+        (found, calls.lines().count())
+    };
+    let (found, calls) = find(RUN_PAGES, "5").await;
+    assert_eq!(found.unwrap().as_str(), "run_000000000005");
+    assert_eq!(calls, RUN_PAGES);
+    assert!(find(4, "2 4").await.0.is_err());
+    let (found, calls) = find(RUN_PAGES + 1, "5").await;
+    assert!(found.is_err());
+    assert_eq!(calls, RUN_PAGES);
 }
