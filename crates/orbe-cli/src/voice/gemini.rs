@@ -29,13 +29,14 @@ pub(super) use dispatch::connect as dispatcher;
 pub(super) use search::Flash;
 pub(super) use tts::read_aloud;
 
-pub(crate) const NOTICE: &str = "Google receives held-key audio, transcripts, up to 3 recent voice \
-    exchanges, status and unfiltered Codex excerpts. Speech can include a project name, task \
+pub(crate) const NOTICE: &str = "Google receives audio while you hold the key and 0.3 seconds \
+    after, transcripts, up to 3 recent voice exchanges, status and unfiltered Codex excerpts. \
+    Speech can include a project name, task \
     counts and a short audit finding. These may contain sensitive text. \
     Google Search retains public questions, context and results for 30 days.";
 
-pub(super) const AGENTS_NOTICE: &str = "Google receives held-key audio, transcripts, up to 3 recent \
-    voice exchanges, the names of your Orca projects, your requests to agents, task states, the first \
+pub(super) const AGENTS_NOTICE: &str = "Google receives audio while you hold the key and 0.3 seconds \
+    after, transcripts, up to 3 recent voice exchanges, the names of your Orca projects, your requests to agents, task states, the first \
     line of each result and any agent answer or Orca title and message you ask about. These may contain sensitive text.";
 
 const ENDPOINT: &str = "wss://generativelanguage.googleapis.com/v1beta/interactions/live";

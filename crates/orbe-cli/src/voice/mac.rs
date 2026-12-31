@@ -16,6 +16,8 @@ use sound::{Devices, Route, Setup};
 
 const MAX_GAP: Duration = Duration::from_millis(750);
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(2);
+// People let go of the key on their last word.
+const TAIL: Duration = Duration::from_millis(300);
 
 pub(super) struct Mac<'a> {
     // Drop the streams before removing the microphone indicator.
@@ -29,6 +31,34 @@ pub(super) struct Mac<'a> {
     last_poll: Instant,
     last_wall: SystemTime,
     release_due: bool,
+    tail: Tail,
+}
+
+/// The end of a hold. The microphone stays open a little after the key goes up,
+/// unless it was only a tap.
+#[derive(Default)]
+struct Tail(Option<Instant>);
+
+impl Tail {
+    fn apply(&mut self, edge: Option<Input>, listening: bool, now: Instant) -> Option<Input> {
+        match edge {
+            Some(Input::Release) if listening => {
+                self.0 = Some(now + TAIL);
+                None
+            }
+            // The recording never stopped, so this is still the same request.
+            Some(Input::Press) if self.0.take().is_some() => None,
+            None if self.0.is_some_and(|end| now >= end) => {
+                self.0 = None;
+                Some(Input::Release)
+            }
+            Some(Input::Cancel) => {
+                self.0 = None;
+                edge
+            }
+            _ => edge,
+        }
+    }
 }
 
 // Reconnect waits for the built-in mic and original output. A driver failure has
@@ -102,6 +132,7 @@ impl<'a> Mac<'a> {
             last_poll: Instant::now(),
             last_wall: SystemTime::now(),
             release_due: false,
+            tail: Tail::default(),
         })
     }
 
@@ -162,6 +193,7 @@ impl Audio for Mac<'_> {
             // Drop both rings and cancel the current exchange, including a
             // partially captured press. Reopening only prepares paused streams.
             self.devices = None;
+            self.tail = Tail::default();
             self.capsule.reconnecting();
             self.opening.spawn(prepare(Some(route)));
             return Ok(Some(Input::Cancel));
@@ -193,12 +225,13 @@ impl Audio for Mac<'_> {
             self.sync_activity();
             return Ok(Some(Input::Release));
         }
-        let outcome = match self.desktop.take_edge()? {
+        let edge = self.desktop.take_edge()?;
+        let outcome = match self.tail.apply(edge, devices.listening(), Instant::now()) {
             Some(Input::Press) => {
                 devices.start()?;
                 // Switching Bluetooth headsets to HFP can exceed MAX_GAP synchronously.
                 self.reset_clock();
-                self.capsule.set_voice(Voice::Listening);
+                self.capsule.set_voice(Voice::Starting);
                 Ok(Some(Input::Press))
             }
             Some(Input::Release) if devices.recording() => {
@@ -226,6 +259,8 @@ impl Audio for Mac<'_> {
             _ if devices.recording() => {
                 let samples = devices.samples(false)?;
                 if let Some(pcm) = &samples {
+                    // The device takes a moment to deliver its first sound.
+                    self.capsule.set_voice(Voice::Listening);
                     self.capsule.meter(pcm);
                 }
                 Ok(samples.map(Input::Samples))
@@ -272,6 +307,7 @@ impl Audio for Mac<'_> {
     fn flush(&mut self) {
         self.thinking = false;
         self.release_due = false;
+        self.tail = Tail::default();
         if let Some(devices) = &mut self.devices {
             devices.flush();
         }
@@ -281,6 +317,7 @@ impl Audio for Mac<'_> {
     fn finished(&mut self) {
         self.thinking = false;
         self.release_due = false;
+        self.tail = Tail::default();
         let voice = if let Some(devices) = &mut self.devices {
             if devices.recording() {
                 let _ = devices.stop();
@@ -341,6 +378,42 @@ mod tests {
         );
         tokio::time::advance(Duration::from_secs(10)).await;
         assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn a_hold_ends_shortly_after_the_key_goes_up() {
+        let start = Instant::now();
+        let mut tail = Tail::default();
+        assert!(matches!(
+            tail.apply(Some(Input::Press), false, start),
+            Some(Input::Press)
+        ));
+        assert!(
+            tail.apply(Some(Input::Release), true, start).is_none(),
+            "the last word is still coming"
+        );
+        assert!(tail.apply(None, true, start + TAIL / 2).is_none());
+        assert!(matches!(
+            tail.apply(None, true, start + TAIL),
+            Some(Input::Release)
+        ));
+        assert!(tail.apply(None, false, start + TAIL * 2).is_none());
+
+        assert!(tail.apply(Some(Input::Release), true, start).is_none());
+        assert!(tail.apply(Some(Input::Press), true, start).is_none());
+        assert!(tail.apply(None, true, start + TAIL * 2).is_none());
+
+        assert!(tail.apply(Some(Input::Release), true, start).is_none());
+        assert!(matches!(
+            tail.apply(Some(Input::Cancel), true, start),
+            Some(Input::Cancel)
+        ));
+        assert!(tail.apply(None, false, start + TAIL).is_none());
+
+        assert!(matches!(
+            tail.apply(Some(Input::Release), false, start),
+            Some(Input::Release)
+        ));
     }
 
     #[test]

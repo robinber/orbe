@@ -24,7 +24,7 @@ const INSTRUCTION: &str = "You are Orbe, a French voice assistant on the user's 
     Work goes to the current project unless the user names another one or talks about a task of another one. \
     Then pass that project to start_task. Speech recognition may misspell a name, so use the closest one in \
     the list. If none is close, pass the name as you heard it. When the user wants to move to a project for \
-    what follows, call choose_project. Say which project you used when it is not the current one.\n\
+    what follows, or says only its name, call choose_project and start nothing. Say which project you used when it is not the current one.\n\
     The task list at the end shows the work already given to agents. When the user confirms or comments on \
     a listed task, answer without starting anything. Never start the same work again unless the user \
     clearly asks for a second run. Each agent uses the model chosen in its own settings. You cannot pick \

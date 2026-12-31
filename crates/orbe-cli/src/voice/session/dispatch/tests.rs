@@ -201,6 +201,39 @@ async fn a_repeated_call_runs_once_and_a_press_cannot_call_forever() -> Result<(
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_press_without_words_ends_soon_and_is_not_a_failure() -> Result<()> {
+    let (desk, _requests) = desk();
+    let port = Port::default();
+    let mut script = Script::default();
+    let mut dialogue = Dialogue::default();
+    let started = time::Instant::now();
+    let again = press(
+        &mut microphone(),
+        &mut time::interval(POLL),
+        async |_: &[Exchange], _: &Value| Ok(&mut script),
+        &port,
+        &desk,
+        &mut dialogue,
+    )
+    .await?;
+    assert!(!again);
+    assert!(started.elapsed() < RESPONSE_LIMIT / 2);
+    assert!(matches!(script.sent.last(), Some(Outgoing::Finish)));
+    assert!(dialogue.recent().is_empty());
+    port.capsule.set_voice(Voice::Ready);
+    assert_eq!(port.capsule.label_for_test(), "Nothing heard");
+    Ok(())
+}
+
+#[test]
+fn a_silent_press_says_what_the_microphone_delivered() {
+    let mut sound = Sound::default();
+    sound.add(&[0; 1_600]);
+    sound.add(&vec![i16::MIN; 24_000]);
+    assert_eq!(sound.to_string(), "1.6 s of sound, peak 100 %");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_new_press_withdraws_a_call_the_agents_have_not_taken() -> Result<()> {
     let (desk, mut requests) = desk();
     let mut dialogue = Dialogue::default();

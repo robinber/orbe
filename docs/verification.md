@@ -136,8 +136,9 @@ Then check the voice with `orbe --agents`.
 2. After the announcement, ask “Répète, s'il te plaît.” and then “Tu n'as pas plus d'infos ?” Orbe must repeat that result, then go through the rest, without starting a task.
 3. Ask for something on the internet. A web task must start.
 4. Name another project in a request, then ask to move to a third one and start a task without naming it. Check the project of each task in the terminal, and the name in the capsule.
+5. Speak as soon as the capsule shows **Listening** and release on the last word. The transcript in the terminal must keep the first and last words. Then hold the key without speaking. The capsule must show **Nothing heard** within about ten seconds, and the next press must work.
 
-On December 31, 2026, these checks passed with Codex 0.179.0, Claude Code 2.1.355 and Orca 1.4.327. Gemini ignored a stop during a long answer and Orbe reported it. Claude stopped in one second. A first live voice session started Codex tasks and announced their results. It also failed the first three voice checks above, which led to the current behaviour. The four voice checks have not been run since.
+On December 31, 2026, these checks passed with Codex 0.179.0, Claude Code 2.1.355 and Orca 1.4.327. Gemini ignored a stop during a long answer and Orbe reported it. Claude stopped in one second. A first live voice session started Codex tasks and announced their results. It also failed the first three voice checks above, which led to the current behaviour. In a later session the web task and the task in a named project worked, and a comment on a running task started nothing new. Some phrases lost their first or last word and one press got no answer, which led to check 5. The five voice checks have not been run in full since.
 
 ## Limits
 

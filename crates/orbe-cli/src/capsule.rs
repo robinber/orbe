@@ -355,6 +355,10 @@ impl State {
         self.notice.set(Some("Turn failed"));
     }
 
+    pub(crate) fn nothing_heard(&self) {
+        self.notice.set(Some("Nothing heard"));
+    }
+
     pub(crate) fn voice_failed(&self) {
         self.notice.set(Some(VOICE_FAILURE));
     }
